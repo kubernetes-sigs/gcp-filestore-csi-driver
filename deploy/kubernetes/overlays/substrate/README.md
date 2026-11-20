@@ -25,7 +25,7 @@ This overlay enables the **GCP Filestore CSI Driver** to integrate natively with
        --location=<CLUSTER_LOCATION> \
        --update-addons=GcpFilestoreCsiDriver=DISABLED
    ```
-3. **VolumePool Setup**: Ensure your GCP Project is allowlisted for Filestore VolumePools and that you have precreated a VolumePool instance in your target location before continuing. On the backend, a reconciler provisions pre-warmed shares on this VolumePool which are then instantly claimed by the GCP Filestore CSI driver for your Substrate workloads. You can reach out to the Filestore Control Plane team for allowlisting and creation.
+3. **VolumePool Setup**: Ensure your GCP Project is allowlisted for Filestore VolumePools and that you have precreated a VolumePool instance in your target location before continuing. On the backend, a reconciler provisions pre-warmed shares on this VolumePool which are then instantly claimed by the GCP Filestore CSI driver for your Substrate workloads (for volumes of the VolumePool's default volume quota; see [Volume Size](#-volume-size)). You can reach out to the Filestore Control Plane team for allowlisting and creation.
 
 4. **IAM Permissions Requirement**: The user or automation executing the deployment script *must* have the permissions to create Service Accounts and assign IAM bindings in the target GCP Project (e.g. `roles/iam.serviceAccountAdmin` and `roles/resourcemanager.projectIamAdmin`, or broadly `roles/owner`).
 
@@ -83,3 +83,18 @@ The included `deploy.sh` script completely automates the installation, validates
    ```
 
 *(Note: If you skip `deploy.sh`, you will need to manually render and apply `examples/kubernetes/substrate/storageclass.yaml.tmpl` to provision micro-volumes from a VolumePool).*
+
+---
+
+## 📏 Volume Size
+
+By default, the driver keeps its earlier behavior: every volume gets the VolumePool's default volume quota (1024 MiB unless the VolumePool sets another), and its PV shows the capacity that was asked for. With `--feature-volume-pool-quota=true` on the controller, the driver instead creates each volume with the capacity that it is asked for, a PVC's storage request or the capacity in an actor's external volume template, rounded up to a whole MiB. Substrate and Kubernetes always ask for a capacity.
+
+`controller_patch.yaml` doesn't set `--feature-volume-pool-quota` yet: the driver image that this overlay pins predates the flag, and the driver exits at startup on a flag that it doesn't know. Once the overlay pins an image that has the flag, add `--feature-volume-pool-quota=true` to the `gcp-filestore-driver` args in `controller_patch.yaml`. To turn per-volume sizing off again without rolling back the driver, for example on a project that isn't allowlisted for volume quota updates, remove the flag or set it to `false`.
+
+With `--feature-volume-pool-quota=true`:
+
+- A volume can be from 100 MiB to 100 GiB. Requests under 100 MiB are raised to 100 MiB unless a capacity limit below 100 MiB forbids it (in which case the driver refuses with `OutOfRange`). Requests above 100 GiB are refused with `OutOfRange`.
+- Use binary units, such as `1Gi` or `500Mi`. Decimal units are rounded up to a whole MiB: `1G` gets a volume of 954 MiB, and `100M` (95.4 MiB) is raised to 100 MiB.
+- A volume whose capacity differs from the VolumePool's default volume quota — including a request raised to 100 MiB on a 1024 MiB pool — takes longer to create, because the pre-warmed share that it claims is resized. It also needs your GCP Project to be allowlisted for volume quota updates: without it, creating the volume fails with the message `Volume Quota Update API is not enabled` (`InvalidArgument`). Creating the volume fails with `ResourceExhausted` when the VolumePool has no free share, when the share can't grow to the requested capacity, or when the backend is throttling requests.
+- To keep volume creation fast, ask for a VolumePool whose default volume quota matches the capacity that your volumes ask for.
