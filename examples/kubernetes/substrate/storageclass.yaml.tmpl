@@ -1,7 +1,10 @@
 # Sample StorageClass for GKE Substrate integration with GCP Filestore VolumePools.
 #
 # VolumePools (FiFA Fast Availability) provide sub-second dynamic volume claims from
-# pre-warmed Filestore multi-share instances.
+# pre-warmed Filestore multi-share instances. If the controller runs with
+# --feature-volume-pool-quota=true, volumes whose capacity differs from the
+# VolumePool's default volume quota take longer to create; see "Volume Size" in
+# deploy/kubernetes/overlays/substrate/README.md.
 #
 # Usage (Automated):
 #   Use the deployment script to dynamically render and apply this template:
