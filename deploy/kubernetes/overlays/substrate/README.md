@@ -197,3 +197,56 @@ With `--feature-volume-pool-quota=true`:
 - Use binary units, such as `1Gi` or `500Mi`. Decimal units are rounded up to a whole MiB: `1G` gets a volume of 954 MiB, and `100M` (95.4 MiB) is raised to 100 MiB.
 - A volume whose capacity differs from the VolumePool's default volume quota — including a request raised to 100 MiB on a 1024 MiB pool — takes longer to create, because the pre-warmed share that it claims is resized. It also needs your GCP Project to be allowlisted for volume quota updates: without it, creating the volume fails with the message `Volume Quota Update API is not enabled` (`InvalidArgument`). Creating the volume fails with `ResourceExhausted` when the VolumePool has no free share, when the share can't grow to the requested capacity, or when the backend is throttling requests.
 - To keep volume creation fast, ask for a VolumePool whose default volume quota matches the capacity that your volumes ask for.
+
+---
+
+## 🗂️ StorageClass & NFS Mount Options
+
+Agent Substrate reads only `StorageClass.provisioner` and `StorageClass.parameters`, and ignores the top-level `StorageClass.mountOptions` field, so NFS client options for Substrate volumes go in `parameters.mount-options`. Regular Kubernetes PVCs use `mountOptions`. In `parameters.mount-options`:
+
+* Write one comma-separated string with no spaces. Don't fold it with a YAML `>` or `|` block scalar.
+* Any value replaces all of the driver defaults, so list every option you want.
+
+### Driver defaults
+
+When a VolumePool NFSv3 volume has no mount options (neither `parameters.mount-options` nor `mountOptions`), the CSI driver mounts it with:
+
+```
+vers=3,proto=tcp,mountproto=tcp
+```
+
+NFSv4.1 volumes get no defaults. The StorageClass template and examples below set more options; they work with any driver release that supports `parameters.mount-options`, including the image that `kustomization.yaml` pins.
+
+### Recommended options
+
+| File | For | Options |
+|---|---|---|
+| `examples/kubernetes/substrate/storageclass.yaml.tmpl` (rendered by `deploy.sh`) | Dedicated single-actor workspaces, where one node mounts a volume at a time | `vers=3,proto=tcp,mountproto=tcp,port=2049,mountport=2050,nolock,nconnect=8,rsize=524288,wsize=524288,actimeo=60` |
+| `examples/kubernetes/substrate/storageclass-shared.yaml.tmpl` | Volumes that several gVisor actors share, or when you can't confirm that the runtime unmounts a volume on the old node first | `vers=3,proto=tcp,mountproto=tcp,port=2049,mountport=2050,nolock,nconnect=8,rsize=524288,wsize=524288` |
+| `examples/kubernetes/volumepool/storageclass.yaml` | Regular Kubernetes PVCs that Pods on several nodes may mount at once (in `mountOptions`) | `vers=3,proto=tcp,mountproto=tcp,port=2049,mountport=2050,nconnect=8,rsize=524288,wsize=524288` |
+| `examples/kubernetes/volumepool/storageclass-single-node.yaml` with `examples/kubernetes/volumepool/pvc-single-node.yaml` | A `ReadWriteOncePod` PVC that one Pod uses at a time (in `mountOptions`) | `vers=3,proto=tcp,mountproto=tcp,port=2049,mountport=2050,nolock,nconnect=8,rsize=524288,wsize=524288,actimeo=60` |
+
+`deploy.sh` only renders `storageclass.yaml.tmpl`. Render and apply the shared template yourself:
+
+```bash
+sed -e "s|<PROJECT_ID>|${PROJECT_ID}|g" \
+    -e "s|<LOCATION>|${VOLUMEPOOL_LOCATION}|g" \
+    -e "s|<VOLUMEPOOL_NAME>|${VOLUMEPOOL_NAME}|g" \
+    -e "s|<STORAGECLASS_NAME>|substrate-volumepool-shared-sc|g" \
+    examples/kubernetes/substrate/storageclass-shared.yaml.tmpl | kubectl apply -f -
+```
+
+What the options do, and their caveats:
+
+* `port=2049` and `mountport=2050` are fixed, which skips `rpcbind`. A VolumePool endpoint or test server whose MOUNT daemon isn't on port 2050 needs other options.
+* `rsize` and `wsize` set read and write payloads of up to 512 KiB, and cap the transfer size that the client and server would otherwise negotiate.
+* `nconnect` needs a Linux client kernel that supports it (5.3 or later; see `nfs(5)` on the node). On an older kernel the mount fails; set options without `nconnect`.
+* Linux shares one NFS client per server IP, so `nconnect=8` takes effect for a server IP only once every earlier mount to that IP on the node is unmounted.
+* With `nconnect=8`, a node opens up to 8 TCP connections, each from a privileged source port (`665`–`1023` by default), to every distinct server IP that it mounts.
+* `nolock` keeps file locks local to the node, and `actimeo=60` caches file and directory attributes for 60 seconds (`/proc/mounts` shows `acregmin=60,acdirmin=60`). Together they are safe only when one node mounts a volume at a time, and the runtime unmounts it on the old node before mounting it on the new one. Otherwise `nolock` gives no cross-node lock exclusion (corruption risk), and `actimeo=60` can serve up to 60 seconds of stale attributes and negative lookups. So don't use the single-actor template for regular Kubernetes PVCs: the driver's `CSIDriver` sets `attachRequired: false`, so even a `ReadWriteOnce` PVC can be mounted on two nodes during a rolling update. For a PVC that one Pod uses at a time, use the single-node example with a `ReadWriteOncePod` PVC; that still can't prevent overlap if a Pod is force-deleted while its node is unreachable.
+* The shared Substrate template sets `nolock` but not `actimeo=60`. Actors run in gVisor, where application `flock` and `fcntl` locks stay inside each sandbox and never reach the node, with or without `nolock`; so `nolock` only removes the mount's dependency on `rpc.statd` and `rpcbind`. Actors that share a volume can't coordinate through file locks, so have one actor write each file, or write to a temporary file and rename it. Don't use this template for runc Pods, which would lose cross-node locking, and revisit it for actor runtimes that forward locks to the node.
+* Read-ahead: a larger NFS read-ahead speeds up sequential reads; see [Optimize the NFS read throughput with `read_ahead_kb` parameter](https://cloud.google.com/filestore/docs/performance#read-ahead-kb). It isn't an NFS mount option, so it can't go in `mount-options` (the mount would fail), and the driver doesn't set it. Under Substrate the actor can't set it either, because the NFS mount is on the node.
+
+### Existing StorageClasses
+
+A StorageClass's `parameters` can't be changed after it is created, so an existing class keeps its options until you replace it (or delete and re-create it). For what `deploy.sh` does when the class already exists, and the command that replaces it, see [Re-running deploy.sh](#re-running-deploysh). Existing volumes keep the `mount-options` value they were created with, and new volumes get the new value. Volumes created without mount options get the driver defaults when they're next staged on a node. While the StorageClass is deleted, creating actors or volumes that use it fails.

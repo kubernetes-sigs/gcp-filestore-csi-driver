@@ -1,0 +1,30 @@
+# Sample StorageClass for GKE Substrate actors that share a volume, on GCP
+# Filestore VolumePools.
+#
+# Use this template for volumes that several actors share, or when you can't
+# confirm that the runtime unmounts a volume on the old node before mounting it
+# on the new one. It is for actors that run in gVisor, whose application locks
+# stay inside each sandbox, so nolock only removes the rpc.statd and rpcbind
+# dependency of the mount. Don't use it for runc Pods, which would lose
+# cross-node locking. It leaves out actimeo=60. See "StorageClass & NFS Mount
+# Options" in deploy/kubernetes/overlays/substrate/README.md.
+#
+# deploy.sh doesn't apply this file. Render and apply it manually (for example
+# with STORAGECLASS_NAME=substrate-volumepool-shared-sc):
+#   sed -e "s|<PROJECT_ID>|${PROJECT_ID}|g" \
+#       -e "s|<LOCATION>|${VOLUMEPOOL_LOCATION}|g" \
+#       -e "s|<VOLUMEPOOL_NAME>|${VOLUMEPOOL_NAME}|g" \
+#       -e "s|<STORAGECLASS_NAME>|substrate-volumepool-shared-sc|g" \
+#       examples/kubernetes/substrate/storageclass-shared.yaml.tmpl | kubectl apply -f -
+
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: <STORAGECLASS_NAME>
+provisioner: filestore.csi.storage.gke.io
+parameters:
+  volume-pool: "projects/<PROJECT_ID>/locations/<LOCATION>/volumePools/<VOLUMEPOOL_NAME>"
+  mount-options: "vers=3,proto=tcp,mountproto=tcp,port=2049,mountport=2050,nolock,nconnect=8,rsize=524288,wsize=524288"
+allowVolumeExpansion: false
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
