@@ -499,6 +499,10 @@ else
       printf '%s\n' "${HAVE_IMMUTABLE_FIELDS}" | sed 's/^/     /' >&2
       echo "   Template:" >&2
       printf '%s\n' "${WANT_IMMUTABLE_FIELDS}" | sed 's/^/     /' >&2
+      echo "   The template's mount-options (with nolock and actimeo=60) are for dedicated single-actor workspaces." >&2
+      echo "   Don't replace a class whose volumes several actors share: keep it, or create a class from" >&2
+      echo "   examples/kubernetes/substrate/storageclass-shared.yaml.tmpl under another name. See" >&2
+      echo "   \"StorageClass & NFS Mount Options\" in deploy/kubernetes/overlays/substrate/README.md." >&2
       echo "   StorageClass parameters can't be changed in place. To replace it with the template's settings, re-run with --replace-storageclass:" >&2
       printf '     %s --replace-storageclass\n' "${RERUN_CMD}" >&2
       echo "   Replacing deletes and re-creates the StorageClass. It drops settings that aren't in the template:" >&2

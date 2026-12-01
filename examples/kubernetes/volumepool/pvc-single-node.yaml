@@ -1,0 +1,13 @@
+# ReadWriteOncePod PVC for storageclass-single-node.yaml; mount it from one Pod
+# at a time.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: volumepool-single-node-pvc
+spec:
+  accessModes:
+  - ReadWriteOncePod
+  storageClassName: volume-pool-single-node-sc
+  resources:
+    requests:
+      storage: 1Gi

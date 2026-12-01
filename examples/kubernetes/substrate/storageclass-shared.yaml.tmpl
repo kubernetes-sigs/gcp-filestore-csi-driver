@@ -1,0 +1,16 @@
+# Sample StorageClass for Substrate v1.0.x actors that share a volume (no nolock
+# or actimeo=60). deploy.sh doesn't apply it. For the options and how to render
+# it, see "StorageClass & NFS Mount Options" in
+# deploy/kubernetes/overlays/substrate/README.md.
+
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: <STORAGECLASS_NAME>
+provisioner: filestore.csi.storage.gke.io
+parameters:
+  volume-pool: "projects/<PROJECT_ID>/locations/<LOCATION>/volumePools/<VOLUMEPOOL_NAME>"
+  mount-options: "vers=3,proto=tcp,mountproto=tcp,port=2049,mountport=2050,nconnect=8,rsize=524288,wsize=524288"
+allowVolumeExpansion: false
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
