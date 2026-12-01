@@ -71,6 +71,21 @@ The included `deploy.sh` script completely automates the installation, validates
 
 *Note: If you provide `--volumepool-location` and `--volumepool-name`, the deployment script will finish by interactively asking if you want to use the default StorageClass name or a custom name, and then automatically apply it for you!*
 
+#### Re-running `deploy.sh`
+
+When `--volumepool-location` and `--volumepool-name` are set, `deploy.sh` checks any existing StorageClass and validates the apply with `kubectl apply --dry-run=server` before changing anything:
+
+| Existing StorageClass | `deploy.sh` behavior | Exit code |
+| :--- | :--- | :--- |
+| None | Creates the StorageClass | `0` |
+| Same settings, or only mutable fields differ | Applies the template | `0` |
+| Only `parameters.mount-options` differs | Leaves the class unchanged; warns and prints replacement commands | `0` |
+| Another immutable field differs (for example `volume-pool`, `reclaimPolicy`, `volumeBindingMode`), alone or with `mount-options` | Leaves the class unchanged and prints the API error | `1` |
+| Another provisioner | Leaves the class unchanged (no delete or replace hint; use another `--storageclass-name`) and prints an error | `1` |
+| RBAC, webhook, or API error | Prints the API error | `1` |
+
+When only `parameters.mount-options` differs, `deploy.sh` writes the rendered manifest to a temporary file (best-effort) and prints a one-step `kubectl replace --force -f <file>` command, along with a `kubectl delete` + re-run alternative and `--storageclass-name` for zero downtime (if writing the temporary file fails, it prints the delete and re-run commands instead). While a StorageClass is deleted, creating actors or volumes that use it fails, and existing volumes keep the options they were created with.
+
 ### Option B: Manual Deployment via Kustomize
 1. Render `serviceaccount_patch.yaml` from template:
    ```bash
