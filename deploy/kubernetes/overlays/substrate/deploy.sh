@@ -5,7 +5,7 @@
 # Usage: ./deploy.sh [OPTIONS]
 #
 # Note: All options can alternatively be provided as environment variables 
-#       (PROJECT_ID, GCP_SERVICE_ACCOUNT, LOCATION, VOLUMEPOOL_NAME, STORAGECLASS_NAME).
+#       (PROJECT_ID, GCP_SERVICE_ACCOUNT, VOLUMEPOOL_LOCATION, VOLUMEPOOL_NAME, STORAGECLASS_NAME).
 #       Command-line arguments will always take precedence over environment variables.
 #
 # Required Options:
@@ -164,6 +164,123 @@ sed -e "s|\${GCP_SERVICE_ACCOUNT}|${GCP_SERVICE_ACCOUNT}|g" \
 echo "📦 Applying Substrate Filestore CSI Driver Overlay via Kustomize..."
 kubectl apply -k "${SCRIPT_DIR}"
 
+# 5. Optional StorageClass Generation
+if [[ -n "${VOLUMEPOOL_LOCATION:-}" && -n "${VOLUMEPOOL_NAME:-}" ]]; then
+  if [[ -z "${STORAGECLASS_NAME:-}" ]]; then
+    # Open /dev/tty if possible, else standard input
+    if [ -t 0 ]; then
+       read -r -p "💬 No StorageClass name provided. Enter custom name or press Enter for default [substrate-volumepool-sc]: " USER_SC_NAME || USER_SC_NAME=""
+    else
+       USER_SC_NAME=""
+    fi
+    STORAGECLASS_NAME="${USER_SC_NAME:-substrate-volumepool-sc}"
+  fi
+  SC_MANIFEST="$(sed -e "s|<PROJECT_ID>|${PROJECT_ID}|g" \
+      -e "s|<LOCATION>|${VOLUMEPOOL_LOCATION}|g" \
+      -e "s|<VOLUMEPOOL_NAME>|${VOLUMEPOOL_NAME}|g" \
+      -e "s|<STORAGECLASS_NAME>|${STORAGECLASS_NAME}|g" \
+      "${REPO_ROOT}/examples/kubernetes/substrate/storageclass.yaml.tmpl")"
+
+  # 1. Fail immediately if an existing StorageClass belongs to another driver.
+  #    Only NotFound counts as missing; any other error stops the script.
+  HAVE_PROVISIONER="$(kubectl get storageclass --ignore-not-found -o go-template='{{.provisioner}}' -- "${STORAGECLASS_NAME}")"
+  if [[ -n "${HAVE_PROVISIONER}" ]]; then
+    WANT_PROVISIONER="$(printf '%s\n' "${SC_MANIFEST}" | kubectl patch --local -f - --type=merge -p '{}' -o go-template='{{.provisioner}}')"
+    if [[ "${WANT_PROVISIONER}" != "${HAVE_PROVISIONER}" ]]; then
+      echo "" >&2
+      echo "❌ [ERROR] StorageClass '${STORAGECLASS_NAME}' already exists with provisioner '${HAVE_PROVISIONER}', not '${WANT_PROVISIONER}'." >&2
+      echo "   It may belong to another driver, so it was left unchanged. Re-run deploy.sh with another --storageclass-name." >&2
+      echo "" >&2
+      exit 1
+    fi
+  fi
+
+  # 2. Validate the apply on the API server first. New classes, identical
+  #    classes, and mutable-only updates pass dry run and are applied normally.
+  DRY_RUN_OUT=""
+  if DRY_RUN_OUT="$(printf '%s\n' "${SC_MANIFEST}" | kubectl apply --dry-run=server -f - 2>&1)"; then
+    if [[ -n "${HAVE_PROVISIONER}" ]]; then
+      echo "📦 Applying StorageClass '${STORAGECLASS_NAME}'..."
+    else
+      echo "📦 Creating StorageClass '${STORAGECLASS_NAME}'..."
+    fi
+    printf '%s\n' "${SC_MANIFEST}" | kubectl apply -f -
+  else
+    # 3. Warn and leave the existing StorageClass unchanged only when BOTH hold:
+    #    (a) dry run failed with the 422 immutable-parameters error (matching both
+    #        the legacy "updates to parameters are forbidden" message and
+    #        Kubernetes 1.36+ declarative validation "parameters: ... field is
+    #        immutable"; never match "Forbidden" alone, which also hits 403 RBAC
+    #        denials), and
+    #    (b) comparing immutable fields shows ONLY parameters.mount-options
+    #        differs.
+    SC_IMMUTABLE_TEMPLATE='reclaimPolicy={{.reclaimPolicy}}{{"\n"}}volumeBindingMode={{.volumeBindingMode}}{{"\n"}}{{range $k, $v := .parameters}}parameters.{{$k}}={{$v}}{{"\n"}}{{end}}'
+    WARN_ONLY=false
+    if [[ -n "${HAVE_PROVISIONER}" && "${DRY_RUN_OUT}" == *"is invalid"* && ( "${DRY_RUN_OUT}" == *"updates to parameters are forbidden"* || "${DRY_RUN_OUT}" == *"parameters:"*"field is immutable"* ) ]]; then
+      HAVE_IMMUTABLE_FIELDS="$(kubectl get storageclass -o go-template="${SC_IMMUTABLE_TEMPLATE}" -- "${STORAGECLASS_NAME}")"
+      WANT_IMMUTABLE_FIELDS="$(printf '%s\n' "${SC_MANIFEST}" | kubectl patch --local -f - --type=merge -p '{}' -o go-template="${SC_IMMUTABLE_TEMPLATE}")"
+      # Use sed rather than grep -v so an empty match under set -e doesn't fail.
+      HAVE_OTHER_FIELDS="$(printf '%s\n' "${HAVE_IMMUTABLE_FIELDS}" | sed '/^parameters\.mount-options=/d')"
+      WANT_OTHER_FIELDS="$(printf '%s\n' "${WANT_IMMUTABLE_FIELDS}" | sed '/^parameters\.mount-options=/d')"
+      if [[ "${HAVE_IMMUTABLE_FIELDS}" != "${WANT_IMMUTABLE_FIELDS}" && "${HAVE_OTHER_FIELDS}" == "${WANT_OTHER_FIELDS}" ]]; then
+        WARN_ONLY=true
+      fi
+    fi
+
+    if [[ "${WARN_ONLY}" == "true" ]]; then
+      TMP_BASE="${TMPDIR:-/tmp}"
+      TMP_BASE="${TMP_BASE%/}"
+      SC_MANIFEST_FILE=""
+      if SC_MANIFEST_FILE="$(mktemp "${TMP_BASE:-/}/substrate-storageclass.XXXXXX" 2>/dev/null)"; then
+        if ! printf '%s\n' "${SC_MANIFEST}" > "${SC_MANIFEST_FILE}" 2>/dev/null; then
+          rm -f "${SC_MANIFEST_FILE}" 2>/dev/null || true
+          SC_MANIFEST_FILE=""
+        fi
+      else
+        SC_MANIFEST_FILE=""
+      fi
+      RERUN_CMD="$(printf '%q --project-id %q --volumepool-location %q --volumepool-name %q --storageclass-name %q' \
+        "$0" "${PROJECT_ID}" "${VOLUMEPOOL_LOCATION}" "${VOLUMEPOOL_NAME}" "${STORAGECLASS_NAME}")"
+      # Keep a custom Google service account: without it, the re-run would
+      # create or bind the default one and re-annotate the controller's
+      # Kubernetes service account.
+      if [[ "${CUSTOM_GSA_PROVIDED}" == "true" ]]; then
+        RERUN_CMD="${RERUN_CMD}$(printf ' --service-account %q' "${GCP_SERVICE_ACCOUNT}")"
+      fi
+      echo "" >&2
+      echo "⚠️  [WARNING] StorageClass '${STORAGECLASS_NAME}' already exists with different parameters.mount-options, so it was left unchanged." >&2
+      echo "   Current:" >&2
+      printf '%s\n' "${HAVE_IMMUTABLE_FIELDS}" | sed 's/^/     /' >&2
+      echo "   Template:" >&2
+      printf '%s\n' "${WANT_IMMUTABLE_FIELDS}" | sed 's/^/     /' >&2
+      echo "   StorageClass parameters can't be changed in place." >&2
+      if [[ -n "${SC_MANIFEST_FILE}" ]]; then
+        echo "   To replace the StorageClass with the template's settings in one step" >&2
+        echo "   (avoiding the gcloud and kubectl apply -k gap where creating actors or volumes fails):" >&2
+        printf '     kubectl replace --force -f %q\n' "${SC_MANIFEST_FILE}" >&2
+        echo "   Or delete it and re-run deploy.sh:" >&2
+      else
+        echo "   To use the template's settings, delete and re-run deploy.sh:" >&2
+      fi
+      printf '     kubectl delete storageclass -- %q\n' "${STORAGECLASS_NAME}" >&2
+      printf '     %s\n' "${RERUN_CMD}" >&2
+      echo "   For zero downtime, re-run with a new --storageclass-name instead." >&2
+      echo "   Existing volumes keep the mount-options value they were created with; volumes created without" >&2
+      echo "   one get the driver's defaults when they're next staged on a node (volumes still staged keep" >&2
+      echo "   their current options)." >&2
+      echo "" >&2
+    else
+      # 4. Any other dry-run error (another immutable field, RBAC, webhook,
+      #    API error, or no immutable difference found): surface the API error.
+      echo "" >&2
+      echo "❌ [ERROR] Failed to apply StorageClass '${STORAGECLASS_NAME}':" >&2
+      printf '%s\n' "${DRY_RUN_OUT}" >&2
+      echo "" >&2
+      exit 1
+    fi
+  fi
+fi
+
 echo ""
 echo "================================================================="
 echo "✅ Deployment complete!"
@@ -172,22 +289,3 @@ echo "   - Check controller status : kubectl get pods -n gcp-filestore-csi-drive
 echo "   - Check Substrate driver  : kubectl get csidriverconfig"
 echo "================================================================="
 echo ""
-
-# 5. Optional StorageClass Generation
-if [[ -n "${VOLUMEPOOL_LOCATION:-}" && -n "${VOLUMEPOOL_NAME:-}" ]]; then
-  if [[ -z "${STORAGECLASS_NAME:-}" ]]; then
-    # Open /dev/tty if possible, else standard input
-    if [ -t 0 ]; then
-       read -p "💬 No StorageClass name provided. Enter custom name or press Enter for default [substrate-volumepool-sc]: " USER_SC_NAME
-    else
-       USER_SC_NAME=""
-    fi
-    STORAGECLASS_NAME="${USER_SC_NAME:-substrate-volumepool-sc}"
-  fi
-  echo "📦 Creating StorageClass '${STORAGECLASS_NAME}'..."
-  sed -e "s|<PROJECT_ID>|${PROJECT_ID}|g" \
-      -e "s|<LOCATION>|${VOLUMEPOOL_LOCATION}|g" \
-      -e "s|<VOLUMEPOOL_NAME>|${VOLUMEPOOL_NAME}|g" \
-      -e "s|<STORAGECLASS_NAME>|${STORAGECLASS_NAME}|g" \
-      "${REPO_ROOT}/examples/kubernetes/substrate/storageclass.yaml.tmpl" | kubectl apply -f -
-fi
