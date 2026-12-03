@@ -2355,9 +2355,9 @@ func TestCreateVolume_VolumePoolQuotaCreatedCleanup(t *testing.T) {
 // TestCreateVolume_VolumePoolMountableCheckedBeforeQuota checks that
 // CreateVolume checks whether the volume can be mounted before comparing its
 // quota against the request, so an unmountable volume (such as CREATING,
-// missing a mount point, unknown state, WARM, or COLD) whose quota doesn't
-// match the requested capacity fails with its mountability error rather than a
-// capacity mismatch.
+// missing or partial mount point, unknown state, WARM, or COLD) whose quota
+// doesn't match the requested capacity fails with its mountability error rather
+// than a capacity error.
 func TestCreateVolume_VolumePoolMountableCheckedBeforeQuota(t *testing.T) {
 	const poolPath = "projects/test-project/locations/us-central1/volumePools/my-pool"
 	const volName = "state-quota-vol"
@@ -2372,14 +2372,18 @@ func TestCreateVolume_VolumePoolMountableCheckedBeforeQuota(t *testing.T) {
 	}
 	tests := []struct {
 		name              string
+		quotaDisabled     bool
+		capRange          *csi.CapacityRange // defaults to RequiredBytes: 5 GiB when nil
 		state             string
 		mountPoint        bool
+		ipOnly            bool
+		mountNameOnly     bool
 		quotaMib          int64
 		wantCode          codes.Code
 		wantMsg           string
 		wantNewCode       codes.Code // overrides wantCode for newly created volumes when set
 		wantNewMsg        string     // overrides wantMsg for newly created volumes when set
-		wantNewDeletes    int
+		wantNewDelete     bool
 		wantCapacityBytes int64
 	}{
 		{
@@ -2390,15 +2394,44 @@ func TestCreateVolume_VolumePoolMountableCheckedBeforeQuota(t *testing.T) {
 			wantMsg:  "still being created",
 		},
 		{
-			name:     "CREATING with invalid quota",
+			name:     "CREATING with quota exceeding limit",
+			capRange: &csi.CapacityRange{RequiredBytes: 1 * util.Gb, LimitBytes: 1 * util.Gb},
+			state:    file.VolumePoolVolumeStateCreating,
+			quotaMib: 2048,
+			wantCode: codes.Aborted,
+			wantMsg:  "still being created",
+		},
+		{
+			name:     "CREATING with negative quota",
 			state:    file.VolumePoolVolumeStateCreating,
 			quotaMib: -5,
 			wantCode: codes.Aborted,
 			wantMsg:  "still being created",
 		},
 		{
+			name:     "CREATING with quota above maximum",
+			state:    file.VolumePoolVolumeStateCreating,
+			quotaMib: file.MaxVolumePoolVolumeQuotaMib + 1,
+			wantCode: codes.Aborted,
+			wantMsg:  "still being created",
+		},
+		{
+			name:     "CREATING with zero quota",
+			state:    file.VolumePoolVolumeStateCreating,
+			quotaMib: 0,
+			wantCode: codes.Aborted,
+			wantMsg:  "still being created",
+		},
+		{
 			name:     "unspecified without mount point and mismatched quota",
 			state:    file.VolumePoolVolumeStateUnspecified,
+			quotaMib: 1024,
+			wantCode: codes.Aborted,
+			wantMsg:  "has no mount point yet",
+		},
+		{
+			name:     "empty state without mount point and mismatched quota",
+			state:    "",
 			quotaMib: 1024,
 			wantCode: codes.Aborted,
 			wantMsg:  "has no mount point yet",
@@ -2411,6 +2444,22 @@ func TestCreateVolume_VolumePoolMountableCheckedBeforeQuota(t *testing.T) {
 			wantMsg:  "has no mount point yet",
 		},
 		{
+			name:     "HOT with IP only and mismatched quota",
+			state:    file.VolumePoolVolumeStateHot,
+			ipOnly:   true,
+			quotaMib: 1024,
+			wantCode: codes.Aborted,
+			wantMsg:  "has no mount point yet",
+		},
+		{
+			name:          "HOT with mount name only and mismatched quota",
+			state:         file.VolumePoolVolumeStateHot,
+			mountNameOnly: true,
+			quotaMib:      1024,
+			wantCode:      codes.Aborted,
+			wantMsg:       "has no mount point yet",
+		},
+		{
 			name:       "unknown state with mount point and mismatched quota",
 			state:      "DELETING",
 			mountPoint: true,
@@ -2419,14 +2468,24 @@ func TestCreateVolume_VolumePoolMountableCheckedBeforeQuota(t *testing.T) {
 			wantMsg:    `in state "DELETING", which can't be mounted`,
 		},
 		{
-			name:           "WARM with mismatched quota",
-			state:          file.VolumePoolVolumeStateWarm,
-			quotaMib:       1024,
-			wantCode:       codes.FailedPrecondition,
-			wantMsg:        "is WARM",
-			wantNewCode:    codes.Aborted,
-			wantNewMsg:     "was created WARM",
-			wantNewDeletes: 1,
+			name:          "WARM with mismatched quota",
+			state:         file.VolumePoolVolumeStateWarm,
+			quotaMib:      1024,
+			wantCode:      codes.FailedPrecondition,
+			wantMsg:       "is WARM",
+			wantNewCode:   codes.Aborted,
+			wantNewMsg:    "was created WARM",
+			wantNewDelete: true,
+		},
+		{
+			name:          "WARM with invalid quota",
+			state:         file.VolumePoolVolumeStateWarm,
+			quotaMib:      -5,
+			wantCode:      codes.FailedPrecondition,
+			wantMsg:       "is WARM",
+			wantNewCode:   codes.Aborted,
+			wantNewMsg:    "was created WARM",
+			wantNewDelete: true,
 		},
 		{
 			name:     "COLD with mismatched quota",
@@ -2436,19 +2495,61 @@ func TestCreateVolume_VolumePoolMountableCheckedBeforeQuota(t *testing.T) {
 			wantMsg:  "is COLD",
 		},
 		{
-			name:           "HOT with mount point and mismatched quota",
-			state:          file.VolumePoolVolumeStateHot,
-			mountPoint:     true,
-			quotaMib:       1024,
-			wantCode:       codes.AlreadyExists,
-			wantMsg:        "less than required capacity",
-			wantNewCode:    codes.Internal,
-			wantNewMsg:     "less than required capacity",
-			wantNewDeletes: 1,
+			name:     "COLD with quota above maximum",
+			state:    file.VolumePoolVolumeStateCold,
+			quotaMib: file.MaxVolumePoolVolumeQuotaMib + 1,
+			wantCode: codes.FailedPrecondition,
+			wantMsg:  "is COLD",
+		},
+		{
+			name:          "CREATING with mismatched quota, flag off",
+			quotaDisabled: true,
+			state:         file.VolumePoolVolumeStateCreating,
+			quotaMib:      1024,
+			wantCode:      codes.Aborted,
+			wantMsg:       "still being created",
+		},
+		{
+			name:          "WARM with mismatched quota, flag off",
+			quotaDisabled: true,
+			state:         file.VolumePoolVolumeStateWarm,
+			quotaMib:      1024,
+			wantCode:      codes.FailedPrecondition,
+			wantMsg:       "is WARM",
+			wantNewCode:   codes.Aborted,
+			wantNewMsg:    "was created WARM",
+			wantNewDelete: true,
+		},
+		{
+			name:          "HOT with mount point and mismatched quota",
+			state:         file.VolumePoolVolumeStateHot,
+			mountPoint:    true,
+			quotaMib:      1024,
+			wantCode:      codes.AlreadyExists,
+			wantMsg:       "less than required capacity",
+			wantNewCode:   codes.Internal,
+			wantNewMsg:    "less than required capacity",
+			wantNewDelete: true,
 		},
 		{
 			name:              "HOT with mount point and matching quota",
 			state:             file.VolumePoolVolumeStateHot,
+			mountPoint:        true,
+			quotaMib:          5 * 1024,
+			wantCode:          codes.OK,
+			wantCapacityBytes: 5 * util.Gb,
+		},
+		{
+			name:              "unspecified with mount point and matching quota",
+			state:             file.VolumePoolVolumeStateUnspecified,
+			mountPoint:        true,
+			quotaMib:          5 * 1024,
+			wantCode:          codes.OK,
+			wantCapacityBytes: 5 * util.Gb,
+		},
+		{
+			name:              "empty state with mount point and matching quota",
+			state:             "",
 			mountPoint:        true,
 			quotaMib:          5 * 1024,
 			wantCode:          codes.OK,
@@ -2460,11 +2561,17 @@ func TestCreateVolume_VolumePoolMountableCheckedBeforeQuota(t *testing.T) {
 		for _, tc := range tests {
 			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
 				cs, fs := newVolumePoolTestController(t)
-				cs.config.features.FeatureVolumePools.QuotaEnabled = true
+				cs.config.features.FeatureVolumePools.QuotaEnabled = !tc.quotaDisabled
 				vol := func(name string) *file.PoolVolume {
 					v := &file.PoolVolume{Name: name, State: tc.state, QuotaMib: tc.quotaMib}
 					if tc.mountPoint {
 						v.IpAddress, v.MountName = "10.1.1.9", "vol_state_quota"
+					}
+					if tc.ipOnly {
+						v.IpAddress = "10.1.1.9"
+					}
+					if tc.mountNameOnly {
+						v.MountName = "vol_state_quota"
 					}
 					return v
 				}
@@ -2483,10 +2590,14 @@ func TestCreateVolume_VolumePoolMountableCheckedBeforeQuota(t *testing.T) {
 				}
 
 				req := newVolumePoolCreateRequest(volName, poolPath)
-				req.CapacityRange = &csi.CapacityRange{RequiredBytes: 5 * util.Gb}
+				if tc.capRange != nil {
+					req.CapacityRange = tc.capRange
+				} else {
+					req.CapacityRange = &csi.CapacityRange{RequiredBytes: 5 * util.Gb}
+				}
 				resp, err := cs.CreateVolume(context.Background(), req)
 
-				wantCode, wantMsg, wantDeletes := tc.wantCode, tc.wantMsg, 0
+				wantCode, wantMsg, wantDelete := tc.wantCode, tc.wantMsg, false
 				if mode.createErr == nil {
 					if tc.wantNewCode != codes.OK {
 						wantCode = tc.wantNewCode
@@ -2494,13 +2605,16 @@ func TestCreateVolume_VolumePoolMountableCheckedBeforeQuota(t *testing.T) {
 					if tc.wantNewMsg != "" {
 						wantMsg = tc.wantNewMsg
 					}
-					wantDeletes = tc.wantNewDeletes
+					wantDelete = tc.wantNewDelete
 				}
 				if got := status.Code(err); got != wantCode {
 					t.Fatalf("got error code %v, want %v (error: %v)", got, wantCode, err)
 				}
 				if wantMsg != "" && !strings.Contains(status.Convert(err).Message(), wantMsg) {
 					t.Errorf("error message %q does not contain %q", status.Convert(err).Message(), wantMsg)
+				}
+				if got := fs.calls["CreateVolumePoolVolume"]; got != 1 {
+					t.Errorf("CreateVolumePoolVolume called %d times, want 1", got)
 				}
 				wantGets := 0
 				if mode.createErr != nil {
@@ -2510,13 +2624,16 @@ func TestCreateVolume_VolumePoolMountableCheckedBeforeQuota(t *testing.T) {
 					t.Errorf("GetVolumePoolVolume called %d times, want %d", got, wantGets)
 				}
 				var wantDeleted []string
-				if wantDeletes > 0 {
+				if wantDelete {
 					wantDeleted = []string{volumePath}
 				}
 				if !slices.Equal(deleted, wantDeleted) {
 					t.Errorf("deleted %q, want %q", deleted, wantDeleted)
 				}
 				if wantCode != codes.OK {
+					if resp != nil {
+						t.Errorf("CreateVolume() response = %v, want nil on error", resp)
+					}
 					return
 				}
 				if got := resp.GetVolume().GetCapacityBytes(); got != tc.wantCapacityBytes {
@@ -2524,6 +2641,140 @@ func TestCreateVolume_VolumePoolMountableCheckedBeforeQuota(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestCreateVolume_VolumePoolMountableCheckedBeforeQuotaHTTP runs CreateVolume
+// with --feature-volume-pool-quota=true against the real Filestore client and
+// an HTTP server returning Filestore-style JSON responses to verify mountability
+// runs before quota checks end-to-end.
+func TestCreateVolume_VolumePoolMountableCheckedBeforeQuotaHTTP(t *testing.T) {
+	const (
+		poolPath = "projects/test-project/locations/us-central1/volumePools/my-pool"
+		volName  = "pvc-order-http"
+	)
+	volumePath := poolPath + "/volumes/" + volName
+	errorBody := func(code int, canonicalStatus string) string {
+		return file.FakeVolumePoolError(code, canonicalStatus, "test error").Body
+	}
+
+	tests := []struct {
+		name        string
+		createCode  int
+		createBody  string
+		getBody     string // non-empty when CreateVolume should perform a GET
+		wantCode    codes.Code
+		wantMsg     string
+		wantDeletes int
+	}{
+		{
+			name:       "409 ALREADY_EXISTS then CREATING with mismatched quota",
+			createCode: http.StatusConflict,
+			createBody: errorBody(http.StatusConflict, "ALREADY_EXISTS"),
+			getBody:    fmt.Sprintf(`{"name": %q, "state": "CREATING", "quotaMib": "1024"}`, volumePath),
+			wantCode:   codes.Aborted,
+			wantMsg:    "still being created",
+		},
+		{
+			name:       "429 RESOURCE_EXHAUSTED then WARM with mismatched quota",
+			createCode: http.StatusTooManyRequests,
+			createBody: errorBody(http.StatusTooManyRequests, "RESOURCE_EXHAUSTED"),
+			getBody:    fmt.Sprintf(`{"name": %q, "state": "WARM", "quotaMib": "1024"}`, volumePath),
+			wantCode:   codes.FailedPrecondition,
+			wantMsg:    "is WARM",
+		},
+		{
+			name:       "409 ALREADY_EXISTS then COLD with mismatched quota",
+			createCode: http.StatusConflict,
+			createBody: errorBody(http.StatusConflict, "ALREADY_EXISTS"),
+			getBody:    fmt.Sprintf(`{"name": %q, "state": "COLD", "quotaMib": "1024"}`, volumePath),
+			wantCode:   codes.FailedPrecondition,
+			wantMsg:    "is COLD",
+		},
+		{
+			name:       "new CREATING with mismatched quota is not deleted",
+			createCode: http.StatusOK,
+			createBody: fmt.Sprintf(`{"name": %q, "state": "CREATING", "quotaMib": "1024"}`, volumePath),
+			wantCode:   codes.Aborted,
+			wantMsg:    "still being created",
+		},
+		{
+			name:        "new WARM with mismatched quota takes WARM cleanup",
+			createCode:  http.StatusOK,
+			createBody:  fmt.Sprintf(`{"name": %q, "state": "WARM", "quotaMib": "1024"}`, volumePath),
+			wantCode:    codes.Aborted,
+			wantMsg:     "was created WARM",
+			wantDeletes: 1,
+		},
+		{
+			name:       "409 ALREADY_EXISTS then HOT mountable with mismatched quota",
+			createCode: http.StatusConflict,
+			createBody: errorBody(http.StatusConflict, "ALREADY_EXISTS"),
+			getBody:    fmt.Sprintf(`{"name": %q, "state": "HOT", "mountPoint": {"ipAddress": "10.0.0.5", "mountName": "vol_1"}, "quotaMib": "1024"}`, volumePath),
+			wantCode:   codes.AlreadyExists,
+			wantMsg:    "less than required capacity",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var creates, gets, deletes int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/v1beta1/"+poolPath+"/volumes" && r.URL.Query().Get("volumeId") == volName:
+					creates++
+					w.WriteHeader(tc.createCode)
+					fmt.Fprint(w, tc.createBody)
+				case r.Method == http.MethodGet && r.URL.Path == "/v1beta1/"+volumePath && tc.getBody != "":
+					gets++
+					w.WriteHeader(http.StatusOK)
+					fmt.Fprint(w, tc.getBody)
+				case r.Method == http.MethodDelete && r.URL.Path == "/v1beta1/"+volumePath:
+					deletes++
+					w.WriteHeader(http.StatusOK)
+					fmt.Fprint(w, "{}")
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusNotImplemented)
+				}
+			}))
+			defer server.Close()
+
+			fileService, err := file.NewGCFSService("test", server.Client(), server.URL+"/", "")
+			if err != nil {
+				t.Fatalf("NewGCFSService() error = %v", err)
+			}
+			cs := initTestController(t).(*controllerServer)
+			cs.config.features.FeatureVolumePools = &FeatureVolumePools{Enabled: true, QuotaEnabled: true}
+			cs.config.fileService = fileService
+
+			req := newVolumePoolCreateRequest(volName, poolPath)
+			req.CapacityRange = &csi.CapacityRange{RequiredBytes: 5 * util.Gb}
+			resp, err := cs.CreateVolume(context.Background(), req)
+			if got := status.Code(err); got != tc.wantCode {
+				t.Fatalf("got error code %v, want %v (error: %v)", got, tc.wantCode, err)
+			}
+			if resp != nil {
+				t.Errorf("CreateVolume() response = %v, want nil on error", resp)
+			}
+			if !strings.Contains(status.Convert(err).Message(), tc.wantMsg) {
+				t.Errorf("error message %q does not contain %q", status.Convert(err).Message(), tc.wantMsg)
+			}
+			if creates != 1 {
+				t.Errorf("got %d POST requests, want 1", creates)
+			}
+			wantGets := 0
+			if tc.getBody != "" {
+				wantGets = 1
+			}
+			if gets != wantGets {
+				t.Errorf("got %d GET requests, want %d", gets, wantGets)
+			}
+			if deletes != tc.wantDeletes {
+				t.Errorf("got %d DELETE requests, want %d", deletes, tc.wantDeletes)
+			}
+		})
 	}
 }
 
