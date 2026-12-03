@@ -41,11 +41,39 @@ volume. Customizable parameters for volume creation include:
 | reserved-ip-range | string		              | ""                                     | IP range to allocate Filestore IP Ranges from.<br>This flag is used instead of "reserved-ipv4-cidr" when "connect-mode" is set to "PRIVATE_SERVICE_ACCESS" and the value must be an [allocated IP address range](https://cloud.google.com/compute/docs/ip-addresses/reserve-static-internal-ip-address).<br>The IP range must be large enough to accommodate multiple Filestore IP Ranges of /29 each, /26 if enterprise tier is used. Cannot be used with "PRIVATE_SERVICE_CONNECT". |
 | connect-mode      | "DIRECT_PEERING"<br>"PRIVATE_SERVICE_ACCESS"<br>"PRIVATE_SERVICE_CONNECT" | "DIRECT_PEERING"  | The network connect mode of the Filestore instance.<br>To provision Filestore instance with shared-vpc from service project, "PRIVATE_SERVICE_ACCESS" or "PRIVATE_SERVICE_CONNECT" mode must be used. "PRIVATE_SERVICE_CONNECT" requires an existing service connection policy and the driver currently only supports IPv4 endpoints. The PSC endpoint is created in the VPC host project unless "psc-endpoint-project" is specified. See the [Filestore PSC documentation](https://cloud.google.com/filestore/docs/configure-psc). |
 | psc-endpoint-project | string               | ""                                     | Consumer service project in which the Private Service Connect endpoint is set up. Only applicable when "connect-mode" is set to "PRIVATE_SERVICE_CONNECT" on a Shared VPC. If not specified, the endpoint is created in the VPC host project. |
+| psc-endpoint-subnetwork | string            | ""                                     | Subnetwork for the PSC endpoint IP in manual PSC mode (`--psc-endpoint-creation-mode=manual` with `connect-mode: PRIVATE_SERVICE_CONNECT`). Recommended full resource path `projects/HOST_PROJECT/regions/REGION/subnetworks/SUBNET` (or full `https://` compute URL); short names resolve in the network project and instance region. Overrides `--psc-endpoint-subnetwork` and `gce.conf` `subnetwork-name`. |
 | instance-encryption-kms-key | string        | ""                                     | Fully qualified resource identifier for the key to use to encrypt new instances. |
 
 For Kubernetes clusters, these parameters are specified in the StorageClass.
 
 Note that non-default networks require extra [firewall setup](https://cloud.google.com/filestore/docs/configuring-firewall)
+
+### PSC Manual Endpoint Creation Mode
+When Service Connection Policies (SCA) are not available or Filestore-managed PSC endpoint creation (`auto`, default) is not used, the controller can manage consumer PSC endpoints directly:
+
+- **Driver flags**: Set `--psc-endpoint-creation-mode=manual` (and optionally `--psc-endpoint-subnetwork` for the cluster default).
+- **Subnetwork parameter (`psc-endpoint-subnetwork`)**: Optional StorageClass override when `connect-mode: PRIVATE_SERVICE_CONNECT`. Both full resource paths and short names are accepted; the full form `projects/HOST_PROJECT/regions/REGION/subnetworks/SUBNET` (`https://` compute URL prefixes also accepted) is recommended. Short names resolve in the network project (`gce.conf` `network-project-id`, else cluster project) and the instance region. Full paths must match the instance region and resolved network project.
+- **Subnetwork precedence**: StorageClass `psc-endpoint-subnetwork` > `--psc-endpoint-subnetwork` flag > `gce.conf` `subnetwork-name` (returns `FailedPrecondition` if none is set).
+- **Protocol & performance**: Requires NFSv4.1 (`protocol: NFS_V4_1` in StorageClass and `--feature-nfs-v4` on the driver). For scale-out tiers, a `VolumeAttributesClass` specifying performance configuration may also be required.
+- **IAM (self-managed clusters)**: The controller service account requires `roles/compute.networkAdmin` in addition to Filestore CSI driver permissions.
+- **Resources created**: A regional internal Compute `Address` and PSC `ForwardingRule` named `<instance>-psc` in the cluster project, registered on the Filestore instance as a `USER_CREATED` PSC endpoint.
+
+Example StorageClass:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: filestore-psc-manual
+provisioner: filestore.csi.storage.gke.io
+parameters:
+  tier: zonal
+  connect-mode: PRIVATE_SERVICE_CONNECT
+  protocol: NFS_V4_1
+  network: projects/HOST_PROJECT/global/networks/VPC_NAME
+  psc-endpoint-subnetwork: projects/HOST_PROJECT/regions/REGION/subnetworks/SUBNET
+volumeBindingMode: WaitForFirstConsumer
+```
 
 ## Current supported Features
 * Volume resizing: CSI Filestore driver supports volume expansion for all supported Filestore tiers. See user-guide [here](docs/kubernetes/resize.md). Volume expansion feature is beta in kubernetes 1.16+.
