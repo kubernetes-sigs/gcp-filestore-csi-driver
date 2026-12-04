@@ -13,7 +13,7 @@
 # (path_config_source) below, with watched_directory in the SDS secrets. Do not
 # move them back inline under common_tls_context.tls_certificates or
 # validation_context: Envoy then reads them once at startup and keeps serving
-# the old certificate until it expires (b/586528501, about 24h after the pod
+# the old certificate until it expires (about 24h after the pod
 # starts). envoy_config_test.go guards this.
 #
 # path_config_source deliberately has no watched_directory. Envoy then reloads
