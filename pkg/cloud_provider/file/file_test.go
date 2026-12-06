@@ -1775,3 +1775,42 @@ func TestFakeVolumePoolFullPoolBeforeName(t *testing.T) {
 		t.Errorf("GetVolumePoolVolume for a missing volume: error = %v, want an HTTP 404 without an error reason", err)
 	}
 }
+
+func TestCreateBackupURI(t *testing.T) {
+	cases := []struct {
+		name            string
+		serviceLocation string
+		backupLocation  string
+		wantRegion      string
+		wantErr         bool
+	}{
+		{name: "us-central1 region", serviceLocation: "us-central1", wantRegion: "us-central1"},
+		{name: "europe-west4 region", serviceLocation: "europe-west4", wantRegion: "europe-west4"},
+		{name: "northamerica-northeast1 region", serviceLocation: "northamerica-northeast1", wantRegion: "northamerica-northeast1"},
+		{name: "me-central2 region", serviceLocation: "me-central2", wantRegion: "me-central2"},
+		{name: "three-token region", serviceLocation: "us-east-west1", wantRegion: "us-east-west1"},
+		{name: "three-token zone", serviceLocation: "us-central1-a", wantRegion: "us-central1"},
+		{name: "four-token zone", serviceLocation: "us-east-west1-b", wantRegion: "us-east-west1"},
+		{name: "explicit backupLocation override", serviceLocation: "us-east-west1-b", backupLocation: "us-central1", wantRegion: "us-central1"},
+		{name: "explicit three-token override", serviceLocation: "us-central1-a", backupLocation: "us-east-west1", wantRegion: "us-east-west1"},
+		{name: "explicit zone rejected", serviceLocation: "us-east-west1-b", backupLocation: "us-east-west1-b", wantErr: true},
+		{name: "invalid multi-token location", serviceLocation: "us-central1-1-2-3", wantErr: true},
+		{name: "global rejected", serviceLocation: "us-central1-a", backupLocation: "global", wantErr: true},
+		{name: "single token rejected", serviceLocation: "us", wantErr: true},
+		{name: "empty location", serviceLocation: "", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotURI, uriRegion, err := CreateBackupURI(tc.serviceLocation, "test-proj", "bk-1", tc.backupLocation)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("CreateBackupURI(%q, %q) err = %v, wantErr %v", tc.serviceLocation, tc.backupLocation, err, tc.wantErr)
+			}
+			if !tc.wantErr {
+				wantURI := "projects/test-proj/locations/" + tc.wantRegion + "/backups/bk-1"
+				if uriRegion != tc.wantRegion || gotURI != wantURI {
+					t.Errorf("got (%q, %q), want (%q, %q)", gotURI, uriRegion, wantURI, tc.wantRegion)
+				}
+			}
+		})
+	}
+}
