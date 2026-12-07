@@ -93,6 +93,19 @@ func NewFakeServiceForMultishare(instances []*MultishareInstance, shares []*Shar
 }
 
 func (manager *fakeServiceManager) CreateInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error) {
+	var net Network
+	var nfsExportOpts []*NfsExportOptions
+	if !obj.ManualPSC {
+		net = Network{
+			Name:                  obj.Network.Name,
+			Ip:                    "1.1.1.1",
+			ReservedIpRange:       obj.Network.ReservedIpRange,
+			ConnectMode:           obj.Network.ConnectMode,
+			PscEndpointProject:    obj.Network.PscEndpointProject,
+			PscRequestedIPAddress: obj.Network.PscRequestedIPAddress,
+		}
+		nfsExportOpts = obj.NfsExportOptions
+	}
 	instance := &ServiceInstance{
 		Project:  defaultProject,
 		Location: defaultZone,
@@ -102,18 +115,13 @@ func (manager *fakeServiceManager) CreateInstance(ctx context.Context, obj *Serv
 			Name:      obj.Volume.Name,
 			SizeBytes: obj.Volume.SizeBytes,
 		},
-		Network: Network{
-			Name:               obj.Network.Name,
-			Ip:                 "1.1.1.1",
-			ReservedIpRange:    obj.Network.ReservedIpRange,
-			ConnectMode:        obj.Network.ConnectMode,
-			PscEndpointProject: obj.Network.PscEndpointProject,
-		},
+		Network:          net,
 		Labels:           obj.Labels,
 		State:            "READY",
 		BackupSource:     obj.BackupSource,
-		NfsExportOptions: obj.NfsExportOptions,
+		NfsExportOptions: nfsExportOpts,
 		Protocol:         obj.Protocol,
+		ManualPSC:        obj.ManualPSC,
 	}
 
 	manager.createdInstances[obj.Name] = instance
