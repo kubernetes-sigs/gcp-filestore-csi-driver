@@ -243,6 +243,8 @@ type Service interface {
 	ListInstances(ctx context.Context, obj *ServiceInstance) ([]*ServiceInstance, error)
 	ResizeInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error)
 	UpdateInstancePerformance(ctx context.Context, obj *ServiceInstance, perfConfig *PerformanceConfig) error
+	GetPscServiceAttachment(ctx context.Context, obj *ServiceInstance) (*PscInstanceInfo, error)
+	RegisterPscEndpoint(ctx context.Context, obj *ServiceInstance, network, connectionID, ipAddress string) error
 	GetBackup(ctx context.Context, backupUri string) (*Backup, error)
 	CreateBackup(ctx context.Context, backupInfo *BackupInfo) (*filev1beta1.Backup, error)
 	DeleteBackup(ctx context.Context, backupId string) error
@@ -1847,4 +1849,129 @@ func (manager *gcfsServiceManager) DeleteVolumePoolVolume(ctx context.Context, n
 		return volumePoolResponseError(resp, "DeleteVolume")
 	}
 	return nil
+}
+
+// Raw v1beta1 REST helpers for manual PSC endpoints. These fields (serviceAttachmentUri,
+// pscEndpointCreationMode, userCreatedPscEndpoints) are not in the generated Go client yet,
+// so the calls use raw REST; remove once the generated client supports them.
+
+const PscEndpointCreationModeUserCreated = "USER_CREATED"
+
+type UserCreatedPscEndpoint struct {
+	ConnectionID string `json:"connectionId"`
+	IPAddress    string `json:"ipAddress"`
+}
+
+type PscInstanceInfo struct {
+	ServiceAttachmentURI    string
+	Network                 string
+	PscEndpointCreationMode string
+	UserCreatedPscEndpoints []UserCreatedPscEndpoint
+}
+
+type rawPscNetworkCfg struct {
+	Network                 string                   `json:"network,omitempty"`
+	Modes                   []string                 `json:"modes,omitempty"`
+	ConnectMode             string                   `json:"connectMode,omitempty"`
+	PscEndpointCreationMode string                   `json:"pscEndpointCreationMode,omitempty"`
+	UserCreatedPscEndpoints []UserCreatedPscEndpoint `json:"userCreatedPscEndpoints,omitempty"`
+}
+
+func (manager *gcfsServiceManager) GetPscServiceAttachment(ctx context.Context, obj *ServiceInstance) (*PscInstanceInfo, error) {
+	if obj == nil {
+		return nil, fmt.Errorf("nil instance")
+	}
+	uri := instanceURI(obj.Project, obj.Location, obj.Name)
+	resp, err := manager.executeRESTRequest(ctx, http.MethodGet, escapeResourceName(uri), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, volumePoolResponseError(resp, "GetPscServiceAttachment")
+	}
+
+	var raw struct {
+		ServiceAttachmentURI string             `json:"serviceAttachmentUri,omitempty"`
+		Networks             []rawPscNetworkCfg `json:"networks,omitempty"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, fmt.Errorf("failed to decode Filestore instance %s: %w", uri, err)
+	}
+	info := &PscInstanceInfo{ServiceAttachmentURI: raw.ServiceAttachmentURI}
+	if len(raw.Networks) > 0 {
+		n := raw.Networks[0]
+		info.Network = n.Network
+		info.PscEndpointCreationMode = n.PscEndpointCreationMode
+		info.UserCreatedPscEndpoints = append([]UserCreatedPscEndpoint(nil), n.UserCreatedPscEndpoints...)
+	}
+	return info, nil
+}
+
+func (manager *gcfsServiceManager) RegisterPscEndpoint(ctx context.Context, obj *ServiceInstance, network, connectionID, ipAddress string) error {
+	if obj == nil {
+		return fmt.Errorf("nil instance")
+	}
+	uri := instanceURI(obj.Project, obj.Location, obj.Name)
+	patchReq := struct {
+		Networks   []rawPscNetworkCfg             `json:"networks"`
+		FileShares []*filev1beta1.FileShareConfig `json:"fileShares,omitempty"`
+	}{
+		Networks: []rawPscNetworkCfg{{
+			Network:                 network,
+			Modes:                   []string{"MODE_IPV4"},
+			ConnectMode:             "PRIVATE_SERVICE_CONNECT",
+			PscEndpointCreationMode: PscEndpointCreationModeUserCreated,
+			UserCreatedPscEndpoints: []UserCreatedPscEndpoint{{ConnectionID: connectionID, IPAddress: ipAddress}},
+		}},
+	}
+	updateMask := "networks"
+	if len(obj.NfsExportOptions) > 0 {
+		patchReq.FileShares = []*filev1beta1.FileShareConfig{{
+			Name: obj.Volume.Name, CapacityGb: util.RoundBytesToGb(obj.Volume.SizeBytes),
+			NfsExportOptions: extractNfsShareExportOptions(obj.NfsExportOptions, network),
+		}}
+		updateMask = "networks,fileShares"
+	}
+
+	endpointURI := fmt.Sprintf("%s?updateMask=%s", escapeResourceName(uri), url.QueryEscape(updateMask))
+	klog.V(4).Infof("Registering PSC endpoint for instance %s (network=%q, connectionId=%q, ip=%q, updateMask=%q)", uri, network, connectionID, ipAddress, updateMask)
+	resp, err := manager.executeRESTRequest(ctx, http.MethodPatch, endpointURI, patchReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		apiErr := volumePoolResponseError(resp, "RegisterPscEndpoint")
+		if isUnknownPscFieldError(apiErr) {
+			return common.NewTemporaryError(codes.FailedPrecondition, fmt.Errorf("Filestore manual PSC fields were rejected by API (project %s may be missing visibility label): %w", obj.Project, apiErr))
+		}
+		if IsFailedPreconditionErr(apiErr) {
+			return common.NewTemporaryError(codes.FailedPrecondition, apiErr)
+		}
+		return apiErr
+	}
+
+	var op filev1beta1.Operation
+	if err := json.NewDecoder(resp.Body).Decode(&op); err != nil {
+		return fmt.Errorf("failed to decode RegisterPscEndpoint operation response for %s: %w", uri, err)
+	}
+	if op.Done {
+		_, err := isOpDone(&op)
+		return err
+	}
+	if op.Name == "" {
+		return fmt.Errorf("RegisterPscEndpoint returned incomplete operation without name")
+	}
+	return manager.waitForOp(ctx, &op)
+}
+
+func isUnknownPscFieldError(err error) bool {
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+		return false
+	}
+	msg := apiErr.Body + " " + apiErr.Message
+	return strings.Contains(msg, "pscEndpointCreationMode") || strings.Contains(msg, "userCreatedPscEndpoints") || strings.Contains(msg, "Unknown name")
 }
