@@ -62,7 +62,7 @@ type ConfigGlobal struct {
 	ApiEndpoint      string `gcfg:"api-endpoint"`
 }
 
-func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string) (*Cloud, error) {
+func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint, computeServiceEndpoint, pscEndpointSubnetwork string) (*Cloud, error) {
 	configFile, err := maybeReadConfig(configPath)
 	if err != nil {
 		return nil, err
@@ -83,7 +83,7 @@ func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceE
 		return nil, fmt.Errorf("failed to initialize Filestore service: %w", err)
 	}
 
-	resolvedComputeEndpoint := ResolveComputeEndpoint("", configFile)
+	resolvedComputeEndpoint := ResolveComputeEndpoint(computeServiceEndpoint, configFile)
 	computeSvc, err := compute.NewComputeService(version, client, resolvedComputeEndpoint)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize Compute service: %w", err)
@@ -94,11 +94,12 @@ func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceE
 		return nil, fmt.Errorf("failed to initialize project information: %w", err)
 	}
 	return &Cloud{
-		Config:  configFile,
-		File:    file,
-		Compute: computeSvc,
-		Project: project,
-		Zone:    zone,
+		Config:                configFile,
+		File:                  file,
+		Compute:               computeSvc,
+		Project:               project,
+		Zone:                  zone,
+		PSCEndpointSubnetwork: pscEndpointSubnetwork,
 	}, nil
 }
 

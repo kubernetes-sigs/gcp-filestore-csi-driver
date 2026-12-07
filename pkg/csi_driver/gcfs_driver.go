@@ -56,23 +56,24 @@ const (
 )
 
 type GCFSDriverConfig struct {
-	Name              string          // Driver name
-	Version           string          // Driver version
-	NodeName          string          // Node name
-	RunController     bool            // Run CSI controller service
-	RunNode           bool            // Run CSI node service
-	Mounter           mount.Interface // Mount library
-	Cloud             *cloud.Cloud    // Cloud provider
-	MetadataService   metadataservice.Service
-	EnableMultishare  bool
-	Reconciler        *MultishareReconciler
-	Metrics           *metrics.MetricsManager
-	EcfsDescription   string
-	IsRegional        bool
-	ClusterName       string
-	FeatureOptions    *GCFSDriverFeatureOptions
-	ExtraVolumeLabels map[string]string
-	TagManager        cloud.TagService
+	Name                    string          // Driver name
+	Version                 string          // Driver version
+	NodeName                string          // Node name
+	RunController           bool            // Run CSI controller service
+	RunNode                 bool            // Run CSI node service
+	Mounter                 mount.Interface // Mount library
+	Cloud                   *cloud.Cloud    // Cloud provider
+	MetadataService         metadataservice.Service
+	EnableMultishare        bool
+	Reconciler              *MultishareReconciler
+	Metrics                 *metrics.MetricsManager
+	EcfsDescription         string
+	IsRegional              bool
+	ClusterName             string
+	FeatureOptions          *GCFSDriverFeatureOptions
+	ExtraVolumeLabels       map[string]string
+	TagManager              cloud.TagService
+	PSCEndpointCreationMode string
 }
 
 type GCFSDriver struct {
@@ -165,6 +166,14 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 	if !config.RunController && !config.RunNode {
 		return nil, fmt.Errorf("must run at least one controller or node service")
 	}
+	pscMode := PSCEndpointModeAuto
+	if config.PSCEndpointCreationMode != "" {
+		validated, err := ValidatePSCEndpointMode(config.PSCEndpointCreationMode)
+		if err != nil {
+			return nil, err
+		}
+		pscMode = validated
+	}
 
 	driver := &GCFSDriver{
 		config: config,
@@ -221,6 +230,7 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 			features:          config.FeatureOptions,
 			extraVolumeLabels: config.ExtraVolumeLabels,
 			tagManager:        config.TagManager,
+			pscEndpointMode:   pscMode,
 		})
 	}
 

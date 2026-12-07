@@ -3562,3 +3562,93 @@ func TestControllerModifyVolume_VolumePoolNotSupported(t *testing.T) {
 		t.Fatalf("expected InvalidArgument, got: %v", err)
 	}
 }
+
+func TestGenerateNewFileInstance_PscRequestedIPAddress(t *testing.T) {
+	cs := initTestController(t).(*controllerServer)
+	cs.config.tagManager = cloud.NewFakeTagManagerForSanityTests()
+	caps := []*csi.VolumeCapability{
+		{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+		},
+	}
+
+	// Valid PSC requested IP in auto mode
+	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		Name:               "vol-req-ip",
+		VolumeCapabilities: caps,
+		Parameters: map[string]string{
+			ParamConnectMode:           privateServiceConnect,
+			ParamPscRequestedIPAddress: "10.1.2.3",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume with valid psc-requested-ip-address failed: %v", err)
+	}
+	inst, err := cs.config.fileService.GetInstance(context.Background(), &file.ServiceInstance{
+		Project: testProject, Location: testZone, Name: "vol-req-ip",
+	})
+	if err != nil {
+		t.Fatalf("GetInstance failed: %v", err)
+	}
+	if inst.Network.PscRequestedIPAddress != "10.1.2.3" {
+		t.Errorf("PscRequestedIPAddress = %q, want 10.1.2.3 (resp=%+v)", inst.Network.PscRequestedIPAddress, resp)
+	}
+
+	// Rejected without PRIVATE_SERVICE_CONNECT
+	if _, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		Name:               "vol-req-ip-bad-mode",
+		VolumeCapabilities: caps,
+		Parameters: map[string]string{
+			ParamConnectMode:           directPeering,
+			ParamPscRequestedIPAddress: "10.1.2.3",
+		},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("expected InvalidArgument without PSC connect mode, got %v", err)
+	}
+
+	// Rejected for invalid IP
+	if _, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		Name:               "vol-req-ip-invalid",
+		VolumeCapabilities: caps,
+		Parameters: map[string]string{
+			ParamConnectMode:           privateServiceConnect,
+			ParamPscRequestedIPAddress: "not-an-ip",
+		},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("expected InvalidArgument for invalid IP, got %v", err)
+	}
+}
+
+func TestResolvePSCEndpointMode(t *testing.T) {
+	if mode, err := resolvePSCEndpointMode(nil, ""); err != nil || mode != PSCEndpointModeAuto {
+		t.Errorf("empty default: got (%q, %v), want (auto, nil)", mode, err)
+	}
+	if mode, err := resolvePSCEndpointMode(nil, "manual"); err != nil || mode != PSCEndpointModeManual {
+		t.Errorf("manual default: got (%q, %v), want (manual, nil)", mode, err)
+	}
+	if _, err := resolvePSCEndpointMode(nil, "bogus"); err == nil {
+		t.Errorf("expected error for invalid mode")
+	}
+}
+
+func TestPscEndpointSubnetwork_RejectedOutsideManualPSC(t *testing.T) {
+	cs := initTestController(t).(*controllerServer)
+	caps := []*csi.VolumeCapability{{
+		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+	}}
+	for _, params := range []map[string]string{
+		{ParamConnectMode: privateServiceConnect, ParamPscEndpointSubnetwork: "sub"},
+		{ParamConnectMode: privateServiceConnect, "PSC-Endpoint-Subnetwork": "sub"},
+		{ParamConnectMode: directPeering, ParamPscEndpointSubnetwork: "sub"},
+		{paramMultishare: "true", ParamPscEndpointSubnetwork: "sub"},
+		{paramKeyVolumePool: "projects/p/locations/us-central1/volumePools/vp", ParamPscEndpointSubnetwork: "sub"},
+	} {
+		if _, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+			Name: "vol-reject-sub", VolumeCapabilities: caps, Parameters: params,
+		}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("params %+v: got %v, want InvalidArgument", params, err)
+		}
+	}
+}

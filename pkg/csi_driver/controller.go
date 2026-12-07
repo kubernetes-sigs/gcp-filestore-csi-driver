@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -86,13 +87,19 @@ const (
 
 // CreateVolume parameters
 const (
-	paramTier                      = "tier"
-	paramLocation                  = "location"
-	paramNetwork                   = "network"
-	ParamReservedIPV4CIDR          = "reserved-ipv4-cidr"
-	ParamReservedIPRange           = "reserved-ip-range"
-	ParamConnectMode               = "connect-mode"
-	ParamPscEndpointProject        = "psc-endpoint-project"
+	paramTier               = "tier"
+	paramLocation           = "location"
+	paramNetwork            = "network"
+	ParamReservedIPV4CIDR   = "reserved-ipv4-cidr"
+	ParamReservedIPRange    = "reserved-ip-range"
+	ParamConnectMode        = "connect-mode"
+	ParamPscEndpointProject = "psc-endpoint-project"
+	// ParamPscEndpointSubnetwork specifies the subnetwork for the PSC endpoint IP in manual mode
+	// (precedence: StorageClass param > --psc-endpoint-subnetwork > gce.conf subnetwork-name).
+	// Full resource path (projects/<network-project>/regions/<region>/subnetworks/<subnet>) is recommended;
+	// short names resolve in the network project and instance region.
+	ParamPscEndpointSubnetwork     = "psc-endpoint-subnetwork"
+	ParamPscRequestedIPAddress     = "psc-requested-ip-address"
 	paramMultishare                = "multishare"
 	ParamInstanceEncryptionKmsKey  = "instance-encryption-kms-key"
 	ParamMultishareInstanceScLabel = "instance-storageclass-label"
@@ -172,6 +179,7 @@ type controllerServerConfig struct {
 	features             *GCFSDriverFeatureOptions
 	extraVolumeLabels    map[string]string
 	tagManager           cloud.TagService
+	pscEndpointMode      string
 }
 
 func newControllerServer(config *controllerServerConfig) csi.ControllerServer {
@@ -208,6 +216,9 @@ func (m *controllerServer) Run(stopCh <-chan struct{}) {
 func (s *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	volumePoolPath := req.GetParameters()[paramKeyVolumePool]
 	if volumePoolPath != "" {
+		if hasParamIgnoreCase(req.GetParameters(), ParamPscEndpointSubnetwork) {
+			return nil, status.Errorf(codes.InvalidArgument, "%s parameter can only be used in PSC manual mode with %s", ParamPscEndpointSubnetwork, privateServiceConnect)
+		}
 		if s.config.features.FeatureVolumePools == nil || !s.config.features.FeatureVolumePools.Enabled {
 			return nil, status.Error(codes.FailedPrecondition, "cannot create volume pool volume: Volume Pools feature is disabled")
 		}
@@ -215,12 +226,21 @@ func (s *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	}
 
 	if strings.ToLower(req.GetParameters()[paramMultishare]) == "true" {
+		mode, err := resolvePSCEndpointMode(req.GetParameters(), s.config.pscEndpointMode)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if mode == PSCEndpointModeManual {
+			return nil, status.Error(codes.InvalidArgument, "multishare volumes are not supported in PSC manual endpoint creation mode")
+		}
+		if hasParamIgnoreCase(req.GetParameters(), ParamPscEndpointSubnetwork) {
+			return nil, status.Errorf(codes.InvalidArgument, "%s parameter can only be used in PSC manual mode with %s", ParamPscEndpointSubnetwork, privateServiceConnect)
+		}
 		if s.config.multiShareController == nil {
 			return nil, status.Error(codes.InvalidArgument, "multishare controller not enabled")
 		}
 		start := time.Now()
 		var response *csi.CreateVolumeResponse
-		var err error
 		if s.config.features.FeatureStateful.Enabled {
 			response, err = s.config.statefulController.CreateVolume(ctx, req)
 		} else {
@@ -752,6 +772,7 @@ func (s *controllerServer) generateNewFileInstance(name string, capBytes int64, 
 	network := defaultNetwork
 	connectMode := directPeering
 	pscEndpointProject := ""
+	pscRequestedIPAddress := ""
 	reservedIPRange := ""
 	reservedIPV4CIDR := ""
 	kmsKeyName := ""
@@ -787,6 +808,10 @@ func (s *controllerServer) generateNewFileInstance(name string, capBytes int64, 
 			}
 		case ParamPscEndpointProject:
 			pscEndpointProject = v
+		case ParamPscEndpointSubnetwork:
+			return nil, fmt.Errorf("%s parameter can only be used in PSC manual mode with %s", ParamPscEndpointSubnetwork, privateServiceConnect)
+		case ParamPscRequestedIPAddress:
+			pscRequestedIPAddress = v
 		case ParamInstanceEncryptionKmsKey:
 			kmsKeyName = v
 		case ParamReservedIPV4CIDR:
@@ -818,6 +843,17 @@ func (s *controllerServer) generateNewFileInstance(name string, capBytes int64, 
 			ParamPscEndpointProject,
 		)
 	}
+	if pscRequestedIPAddress != "" {
+		if connectMode != privateServiceConnect {
+			return nil, fmt.Errorf(
+				"%s parameter can only be used with PRIVATE_SERVICE_CONNECT",
+				ParamPscRequestedIPAddress,
+			)
+		}
+		if ip := net.ParseIP(pscRequestedIPAddress); ip == nil || ip.To4() == nil {
+			return nil, fmt.Errorf("invalid %s %q: must be a valid IPv4 address", ParamPscRequestedIPAddress, pscRequestedIPAddress)
+		}
+	}
 
 	switch fileProtocol {
 	case v4_1FileProtocol:
@@ -845,9 +881,10 @@ func (s *controllerServer) generateNewFileInstance(name string, capBytes int64, 
 		Location: location,
 		Tier:     tier,
 		Network: file.Network{
-			Name:               network,
-			ConnectMode:        connectMode,
-			PscEndpointProject: pscEndpointProject,
+			Name:                  network,
+			ConnectMode:           connectMode,
+			PscEndpointProject:    pscEndpointProject,
+			PscRequestedIPAddress: pscRequestedIPAddress,
 		},
 		Volume: file.Volume{
 			Name:      newInstanceVolume,
