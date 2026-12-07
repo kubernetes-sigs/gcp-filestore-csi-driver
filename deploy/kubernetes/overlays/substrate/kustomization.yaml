@@ -8,11 +8,12 @@
 #   1. Render serviceaccount_patch.yaml from serviceaccount_patch.yaml.tmpl.
 #   2. Apply Kustomize:
 #        kubectl apply -k deploy/kubernetes/overlays/substrate/
+#   3. Register the Substrate CsiDriver resource:
+#        kubectl ate --preview create csi-driver -f deploy/kubernetes/overlays/substrate/csi_driver.yaml
 #
 # Components Included:
 # - Base upstream CSI Driver deployment (../stable-master)
 # - gRPC ClusterIP Service for Substrate control-plane connectivity (service.yaml)
-# - Substrate CSIDriverConfig registration CR (csi_driver_config.yaml)
 # - Envoy configuration map (envoy_configmap.yaml)
 # - Controller Workload Identity, role label, and envoy mTLS proxy patch (controller_patch.yaml)
 # - Node DaemonSet role label and bidirectional mount propagation patch (node_patch.yaml)
@@ -23,7 +24,6 @@ kind: Kustomization
 resources:
 - ../stable-master
 - service.yaml
-- csi_driver_config.yaml
 - envoy_configmap.yaml
 patches:
 - path: controller_patch.yaml

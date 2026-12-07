@@ -1,0 +1,28 @@
+# Substrate CsiDriver resource (ateapi.CsiDriver protojson, Substrate v1.1+).
+#
+# Global-scoped control-plane resource managed with `kubectl ate` (not a
+# Kubernetes CRD, so it is not listed in kustomization.yaml).
+#
+# Register with:
+#   kubectl ate --preview create csi-driver -f deploy/kubernetes/overlays/substrate/csi_driver.yaml
+#
+# Key fields:
+# 1. metadata.name: csi-filestore
+#    - DNS-1123 label (no dots), referenced by ExternalVolumeClass.csi.csiDriver.name.
+# 2. driverName: filestore.csi.storage.gke.io
+#    - Standard CSI driver name. On worker nodes, atelet dials
+#      /var/lib/kubelet/plugins/filestore.csi.storage.gke.io/csi.sock directly.
+# 3. controllerEndpoint: csi-filestore-controller.gcp-filestore-csi-driver.svc.cluster.local:10000
+#    - Cluster DNS host and port of the Envoy mTLS proxy fronting the controller.
+# 4. tls.serverName: csi-filestore-controller.gcp-filestore-csi-driver.svc
+#    - Expected SAN issued by servicedns.podcert.ate.dev/identity (the .svc form,
+#      without .cluster.local). Setting tls enables pod-identity mTLS.
+
+metadata:
+  name: csi-filestore
+driverName: filestore.csi.storage.gke.io
+controllerEndpoint:
+  host: csi-filestore-controller.gcp-filestore-csi-driver.svc.cluster.local
+  port: 10000
+tls:
+  serverName: csi-filestore-controller.gcp-filestore-csi-driver.svc

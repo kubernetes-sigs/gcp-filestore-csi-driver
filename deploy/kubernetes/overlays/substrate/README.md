@@ -13,13 +13,15 @@ This overlay enables the **GCP Filestore CSI Driver** to integrate natively with
 | **Node DaemonSet Patch** | `node_patch.yaml` | 1. Adds label `role: node-plugin`.<br>2. Mounts `/var/lib/ateom-gvisor` (Substrate up to release-0.2) and `/var/lib/ate` (Substrate release-0.3 and later) with `mountPropagation: Bidirectional` so NFS mounts are accessible to Substrate actors. |
 | **Envoy mTLS Config** | `envoy_configmap.yaml` | Envoy bootstrap plus two file-based SDS secrets: the serving certificate (`/run/servicedns/credential-bundle.pem`, a `podCertificate` projection) and the client CA bundle (`/run/podidentity-ca/trust-bundle.pem`, a `clusterTrustBundle` projection), with the client SAN pinned to `spiffe://cluster.local/ns/ate-system/sa/ate-api-server`. Kubelet rotates both in place, and Envoy reloads them through SDS `watched_directory` without a restart (see [Certificate rotation](#-certificate-rotation)). |
 | **gRPC Controller Service** | `service.yaml` | Creates `Service/csi-filestore-controller` (port `10000` -> targetPort `10000` over mTLS) selecting `app=gcp-filestore-csi-driver` and `role=controller-plugin`, guaranteeing traffic reaches only the controller. |
-| **Substrate Driver Config** | `csi_driver_config.yaml` | Registers the driver (`ate.dev/v1`, Substrate v1.0.0-rc.1 and later) with Substrate pointing to the internal cluster DNS gRPC endpoint. |
+| **Substrate CSI Driver** | `csi_driver.yaml` | Registers the global-scoped `CsiDriver` resource (`csi-filestore`, Substrate v1.1+) with Substrate via `kubectl ate`, pointing to the internal cluster DNS gRPC endpoint. |
 
 ---
 
 ## 📋 Prerequisites & IAM Setup
 
-1. **Deploy Substrate**: The `deploy.sh` script creates a `CSIDriverConfig` custom resource. This requires the Substrate system to be deployed on your GKE cluster first to provide the `CSIDriverConfig` CRD. Please follow the installation steps here: [Substrate GKE Quickstart](https://github.com/agent-substrate/substrate/tree/main#gke-quickstart-development).
+1. **Deploy Substrate (v1.1+) with `ExternalVolumes` preview enabled**: `deploy.sh` registers a `CsiDriver` resource (and optionally an `ExternalVolumeClass`) through the Substrate control plane using `kubectl ate --preview`. Deploy Substrate v1.1+ with `--preview=ExternalVolumes` enabled on `ate-api-server`, and install the matching `kubectl-ate` binary on your `PATH` with global permissions to create `CsiDriver` and `ExternalVolumeClass` resources. See the [Substrate GKE Quickstart](https://github.com/agent-substrate/substrate/tree/main#gke-quickstart-development) and [Substrate CSI Volumes Guide](https://github.com/agent-substrate/substrate/blob/main/docs/guides/csi-volumes.md).
+   > [!IMPORTANT]
+   > **Substrate v1.0 compatibility**: This overlay targets Substrate v1.1+, which replaced the `ate.dev/v1` `CSIDriverConfig` CRD and Kubernetes `StorageClass` provisioning with Substrate `CsiDriver` and `ExternalVolumeClass` resources. If you are still running Substrate v1.0, check out a commit prior to this change. When upgrading a cluster from Substrate v1.0 to v1.1 with `ExternalVolumes` enabled, delete actors that mount external volumes before upgrading (v1.1 moves CSI handles onto `ExternalVolume` records and hashes node staging paths), register `csi_driver.yaml` and your `ExternalVolumeClass`, and recreate `ActorTemplate`s with `external.template.externalVolumeClass`.
 2. **Disable Existing Driver**: The managed GKE Filestore CSI driver addon must be disabled before installing this driver via the Substrate overlay to prevent deployment conflicts. You can disable it on your cluster using:
    ```bash
    gcloud container clusters update <CLUSTER_NAME> \
@@ -49,9 +51,9 @@ You can pass these as command-line flags or environment variables. Command-line 
 | `-h`, `--help`| — | No | — | Print the usage menu for deploy.sh. |
 | `-p`, `--project-id` | `PROJECT_ID` | **Yes** | — | GCP Project ID hosting GKE and Filestore. |
 | `-s`, `--service-account` | `GCP_SERVICE_ACCOUNT` | No | `substrate-filestore-csi@...` | Optional. Provide an existing Google Service Account (GSA) email that already possesses the `roles/file.editor` role to bypass default SA creation. |
-| `-l`, `--volumepool-location` | `VOLUMEPOOL_LOCATION` | No | — | Optional. GCE location (e.g. `us-central1`) for automated StorageClass generation. |
-| `-v`, `--volumepool-name`| `VOLUMEPOOL_NAME` | No | — | Optional. VolumePool name for automated StorageClass generation. |
-| `-c`, `--storageclass-name`| `STORAGECLASS_NAME`| No | `substrate-volumepool-sc` | Optional. Custom StorageClass name. If omitted but volumepool-location and volumepool-name are provided, you will be prompted interactively. |
+| `-l`, `--volumepool-location` | `VOLUMEPOOL_LOCATION` | No | — | Optional. GCE location (e.g. `us-central1`) for automated `ExternalVolumeClass` generation. |
+| `-v`, `--volumepool-name`| `VOLUMEPOOL_NAME` | No | — | Optional. VolumePool name for automated `ExternalVolumeClass` generation. |
+| `-c`, `--external-volume-class`| `EXTERNAL_VOLUME_CLASS`| No | `substrate-volumepool` | Optional. Custom `ExternalVolumeClass` name (DNS-1123 label, no dots). If omitted but `volumepool-location` and `volumepool-name` are provided, you will be prompted interactively. |
 
 ---
 
@@ -62,14 +64,14 @@ The included `deploy.sh` script completely automates the installation, validates
 # Minimal required deployment:
 ./deploy/kubernetes/overlays/substrate/deploy.sh --project-id "my-gcp-project"
 
-# Full deployment with turnkey StorageClass creation:
+# Full deployment with turnkey ExternalVolumeClass creation:
 ./deploy/kubernetes/overlays/substrate/deploy.sh \
     --project-id "my-gcp-project" \
     --volumepool-location "us-central1" \
     --volumepool-name "my-fast-pool"
 ```
 
-*Note: If you provide `--volumepool-location` and `--volumepool-name`, the deployment script will finish by interactively asking if you want to use the default StorageClass name or a custom name, and then automatically apply it for you!*
+*Note: If you provide `--volumepool-location` and `--volumepool-name`, the deployment script will finish by interactively asking if you want to use the default `ExternalVolumeClass` name (`substrate-volumepool`) or a custom name, and then automatically register it for you!*
 
 ### Option B: Manual Deployment via Kustomize
 1. Render `serviceaccount_patch.yaml` from template:
@@ -78,12 +80,23 @@ The included `deploy.sh` script completely automates the installation, validates
        deploy/kubernetes/overlays/substrate/serviceaccount_patch.yaml.tmpl \
        > deploy/kubernetes/overlays/substrate/serviceaccount_patch.yaml
    ```
-2. Apply the overlay:
+2. Apply the Kubernetes overlay:
    ```bash
    kubectl apply -k deploy/kubernetes/overlays/substrate/
    ```
-
-*(Note: If you skip `deploy.sh`, you will need to manually render and apply `examples/kubernetes/substrate/storageclass.yaml.tmpl` to provision micro-volumes from a VolumePool).*
+3. Register the Substrate `CsiDriver` resource:
+   ```bash
+   kubectl ate --preview create csi-driver -f deploy/kubernetes/overlays/substrate/csi_driver.yaml
+   ```
+4. Render and create an `ExternalVolumeClass` from `examples/kubernetes/substrate/externalvolumeclass.yaml.tmpl` to provision volumes from a VolumePool:
+   ```bash
+   sed -e "s|<EXTERNAL_VOLUME_CLASS_NAME>|substrate-volumepool|g" \
+       -e "s|<PROJECT_ID>|${PROJECT_ID}|g" \
+       -e "s|<LOCATION>|${VOLUMEPOOL_LOCATION}|g" \
+       -e "s|<VOLUMEPOOL_NAME>|${VOLUMEPOOL_NAME}|g" \
+       examples/kubernetes/substrate/externalvolumeclass.yaml.tmpl \
+       | kubectl ate --preview create external-volume-class -f -
+   ```
 
 ---
 
@@ -168,7 +181,7 @@ Run this on a test cluster only. `rotation_test_patch.yaml` sets `maxExpirationS
    kubectl -n gcp-filestore-csi-driver get pod "${POD}" \
        -o jsonpath='{range .status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}'
    ```
-5. Confirm that `ate-api-server` can still reach the driver: create an actor with an external volume that uses your VolumePool StorageClass, check that it starts, then delete it. The controller logs should show the matching `CreateVolume` and `DeleteVolume` calls:
+5. Confirm that `ate-api-server` can still reach the driver: create an actor with an external volume that uses your VolumePool `ExternalVolumeClass`, check that it starts, then delete it. The controller logs should show the matching `CreateVolume` and `DeleteVolume` calls:
    ```bash
    kubectl -n gcp-filestore-csi-driver logs "${POD}" -c gcp-filestore-driver --since=10m | grep -E 'CreateVolume|DeleteVolume'
    ```

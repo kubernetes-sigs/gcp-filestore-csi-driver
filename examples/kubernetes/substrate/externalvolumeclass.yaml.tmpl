@@ -1,0 +1,30 @@
+# Sample ExternalVolumeClass for GKE Substrate integration with GCP Filestore VolumePools.
+#
+# Global-scoped Substrate control-plane resource (ateapi.ExternalVolumeClass
+# protojson, Substrate v1.1+), managed with `kubectl ate`.
+#
+# VolumePools (FiFA Fast Availability) provide sub-second dynamic volume claims from
+# pre-warmed Filestore multi-share instances. If the controller runs with
+# --feature-volume-pool-quota=true, volumes whose capacity differs from the
+# VolumePool's default volume quota take longer to create; see "Volume Size" in
+# deploy/kubernetes/overlays/substrate/README.md.
+#
+# Usage (Automated):
+#   Use the deployment script to render and register this template:
+#   ./deploy/kubernetes/overlays/substrate/deploy.sh \
+#     --project-id <PROJECT_ID> \
+#     --volumepool-location <LOCATION> \
+#     --volumepool-name <VOLUMEPOOL_NAME>
+#
+# Usage (Manual):
+#   1. Copy this template to a new file (e.g., externalvolumeclass.yaml).
+#   2. Replace <EXTERNAL_VOLUME_CLASS_NAME>, <PROJECT_ID>, <LOCATION>, and <VOLUMEPOOL_NAME>.
+#   3. Create: kubectl ate --preview create external-volume-class -f externalvolumeclass.yaml
+
+metadata:
+  name: <EXTERNAL_VOLUME_CLASS_NAME>
+csi:
+  csiDriver:
+    name: csi-filestore
+  parameters:
+    volume-pool: "projects/<PROJECT_ID>/locations/<LOCATION>/volumePools/<VOLUMEPOOL_NAME>"
