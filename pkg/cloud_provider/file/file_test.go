@@ -1986,3 +1986,60 @@ func TestCreateBackupURI(t *testing.T) {
 		})
 	}
 }
+
+func TestWaitForOp_ContextAndTimeout(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{Name: r.URL.Path, Done: false})
+	}))
+	defer ts.Close()
+
+	svc, err := filev1beta1.NewService(context.Background(), option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(ts.Client()))
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	mgr := &gcfsServiceManager{
+		operationsService:            filev1beta1.NewProjectsLocationsOperationsService(svc),
+		multishareOperationsServices: filev1beta1.NewProjectsLocationsOperationsService(svc),
+	}
+
+	const opName = "projects/p/locations/us-central1-c/operations/op-1"
+	for _, tc := range []struct {
+		name string
+		wait func(context.Context) error
+	}{
+		{"waitForOp", func(ctx context.Context) error { return mgr.waitForOp(ctx, &filev1beta1.Operation{Name: opName}) }},
+		{"WaitForOpWithOpts", func(ctx context.Context) error {
+			return mgr.WaitForOpWithOpts(ctx, opName, PollOpts{Interval: 5 * time.Second, Timeout: 5 * time.Minute})
+		}},
+	} {
+		t.Run(tc.name+" cancel", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(20*time.Millisecond, cancel)
+			start := time.Now()
+			err := tc.wait(ctx)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, want context.Canceled", err)
+			}
+			if time.Since(start) >= time.Second {
+				t.Fatalf("wait took %v after cancel, want < 1s", time.Since(start))
+			}
+			if got := status.Code(StatusError(err)); got != codes.Canceled {
+				t.Errorf("StatusError code = %v, want %v", got, codes.Canceled)
+			}
+		})
+	}
+
+	t.Run("WaitForOpWithOpts driver timeout", func(t *testing.T) {
+		err := mgr.WaitForOpWithOpts(context.Background(), opName, PollOpts{Interval: 10 * time.Millisecond, Timeout: 50 * time.Millisecond})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if got := status.Code(StatusError(err)); got != codes.DeadlineExceeded {
+			t.Errorf("StatusError code = %v, want %v", got, codes.DeadlineExceeded)
+		}
+		if !strings.Contains(err.Error(), opName) || !strings.Contains(err.Error(), "50ms") {
+			t.Errorf("err = %q, want op name %q and timeout 50ms", err.Error(), opName)
+		}
+	})
+}
