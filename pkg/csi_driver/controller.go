@@ -159,7 +159,8 @@ type capacityRangeForTier struct {
 // controllerServer handles volume provisioning
 type controllerServer struct {
 	csi.UnimplementedControllerServer
-	config *controllerServerConfig
+	config               *controllerServerConfig
+	pscManualProvisioner *pscManualProvisioner
 }
 
 type controllerServerConfig struct {
@@ -184,6 +185,7 @@ type controllerServerConfig struct {
 
 func newControllerServer(config *controllerServerConfig) csi.ControllerServer {
 	cs := &controllerServer{config: config}
+	cs.pscManualProvisioner = newPSCManualProvisioner(cs)
 	config.ipAllocator = util.NewIPAllocator(make(map[string]bool))
 	if config.enableMultishare {
 		config.multiShareController = NewMultishareController(config)
@@ -255,6 +257,15 @@ func (s *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		}
 		klog.Infof("CreateVolume response %v, for request %+v", response, req)
 		return response, nil
+	}
+
+	pscMode, err := resolvePSCEndpointMode(req.GetParameters(), s.config.pscEndpointMode)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	connectMode, _ := getParamIgnoreCase(req.GetParameters(), ParamConnectMode)
+	if pscMode == PSCEndpointModeManual && strings.EqualFold(connectMode, privateServiceConnect) {
+		return s.pscManualProvisioner.Create(ctx, req)
 	}
 
 	klog.V(4).Infof("CreateVolume called with request %+v", req)
