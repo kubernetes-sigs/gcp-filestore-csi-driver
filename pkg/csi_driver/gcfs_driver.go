@@ -22,6 +22,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
@@ -73,6 +74,12 @@ type GCFSDriverConfig struct {
 	FeatureOptions    *GCFSDriverFeatureOptions
 	ExtraVolumeLabels map[string]string
 	TagManager        cloud.TagService
+	// ControllerServer optionally overrides the default single-tenant CSI
+	// ControllerServer (for example, with a multi-tenant router).
+	ControllerServer csi.ControllerServer
+	// ShutdownHook optionally registers a cleanup callback invoked when Run
+	// handles SIGINT or SIGTERM, before stopping the gRPC server.
+	ShutdownHook func()
 }
 
 type GCFSDriver struct {
@@ -155,6 +162,31 @@ type FeatureMaxSharesPerInstance struct {
 	CoreInformerResync               time.Duration
 }
 
+var (
+	defaultVolumeAccessModes = []csi.VolumeCapability_AccessMode_Mode{
+		csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+		csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
+		csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY,
+		csi.VolumeCapability_AccessMode_MULTI_NODE_SINGLE_WRITER,
+		csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+	}
+	defaultControllerServiceCapabilities = []csi.ControllerServiceCapability_RPC_Type{
+		csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
+		csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
+		csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
+		csi.ControllerServiceCapability_RPC_MODIFY_VOLUME,
+	}
+)
+
+func newBaseDriver(config *GCFSDriverConfig) *GCFSDriver {
+	driver := &GCFSDriver{
+		config: config,
+		vcap:   map[csi.VolumeCapability_AccessMode_Mode]*csi.VolumeCapability_AccessMode{},
+	}
+	driver.addVolumeCapabilityAccessModes(defaultVolumeAccessModes)
+	return driver
+}
+
 func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 	if config.Name == "" {
 		return nil, fmt.Errorf("driver name missing")
@@ -166,19 +198,7 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 		return nil, fmt.Errorf("must run at least one controller or node service")
 	}
 
-	driver := &GCFSDriver{
-		config: config,
-		vcap:   map[csi.VolumeCapability_AccessMode_Mode]*csi.VolumeCapability_AccessMode{},
-	}
-
-	vcam := []csi.VolumeCapability_AccessMode_Mode{
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
-		csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY,
-		csi.VolumeCapability_AccessMode_MULTI_NODE_SINGLE_WRITER,
-		csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
-	}
-	driver.addVolumeCapabilityAccessModes(vcam)
+	driver := newBaseDriver(config)
 
 	// Setup RPC servers
 	driver.ids = newIdentityServer(driver)
@@ -195,33 +215,31 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 		driver.addNodeServiceCapabilities(nscap)
 	}
 	if config.RunController {
-		csc := []csi.ControllerServiceCapability_RPC_Type{
-			csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
-			csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
-			csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
-			csi.ControllerServiceCapability_RPC_MODIFY_VOLUME,
-		}
-		driver.addControllerServiceCapabilities(csc)
+		driver.addControllerServiceCapabilities(defaultControllerServiceCapabilities)
 
-		if config.FeatureOptions.FeatureStateful != nil && config.FeatureOptions.FeatureStateful.Enabled {
-			driver.recon, driver.factory, driver.coreFactory, driver.driverFactory = initMultishareReconciler(config)
+		if config.ControllerServer != nil {
+			driver.cs = config.ControllerServer
+		} else {
+			if config.FeatureOptions != nil && config.FeatureOptions.FeatureStateful != nil && config.FeatureOptions.FeatureStateful.Enabled {
+				driver.recon, driver.factory, driver.coreFactory, driver.driverFactory = initMultishareReconciler(config)
+			}
+			// Configure controller server
+			driver.cs = newControllerServer(&controllerServerConfig{
+				driver:            driver,
+				fileService:       config.Cloud.File,
+				cloud:             config.Cloud,
+				volumeLocks:       util.NewVolumeLocks(),
+				enableMultishare:  config.EnableMultishare,
+				reconciler:        config.Reconciler,
+				metricsManager:    config.Metrics,
+				ecfsDescription:   config.EcfsDescription,
+				isRegional:        config.IsRegional,
+				clusterName:       config.ClusterName,
+				features:          config.FeatureOptions,
+				extraVolumeLabels: config.ExtraVolumeLabels,
+				tagManager:        config.TagManager,
+			})
 		}
-		// Configure controller server
-		driver.cs = newControllerServer(&controllerServerConfig{
-			driver:            driver,
-			fileService:       config.Cloud.File,
-			cloud:             config.Cloud,
-			volumeLocks:       util.NewVolumeLocks(),
-			enableMultishare:  config.EnableMultishare,
-			reconciler:        config.Reconciler,
-			metricsManager:    config.Metrics,
-			ecfsDescription:   config.EcfsDescription,
-			isRegional:        config.IsRegional,
-			clusterName:       config.ClusterName,
-			features:          config.FeatureOptions,
-			extraVolumeLabels: config.ExtraVolumeLabels,
-			tagManager:        config.TagManager,
-		})
 	}
 
 	return driver, nil
@@ -314,19 +332,37 @@ func (driver *GCFSDriver) ValidateControllerServiceRequest(c csi.ControllerServi
 	return status.Error(codes.InvalidArgument, "Invalid controller service request")
 }
 
+func runShutdownSequence(hook func(), hookTimeout time.Duration, stopFn, forceStopFn func(), grpcTimeout time.Duration) {
+	if hook != nil {
+		hookDone := make(chan struct{})
+		go func() {
+			defer close(hookDone)
+			hook()
+		}()
+		select {
+		case <-hookDone:
+		case <-time.After(hookTimeout):
+			klog.Warningf("shutdown hook did not complete within %v, proceeding with gRPC stop", hookTimeout)
+		}
+	}
+	stopped := make(chan struct{})
+	go func() {
+		stopFn()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(grpcTimeout):
+		klog.Warningf("gRPC server did not stop within %v, forcing stop", grpcTimeout)
+		forceStopFn()
+	}
+}
+
 func (driver *GCFSDriver) Run(endpoint string) {
 	klog.Infof("Running driver: %v", driver.config.Name)
 
-	run := func(ctx context.Context) {
-		// run...
-		stopCh := make(chan struct{})
-		go driver.cs.(*controllerServer).Run(stopCh)
-
-		// ...until SIGINT
-		c := make(chan os.Signal, 1)
-		signal.Notify(c, os.Interrupt)
-		<-c
-		close(stopCh)
+	type runnableController interface {
+		Run(stopCh <-chan struct{})
 	}
 
 	if driver.config.RunController {
@@ -335,12 +371,52 @@ func (driver *GCFSDriver) Run(endpoint string) {
 		}
 
 		klog.Infof("runcontroller %v", driver.config.RunController)
-		go run(context.TODO())
+		if runner, ok := driver.cs.(runnableController); ok {
+			go func() {
+				stopCh := make(chan struct{})
+				go runner.Run(stopCh)
+
+				// ...until SIGINT
+				c := make(chan os.Signal, 1)
+				signal.Notify(c, os.Interrupt)
+				<-c
+				close(stopCh)
+			}()
+		}
 	}
 
 	// Start the nonblocking GRPC.
 	s := NewNonBlockingGRPCServer()
 	s.Start(endpoint, driver.ids, driver.cs, driver.ns)
+
+	const (
+		shutdownHookTimeout     = 5 * time.Second
+		grpcGracefulStopTimeout = 10 * time.Second
+	)
+	if driver.config.ShutdownHook != nil {
+		sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		serverDone := make(chan struct{})
+		shutdownDone := make(chan struct{})
+		go func() {
+			defer close(shutdownDone)
+			defer stopSignals()
+			select {
+			case <-sigCtx.Done():
+				// Restore default OS signal handling immediately so a second signal
+				// can terminate the process if shutdown stalls.
+				stopSignals()
+				// Run ShutdownHook first so per-tenant contexts cancel and active
+				// LRO polls unwind before GracefulStop waits on handlers.
+				runShutdownSequence(driver.config.ShutdownHook, shutdownHookTimeout, s.Stop, s.ForceStop, grpcGracefulStopTimeout)
+			case <-serverDone:
+			}
+		}()
+		defer func() {
+			close(serverDone)
+			<-shutdownDone
+		}()
+	}
+
 	if driver.config.RunNode && driver.config.FeatureOptions.FeatureLockRelease.Enabled && !driver.config.FeatureOptions.FeatureLockRelease.Standalone {
 		// Start the lock release controller on node driver.
 		driver.ns.(*nodeServer).lockReleaseController.Run(context.Background())

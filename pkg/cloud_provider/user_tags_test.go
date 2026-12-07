@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/oauth2"
 )
 
 var (
@@ -711,5 +714,82 @@ func TestCreateTagBindings(t *testing.T) {
 				t.Errorf("createTagBindings(): got: %v, wantErr: %v", err, test.expectedErr)
 			}
 		})
+	}
+}
+
+func TestTagManagerFailClosedWithoutCredentials(t *testing.T) {
+	t.Run("nil cloud fails closed", func(t *testing.T) {
+		mgr := NewTagManager(nil).(*tagServiceManager)
+		if _, err := mgr.getTagClientOptions(ctx, "https://cloudresourcemanager.googleapis.com"); err == nil {
+			t.Fatal("expected error for nil Cloud; got nil")
+		}
+	})
+
+	t.Run("nil TokenSource and nil Config fails closed", func(t *testing.T) {
+		mgr := NewTagManager(&Cloud{Project: "tenant-proj"}).(*tagServiceManager)
+		if _, err := mgr.getTagClientOptions(ctx, "https://cloudresourcemanager.googleapis.com"); err == nil {
+			t.Fatal("expected fail-closed error when TokenSource and Config are both nil; got nil")
+		}
+	})
+}
+
+func TestTagManagerUsesCloudTokenSource(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		w.Write(getFakeGetNamespacedTagValueResp())
+	}))
+	defer srv.Close()
+
+	ts := &countingTokenSource{
+		tok: &oauth2.Token{
+			AccessToken: "tenant-tag-token",
+			TokenType:   "Bearer",
+			Expiry:      time.Now().Add(time.Hour),
+		},
+	}
+	mgr := NewTagManager(&Cloud{
+		Project:     "tenant-proj",
+		TokenSource: ts,
+	}).(*tagServiceManager)
+	mgr.setTestHTTPEndpoint(srv.URL)
+
+	if len(mgr.tags) != 0 {
+		t.Fatalf("expected empty default tags on tenant TagManager; got %v", mgr.tags)
+	}
+
+	tags, err := mgr.ValidateResourceTags(ctx, "unit test", "openshift/test1/test1")
+	if err != nil {
+		t.Fatalf("ValidateResourceTags failed: %v", err)
+	}
+	if _, ok := tags["openshift/test1/test1"]; !ok {
+		t.Fatalf("expected validated tag in %v", tags)
+	}
+	if gotAuth != "Bearer tenant-tag-token" {
+		t.Fatalf("Authorization header = %q; want %q", gotAuth, "Bearer tenant-tag-token")
+	}
+	if got := ts.calls.Load(); got != 1 {
+		t.Fatalf("Token() calls = %d; want 1", got)
+	}
+}
+
+func TestTagManagerFallsBackToConfigTokenSource(t *testing.T) {
+	mgr := NewTagManager(&Cloud{
+		Project: "host-proj",
+		Config: &ConfigFile{
+			Global: ConfigGlobal{
+				TokenURL:  "http://127.0.0.1:1/token",
+				TokenBody: `{"scope":"cloud-platform"}`,
+			},
+		},
+	}).(*tagServiceManager)
+
+	opts, err := mgr.getTagClientOptions(ctx, "https://cloudresourcemanager.googleapis.com")
+	if err != nil {
+		t.Fatalf("getTagClientOptions with Config-backed Cloud failed: %v", err)
+	}
+	if len(opts) != 2 {
+		t.Fatalf("got %d client options; want 2 (token source + endpoint)", len(opts))
 	}
 }

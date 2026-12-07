@@ -18,9 +18,11 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/compute/metadata"
@@ -38,6 +40,10 @@ type Cloud struct {
 	File    file.Service
 	Project string
 	Zone    string
+	// TokenSource is reused by the Resource Manager tag manager so tag operations
+	// share the driver's OAuth token cache. When nil, the tag manager falls back
+	// to generating a source from Config, or fails closed if Config is also nil.
+	TokenSource oauth2.TokenSource
 }
 
 type ConfigFile struct {
@@ -77,10 +83,71 @@ func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceE
 		return nil, fmt.Errorf("failed to initialize project information: %w", err)
 	}
 	return &Cloud{
-		Config:  configFile,
-		File:    file,
-		Project: project,
-		Zone:    zone,
+		Config:      configFile,
+		File:        file,
+		Project:     project,
+		Zone:        zone,
+		TokenSource: tokenSource,
+	}, nil
+}
+
+// defaultBaseTransport is shared across per-tenant HTTP clients so hundreds of
+// tenants reuse one connection pool instead of allocating a transport per
+// tenant. MaxIdleConnsPerHost is raised to 100 (matching Google Cloud Go SDK
+// defaults) to avoid connection churn to file.googleapis.com under load, and
+// ResponseHeaderTimeout bounds stalled upstream responses.
+var defaultBaseTransport = sync.OnceValue(func() *http.Transport {
+	var t *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		t = dt.Clone()
+	} else {
+		t = &http.Transport{}
+	}
+	t.MaxIdleConnsPerHost = 100
+	t.ResponseHeaderTimeout = 60 * time.Second
+	return t
+})
+
+// NewLazyOAuthHTTPClient wraps tokenSource over the shared base HTTP transport
+// without eagerly fetching a token during construction.
+func NewLazyOAuthHTTPClient(tokenSource oauth2.TokenSource) (*http.Client, error) {
+	if tokenSource == nil {
+		return nil, errors.New("tokenSource must not be nil")
+	}
+	return &http.Client{
+		Transport: &oauth2.Transport{
+			Source: oauth2.ReuseTokenSource(nil, tokenSource),
+			Base:   defaultBaseTransport(),
+		},
+	}, nil
+}
+
+// NewCloudWithTokenSource constructs a Cloud client authenticated strictly with
+// tokenSource over the shared base HTTP transport, skipping the blocking 30s
+// initial token poll so per-tenant controllers spawn non-blockingly.
+func NewCloudWithTokenSource(version, project, zone string, tokenSource oauth2.TokenSource, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string) (*Cloud, error) {
+	if project == "" {
+		return nil, errors.New("project must not be empty")
+	}
+	if tokenSource == nil {
+		return nil, errors.New("tokenSource must not be nil")
+	}
+	reusedTS := oauth2.ReuseTokenSource(nil, tokenSource)
+	client, err := NewLazyOAuthHTTPClient(reusedTS)
+	if err != nil {
+		return nil, err
+	}
+
+	fs, err := file.NewGCFSService(version, client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize Filestore service: %w", err)
+	}
+
+	return &Cloud{
+		File:        fs,
+		Project:     project,
+		Zone:        zone,
+		TokenSource: reusedTS,
 	}, nil
 }
 
