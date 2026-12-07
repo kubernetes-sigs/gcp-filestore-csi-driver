@@ -71,6 +71,7 @@ type MultishareController struct {
 	featureNFSExportOptionsOnCreate bool
 	extraVolumeLabels               map[string]string
 	tagManager                      cloud.TagService
+	pscEndpointMode                 string
 
 	// Filestore instance description overrides
 	descOverrideMaxSharesPerInstance string
@@ -93,6 +94,7 @@ func NewMultishareController(config *controllerServerConfig) *MultishareControll
 		clustername:       config.clusterName,
 		extraVolumeLabels: config.extraVolumeLabels,
 		tagManager:        config.tagManager,
+		pscEndpointMode:   config.pscEndpointMode,
 	}
 	c.opsManager = NewMultishareOpsManager(config.cloud, c)
 	if config.features != nil && config.features.FeatureMaxSharesPerInstance != nil {
@@ -131,6 +133,13 @@ func (m *MultishareController) Run(stopCh <-chan struct{}) {
 
 func (m *MultishareController) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	klog.Infof("CreateVolume called for multishare with request %+v", req)
+	mode, err := resolvePSCEndpointMode(req.GetParameters(), m.pscEndpointMode)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if mode == PSCEndpointModeManual {
+		return nil, status.Error(codes.InvalidArgument, "multishare volumes are not supported in PSC manual endpoint creation mode")
+	}
 	name := req.GetName()
 	if len(name) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "CreateVolume name must be provided")
@@ -564,6 +573,13 @@ func getInstanceSCLabel(req *csi.CreateVolumeRequest) (string, error) {
 }
 
 func (m *MultishareController) generateNewMultishareInstance(instanceName string, req *csi.CreateVolumeRequest, maxShareCount int) (*file.MultishareInstance, error) {
+	mode, err := resolvePSCEndpointMode(req.GetParameters(), m.pscEndpointMode)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if mode == PSCEndpointModeManual {
+		return nil, status.Error(codes.InvalidArgument, "multishare volumes are not supported in PSC manual endpoint creation mode")
+	}
 	region, err := m.pickRegion(req.GetAccessibilityRequirements())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
