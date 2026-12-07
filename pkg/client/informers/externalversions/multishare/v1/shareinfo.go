@@ -19,25 +19,54 @@ limitations under the License.
 package v1
 
 import (
-	"context"
+	context "context"
 	time "time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
+	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	watch "k8s.io/apimachinery/pkg/watch"
 	cache "k8s.io/client-go/tools/cache"
-	multisharev1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
+	apismultisharev1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
 	versioned "sigs.k8s.io/gcp-filestore-csi-driver/pkg/client/clientset/versioned"
 	internalinterfaces "sigs.k8s.io/gcp-filestore-csi-driver/pkg/client/informers/externalversions/internalinterfaces"
-	v1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/client/listers/multishare/v1"
+	multisharev1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/client/listers/multishare/v1"
 )
 
 // ShareInfoInformer provides access to a shared informer and lister for
-// ShareInfos.
+// ShareInfos. Prefer using the type-safe variant (see [TypedShareInfoInformer]).
 type ShareInfoInformer interface {
 	Informer() cache.SharedIndexInformer
-	Lister() v1.ShareInfoLister
+	Lister() multisharev1.ShareInfoLister
 }
+
+// TypedShareInfoInformer provides access to a shared informer and lister for
+// ShareInfos, including the type-safe TypedInformer variant.
+// It is a superset of ShareInfoInformer.
+type TypedShareInfoInformer interface {
+	Informer() cache.SharedIndexInformer
+	TypedInformer() ShareInfoIndexInformer
+	Lister() multisharev1.ShareInfoLister
+}
+
+// ShareInfoIndexInformer is a wrapper around the underlying [cache.SharedIndexInformer]
+// with type-safe variants of several methods.
+type ShareInfoIndexInformer cache.TypedSharedIndexInformer[*apismultisharev1.ShareInfo]
+
+// ShareInfoHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerFuncs] for ShareInfo.
+type ShareInfoHandlerFuncs = cache.TypedResourceEventHandlerFuncs[*apismultisharev1.ShareInfo]
+
+// ShareInfoDetailedHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerDetailedFuncs] for ShareInfo.
+type ShareInfoDetailedHandlerFuncs = cache.TypedResourceEventHandlerDetailedFuncs[*apismultisharev1.ShareInfo]
+
+// ShareInfoFilteringHandler is a specialization of [cache.TypedFilteringResourceEventHandler] for ShareInfo.
+type ShareInfoFilteringHandler = cache.TypedFilteringResourceEventHandler[*apismultisharev1.ShareInfo]
+
+// ShareInfoIndexers is a specialization of [cache.TypedIndexers] for ShareInfo.
+type ShareInfoIndexers = cache.TypedIndexers[*apismultisharev1.ShareInfo]
+
+// DeletedShareInfo is a specialization of [cache.DeletedObject] for ShareInfo.
+type DeletedShareInfo = cache.DeletedObject[*apismultisharev1.ShareInfo]
 
 type shareInfoInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
@@ -48,43 +77,132 @@ type shareInfoInformer struct {
 // NewShareInfoInformer constructs a new informer for ShareInfo type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedShareInfoInformer]).
 func NewShareInfoInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
-	return NewFilteredShareInfoInformer(client, namespace, resyncPeriod, indexers, nil)
+	return NewShareInfoInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers})
+}
+
+// NewTypedShareInfoInformer constructs a new informer for ShareInfo type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedShareInfoInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ShareInfoIndexers) ShareInfoIndexInformer {
+	return NewTypedShareInfoInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers)})
 }
 
 // NewFilteredShareInfoInformer constructs a new informer for ShareInfo type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedFilteredShareInfoInformer]).
 func NewFilteredShareInfoInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
-	return cache.NewSharedIndexInformer(
-		&cache.ListWatch{
-			ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+	return NewTypedShareInfoInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+}
+
+// NewTypedFilteredShareInfoInformer constructs a new informer for ShareInfo type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedFilteredShareInfoInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ShareInfoIndexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) ShareInfoIndexInformer {
+	return NewTypedShareInfoInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers), TweakListOptions: tweakListOptions})
+}
+
+// NewShareInfoInformerWithOptions constructs a new informer for ShareInfo type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedShareInfoInformerWithOptions]).
+func NewShareInfoInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) cache.SharedIndexInformer {
+	return NewTypedShareInfoInformerWithOptions(client, namespace, options)
+}
+
+// NewTypedShareInfoInformerWithOptions constructs a new informer for ShareInfo type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedShareInfoInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) ShareInfoIndexInformer {
+	gvr := schema.GroupVersionResource{Group: "multishare.filestore.csi.storage.gke.io", Version: "v1", Resource: "shareinfos"}
+	identifier := options.InformerName.WithResource(gvr)
+	tweakListOptions := options.TweakListOptions
+	return cache.NewTypedSharedIndexInformer[*apismultisharev1.ShareInfo](cache.NewSharedIndexInformerWithOptions(
+		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
+			ListFunc: func(opts metav1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.MultishareV1().ShareInfos(namespace).List(context.TODO(), options)
+				return client.MultishareV1().ShareInfos(namespace).List(context.Background(), opts)
 			},
-			WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+			WatchFunc: func(opts metav1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.MultishareV1().ShareInfos(namespace).Watch(context.TODO(), options)
+				return client.MultishareV1().ShareInfos(namespace).Watch(context.Background(), opts)
 			},
+			ListWithContextFunc: func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+				if tweakListOptions != nil {
+					tweakListOptions(&opts)
+				}
+				return client.MultishareV1().ShareInfos(namespace).List(ctx, opts)
+			},
+			WatchFuncWithContext: func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+				if tweakListOptions != nil {
+					tweakListOptions(&opts)
+				}
+				return client.MultishareV1().ShareInfos(namespace).Watch(ctx, opts)
+			},
+		}, client),
+		&apismultisharev1.ShareInfo{},
+		cache.SharedIndexInformerOptions{
+			ResyncPeriod: options.ResyncPeriod,
+			Indexers:     options.Indexers,
+			Identifier:   identifier,
 		},
-		&multisharev1.ShareInfo{},
-		resyncPeriod,
-		indexers,
-	)
+	))
 }
 
 func (f *shareInfoInformer) defaultInformer(client versioned.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewFilteredShareInfoInformer(client, f.namespace, resyncPeriod, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, f.tweakListOptions)
+	return NewTypedShareInfoInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
 }
 
 func (f *shareInfoInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&multisharev1.ShareInfo{}, f.defaultInformer)
+	return f.TypedInformer()
 }
 
-func (f *shareInfoInformer) Lister() v1.ShareInfoLister {
-	return v1.NewShareInfoLister(f.Informer().GetIndexer())
+func (f *shareInfoInformer) TypedInformer() ShareInfoIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apismultisharev1.ShareInfo](f.factory.InformerFor(&apismultisharev1.ShareInfo{}, f.defaultInformer))
+}
+
+func (f *shareInfoInformer) Lister() multisharev1.ShareInfoLister {
+	return multisharev1.NewShareInfoLister(f.Informer().GetIndexer())
+}
+
+// ToTypedShareInfoInformer converts an untyped informer into a TypedShareInfoInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ShareInfo. If that is not the case, calling type-safe methods of the returned
+// TypedShareInfoInformer leads to runtime panics. A safer alternative is to pass
+// around a TypedShareInfoInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTypedShareInfoInformer(informer ShareInfoInformer) TypedShareInfoInformer {
+	if informer, ok := informer.(TypedShareInfoInformer); ok {
+		return informer
+	}
+	return &shareInfoTypedInformerAdapter{informer}
+}
+
+type shareInfoTypedInformerAdapter struct {
+	ShareInfoInformer
+}
+
+func (a *shareInfoTypedInformerAdapter) TypedInformer() ShareInfoIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apismultisharev1.ShareInfo](a.Informer())
+}
+
+// ToShareInfoIndexInformer converts an untyped informer into a ShareInfoIndexInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ShareInfo. If that is not the case, calling type-safe methods of the returned
+// ShareInfoIndexInformer leads to runtime panics. A safer alternative is to pass
+// around a ShareInfoIndexInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToShareInfoIndexInformer(informer cache.SharedIndexInformer) ShareInfoIndexInformer {
+	if informer, ok := informer.(ShareInfoIndexInformer); ok {
+		return informer
+	}
+	return cache.NewTypedSharedIndexInformer[*apismultisharev1.ShareInfo](informer)
 }

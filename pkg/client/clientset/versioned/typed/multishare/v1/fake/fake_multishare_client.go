@@ -29,11 +29,11 @@ type FakeMultishareV1 struct {
 }
 
 func (c *FakeMultishareV1) InstanceInfos(namespace string) v1.InstanceInfoInterface {
-	return &FakeInstanceInfos{c, namespace}
+	return newFakeInstanceInfos(c, namespace)
 }
 
 func (c *FakeMultishareV1) ShareInfos(namespace string) v1.ShareInfoInterface {
-	return &FakeShareInfos{c, namespace}
+	return newFakeShareInfos(c, namespace)
 }
 
 // RESTClient returns a RESTClient that is used to communicate

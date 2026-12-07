@@ -136,8 +136,8 @@ type LockReleaseController struct {
 	metricsManager *metrics.MetricsManager
 	nodeInformer   *cache.SharedIndexInformer
 
-	updateEventQueue workqueue.RateLimitingInterface
-	createEventQueue workqueue.RateLimitingInterface
+	updateEventQueue workqueue.TypedRateLimitingInterface[any]
+	createEventQueue workqueue.TypedRateLimitingInterface[any]
 
 	eventProcessor EventProcessor
 	lockService    LockService
@@ -171,13 +171,13 @@ func NewLockReleaseController(
 	}
 	// Add a uniquifier so that two processes on the same host don't accidentally both become active.
 	id := hostname + "_" + string(uuid.NewUUID())
-	createRatelimiter := workqueue.NewMaxOfRateLimiter(
-		workqueue.NewItemExponentialFailureRateLimiter(config.WorkQueueRateLimiterBaseDelay, config.WorkQueueRateLimiterMaxDelay),
-		&workqueue.BucketRateLimiter{Limiter: rate.NewLimiter(rate.Limit(50), 300)},
+	createRatelimiter := workqueue.NewTypedMaxOfRateLimiter(
+		workqueue.NewTypedItemExponentialFailureRateLimiter[any](config.WorkQueueRateLimiterBaseDelay, config.WorkQueueRateLimiterMaxDelay),
+		&workqueue.TypedBucketRateLimiter[any]{Limiter: rate.NewLimiter(rate.Limit(50), 300)},
 	)
-	updateRateLimiter := workqueue.NewMaxOfRateLimiter(
-		workqueue.NewItemExponentialFailureRateLimiter(config.WorkQueueRateLimiterBaseDelay, config.WorkQueueRateLimiterMaxDelay),
-		&workqueue.BucketRateLimiter{Limiter: rate.NewLimiter(rate.Limit(20), 100)},
+	updateRateLimiter := workqueue.NewTypedMaxOfRateLimiter(
+		workqueue.NewTypedItemExponentialFailureRateLimiter[any](config.WorkQueueRateLimiterBaseDelay, config.WorkQueueRateLimiterMaxDelay),
+		&workqueue.TypedBucketRateLimiter[any]{Limiter: rate.NewLimiter(rate.Limit(20), 100)},
 	)
 
 	eventProcessor := &DefaultEventProcessor{}
@@ -189,8 +189,8 @@ func NewLockReleaseController(
 		client:           client,
 		config:           config,
 		nodeInformer:     nodeInformer,
-		updateEventQueue: workqueue.NewRateLimitingQueue(updateRateLimiter),
-		createEventQueue: workqueue.NewRateLimitingQueue(createRatelimiter),
+		updateEventQueue: workqueue.NewTypedRateLimitingQueue(updateRateLimiter),
+		createEventQueue: workqueue.NewTypedRateLimitingQueue(createRatelimiter),
 		eventProcessor:   eventProcessor,
 		lockService:      lockService,
 	}

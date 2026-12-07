@@ -19,10 +19,10 @@ limitations under the License.
 package v1
 
 import (
-	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/client-go/tools/cache"
-	v1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
+	labels "k8s.io/apimachinery/pkg/labels"
+	listers "k8s.io/client-go/listers"
+	cache "k8s.io/client-go/tools/cache"
+	multisharev1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
 )
 
 // ShareInfoLister helps list ShareInfos.
@@ -30,7 +30,7 @@ import (
 type ShareInfoLister interface {
 	// List lists all ShareInfos in the indexer.
 	// Objects returned here must be treated as read-only.
-	List(selector labels.Selector) (ret []*v1.ShareInfo, err error)
+	List(selector labels.Selector) (ret []*multisharev1.ShareInfo, err error)
 	// ShareInfos returns an object that can list and get ShareInfos.
 	ShareInfos(namespace string) ShareInfoNamespaceLister
 	ShareInfoListerExpansion
@@ -38,25 +38,17 @@ type ShareInfoLister interface {
 
 // shareInfoLister implements the ShareInfoLister interface.
 type shareInfoLister struct {
-	indexer cache.Indexer
+	listers.ResourceIndexer[*multisharev1.ShareInfo]
 }
 
 // NewShareInfoLister returns a new ShareInfoLister.
 func NewShareInfoLister(indexer cache.Indexer) ShareInfoLister {
-	return &shareInfoLister{indexer: indexer}
-}
-
-// List lists all ShareInfos in the indexer.
-func (s *shareInfoLister) List(selector labels.Selector) (ret []*v1.ShareInfo, err error) {
-	err = cache.ListAll(s.indexer, selector, func(m interface{}) {
-		ret = append(ret, m.(*v1.ShareInfo))
-	})
-	return ret, err
+	return &shareInfoLister{listers.New[*multisharev1.ShareInfo](indexer, multisharev1.Resource("shareinfo"))}
 }
 
 // ShareInfos returns an object that can list and get ShareInfos.
 func (s *shareInfoLister) ShareInfos(namespace string) ShareInfoNamespaceLister {
-	return shareInfoNamespaceLister{indexer: s.indexer, namespace: namespace}
+	return shareInfoNamespaceLister{listers.NewNamespaced[*multisharev1.ShareInfo](s.ResourceIndexer, namespace)}
 }
 
 // ShareInfoNamespaceLister helps list and get ShareInfos.
@@ -64,36 +56,15 @@ func (s *shareInfoLister) ShareInfos(namespace string) ShareInfoNamespaceLister 
 type ShareInfoNamespaceLister interface {
 	// List lists all ShareInfos in the indexer for a given namespace.
 	// Objects returned here must be treated as read-only.
-	List(selector labels.Selector) (ret []*v1.ShareInfo, err error)
+	List(selector labels.Selector) (ret []*multisharev1.ShareInfo, err error)
 	// Get retrieves the ShareInfo from the indexer for a given namespace and name.
 	// Objects returned here must be treated as read-only.
-	Get(name string) (*v1.ShareInfo, error)
+	Get(name string) (*multisharev1.ShareInfo, error)
 	ShareInfoNamespaceListerExpansion
 }
 
 // shareInfoNamespaceLister implements the ShareInfoNamespaceLister
 // interface.
 type shareInfoNamespaceLister struct {
-	indexer   cache.Indexer
-	namespace string
-}
-
-// List lists all ShareInfos in the indexer for a given namespace.
-func (s shareInfoNamespaceLister) List(selector labels.Selector) (ret []*v1.ShareInfo, err error) {
-	err = cache.ListAllByNamespace(s.indexer, s.namespace, selector, func(m interface{}) {
-		ret = append(ret, m.(*v1.ShareInfo))
-	})
-	return ret, err
-}
-
-// Get retrieves the ShareInfo from the indexer for a given namespace and name.
-func (s shareInfoNamespaceLister) Get(name string) (*v1.ShareInfo, error) {
-	obj, exists, err := s.indexer.GetByKey(s.namespace + "/" + name)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, errors.NewNotFound(v1.Resource("shareinfo"), name)
-	}
-	return obj.(*v1.ShareInfo), nil
+	listers.ResourceIndexer[*multisharev1.ShareInfo]
 }

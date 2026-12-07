@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 var (
@@ -177,6 +178,7 @@ func startServer(ctx context.Context, tlsConfig *tls.Config, cw *certwatcher.Cer
 }
 
 func main(cmd *cobra.Command, args []string) {
+	ctrllog.SetLogger(klog.NewKlogr())
 	// Create new cert watcher
 	ctx, cancel := context.WithCancel(cmd.Context())
 	defer cancel() // stops certwatcher

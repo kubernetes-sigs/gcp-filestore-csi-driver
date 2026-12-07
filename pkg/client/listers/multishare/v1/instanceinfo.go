@@ -19,10 +19,10 @@ limitations under the License.
 package v1
 
 import (
-	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/client-go/tools/cache"
-	v1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
+	labels "k8s.io/apimachinery/pkg/labels"
+	listers "k8s.io/client-go/listers"
+	cache "k8s.io/client-go/tools/cache"
+	multisharev1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
 )
 
 // InstanceInfoLister helps list InstanceInfos.
@@ -30,7 +30,7 @@ import (
 type InstanceInfoLister interface {
 	// List lists all InstanceInfos in the indexer.
 	// Objects returned here must be treated as read-only.
-	List(selector labels.Selector) (ret []*v1.InstanceInfo, err error)
+	List(selector labels.Selector) (ret []*multisharev1.InstanceInfo, err error)
 	// InstanceInfos returns an object that can list and get InstanceInfos.
 	InstanceInfos(namespace string) InstanceInfoNamespaceLister
 	InstanceInfoListerExpansion
@@ -38,25 +38,17 @@ type InstanceInfoLister interface {
 
 // instanceInfoLister implements the InstanceInfoLister interface.
 type instanceInfoLister struct {
-	indexer cache.Indexer
+	listers.ResourceIndexer[*multisharev1.InstanceInfo]
 }
 
 // NewInstanceInfoLister returns a new InstanceInfoLister.
 func NewInstanceInfoLister(indexer cache.Indexer) InstanceInfoLister {
-	return &instanceInfoLister{indexer: indexer}
-}
-
-// List lists all InstanceInfos in the indexer.
-func (s *instanceInfoLister) List(selector labels.Selector) (ret []*v1.InstanceInfo, err error) {
-	err = cache.ListAll(s.indexer, selector, func(m interface{}) {
-		ret = append(ret, m.(*v1.InstanceInfo))
-	})
-	return ret, err
+	return &instanceInfoLister{listers.New[*multisharev1.InstanceInfo](indexer, multisharev1.Resource("instanceinfo"))}
 }
 
 // InstanceInfos returns an object that can list and get InstanceInfos.
 func (s *instanceInfoLister) InstanceInfos(namespace string) InstanceInfoNamespaceLister {
-	return instanceInfoNamespaceLister{indexer: s.indexer, namespace: namespace}
+	return instanceInfoNamespaceLister{listers.NewNamespaced[*multisharev1.InstanceInfo](s.ResourceIndexer, namespace)}
 }
 
 // InstanceInfoNamespaceLister helps list and get InstanceInfos.
@@ -64,36 +56,15 @@ func (s *instanceInfoLister) InstanceInfos(namespace string) InstanceInfoNamespa
 type InstanceInfoNamespaceLister interface {
 	// List lists all InstanceInfos in the indexer for a given namespace.
 	// Objects returned here must be treated as read-only.
-	List(selector labels.Selector) (ret []*v1.InstanceInfo, err error)
+	List(selector labels.Selector) (ret []*multisharev1.InstanceInfo, err error)
 	// Get retrieves the InstanceInfo from the indexer for a given namespace and name.
 	// Objects returned here must be treated as read-only.
-	Get(name string) (*v1.InstanceInfo, error)
+	Get(name string) (*multisharev1.InstanceInfo, error)
 	InstanceInfoNamespaceListerExpansion
 }
 
 // instanceInfoNamespaceLister implements the InstanceInfoNamespaceLister
 // interface.
 type instanceInfoNamespaceLister struct {
-	indexer   cache.Indexer
-	namespace string
-}
-
-// List lists all InstanceInfos in the indexer for a given namespace.
-func (s instanceInfoNamespaceLister) List(selector labels.Selector) (ret []*v1.InstanceInfo, err error) {
-	err = cache.ListAllByNamespace(s.indexer, s.namespace, selector, func(m interface{}) {
-		ret = append(ret, m.(*v1.InstanceInfo))
-	})
-	return ret, err
-}
-
-// Get retrieves the InstanceInfo from the indexer for a given namespace and name.
-func (s instanceInfoNamespaceLister) Get(name string) (*v1.InstanceInfo, error) {
-	obj, exists, err := s.indexer.GetByKey(s.namespace + "/" + name)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, errors.NewNotFound(v1.Resource("instanceinfo"), name)
-	}
-	return obj.(*v1.InstanceInfo), nil
+	listers.ResourceIndexer[*multisharev1.InstanceInfo]
 }
