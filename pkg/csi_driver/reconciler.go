@@ -453,6 +453,17 @@ func (recon *MultishareReconciler) generateNewMultishareInstance(instanceInfo *v
 	}
 
 	params := storageClass.Parameters
+	var driverPSCMode string
+	if recon.config != nil {
+		driverPSCMode = recon.config.PSCEndpointCreationMode
+	}
+	mode, err := resolvePSCEndpointMode(params, driverPSCMode)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if mode == PSCEndpointModeManual {
+		return nil, status.Error(codes.InvalidArgument, "multishare volumes are not supported in PSC manual endpoint creation mode")
+	}
 	for k, v := range params {
 		switch strings.ToLower(k) {
 		case paramTier:

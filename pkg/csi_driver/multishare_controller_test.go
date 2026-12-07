@@ -28,6 +28,8 @@ import (
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/go-cmp/cmp"
 	filev1beta1multishare "google.golang.org/api/file/v1beta1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/testing/protocmp"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	cloud "sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider"
@@ -3316,5 +3318,21 @@ func TestCreateMultishareSnapshot(t *testing.T) {
 			}
 		})
 
+	}
+}
+
+func TestMultishareController_RejectsManualPSCMode(t *testing.T) {
+	mc := initTestMultishareController(t)
+	mc.pscEndpointMode = PSCEndpointModeManual
+
+	_, err := mc.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		Name: "ms-vol-1",
+		Parameters: map[string]string{
+			paramMultishare:                "true",
+			ParamMultishareInstanceScLabel: "sc1",
+		},
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument in manual mode, got %v", err)
 	}
 }
