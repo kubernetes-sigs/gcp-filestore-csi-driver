@@ -170,7 +170,8 @@ type controllerServer struct {
 	// unfreezeWg is an unexported test seam tracking detached unfreeze
 	// goroutines so unit tests can wait deterministically for them to exit
 	// after RPC calls finish (GCFSDriver.Run has no graceful shutdown drain).
-	unfreezeWg sync.WaitGroup
+	unfreezeWg           sync.WaitGroup
+	pscManualProvisioner *pscManualProvisioner
 }
 
 type controllerServerConfig struct {
@@ -201,6 +202,7 @@ type controllerServerConfig struct {
 
 func newControllerServer(config *controllerServerConfig) csi.ControllerServer {
 	cs := &controllerServer{config: config}
+	cs.pscManualProvisioner = newPSCManualProvisioner(cs)
 	config.ipAllocator = util.NewIPAllocator(make(map[string]bool))
 	if config.enableMultishare {
 		config.multiShareController = NewMultishareController(config)
@@ -281,7 +283,7 @@ func NewTenantControllerServer(config *GCFSDriverConfig, tenantCloud *cloud.Clou
 	baseDriver := newBaseDriver(tenantDriverConfig)
 	baseDriver.addControllerServiceCapabilities(defaultControllerServiceCapabilities)
 
-	return &controllerServer{
+	cs := &controllerServer{
 		config: &controllerServerConfig{
 			driver:            baseDriver,
 			fileService:       tenantCloud.File,
@@ -296,7 +298,9 @@ func NewTenantControllerServer(config *GCFSDriverConfig, tenantCloud *cloud.Clou
 			extraVolumeLabels: extraLabels,
 			tagManager:        tagManager,
 		},
-	}, nil
+	}
+	cs.pscManualProvisioner = newPSCManualProvisioner(cs)
+	return cs, nil
 }
 
 func (m *controllerServer) Run(stopCh <-chan struct{}) {
@@ -351,6 +355,15 @@ func (s *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		}
 		klog.Infof("CreateVolume response %v, for request %+v", response, req)
 		return response, nil
+	}
+
+	pscMode, err := resolvePSCEndpointMode(req.GetParameters(), s.config.pscEndpointMode)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	connectMode, _ := getParamIgnoreCase(req.GetParameters(), ParamConnectMode)
+	if pscMode == PSCEndpointModeManual && strings.EqualFold(connectMode, privateServiceConnect) {
+		return s.pscManualProvisioner.Create(ctx, req)
 	}
 
 	klog.V(4).Infof("CreateVolume called with request %+v", req)
