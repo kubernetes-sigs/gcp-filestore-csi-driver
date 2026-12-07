@@ -4783,12 +4783,17 @@ func TestCloudInstanceToServiceInstance_Validation(t *testing.T) {
 			wantErrText: "failed to parse uri",
 		},
 		{
-			name: "empty Networks",
+			name: "empty Networks allowed for manual PSC",
 			instance: &filev1beta1.Instance{
 				Name:       validURI,
 				FileShares: []*filev1beta1.FileShareConfig{{Name: "vol1", CapacityGb: 1024}},
 			},
-			wantErrText: "has no network configuration",
+			want: &ServiceInstance{
+				Project:  "proj",
+				Location: "loc",
+				Name:     "inst1",
+				Volume:   Volume{Name: "vol1", SizeBytes: 1024 * util.Gb},
+			},
 		},
 		{
 			name: "nil Networks[0]",
@@ -4952,7 +4957,7 @@ func TestListInstances_SkipsNilAndEmptyFileShares(t *testing.T) {
 		}
 	})
 
-	t.Run("returns error on instance missing networks", func(t *testing.T) {
+	t.Run("returns error on instance with nil network entry", func(t *testing.T) {
 		t.Parallel()
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet || r.URL.Path != "/v1beta1/projects/proj/locations/-/instances" {
@@ -4965,7 +4970,8 @@ func TestListInstances_SkipsNilAndEmptyFileShares(t *testing.T) {
 					{
 						"name": "projects/proj/locations/loc/instances/broken-inst",
 						"tier": "STANDARD",
-						"fileShares": [{"name": "vol1", "capacityGb": "1024"}]
+						"fileShares": [{"name": "vol1", "capacityGb": "1024"}],
+						"networks": [null]
 					}
 				]
 			}`)
@@ -5070,11 +5076,6 @@ func TestGetInstance_ConversionErrorIsTemporaryUnavailable(t *testing.T) {
 		body             string
 		wantErrSubstring string
 	}{
-		{
-			name:             "missing Networks",
-			body:             `{"name":"projects/proj/locations/loc/instances/inst1","tier":"STANDARD","fileShares":[{"name":"vol1","capacityGb":"1024"}]}`,
-			wantErrSubstring: "has no network configuration",
-		},
 		{
 			name:             "nil Networks entry",
 			body:             `{"name":"projects/proj/locations/loc/instances/inst1","tier":"STANDARD","fileShares":[{"name":"vol1","capacityGb":"1024"}],"networks":[null]}`,
@@ -5527,4 +5528,71 @@ func TestVolumePoolNullResponseBody(t *testing.T) {
 			t.Fatalf("UnfreezeVolumePoolVolume() = %+v, want mount point 10.0.0.5", got)
 		}
 	})
+}
+
+func TestCloudInstanceToInstance_ZeroNetworks(t *testing.T) {
+	si, err := cloudInstanceToServiceInstance(&filev1beta1.Instance{
+		Name: "projects/test-project/locations/us-central1-c/instances/test-inst", Tier: "ZONAL", State: "READY",
+		FileShares: []*filev1beta1.FileShareConfig{{Name: "vol1", CapacityGb: 1024}},
+	})
+	if err != nil || si.Network.Name != "" || si.Network.Ip != "" {
+		t.Fatalf("cloudInstanceToServiceInstance = (%+v, %v), want empty network", si, err)
+	}
+	mi, err := cloudInstanceToMultishareInstance(&filev1beta1.Instance{
+		Name: "projects/test-project/locations/us-central1/instances/test-ms", Tier: "ENTERPRISE", State: "READY",
+		MultiShareEnabled: true, CapacityGb: 1024,
+	})
+	if err != nil || mi.Network.Name != "" || mi.Network.Ip != "" {
+		t.Fatalf("cloudInstanceToMultishareInstance = (%+v, %v), want empty network", mi, err)
+	}
+}
+
+func TestCreateInstance_OperationErrorPreserved(t *testing.T) {
+	ctx := context.Background()
+	for _, code := range []codes.Code{codes.InvalidArgument, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/instances"):
+					_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{Name: "projects/proj/locations/us-central1-c/operations/op-create"})
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/operations/op-create"):
+					_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{
+						Name:  "projects/proj/locations/us-central1-c/operations/op-create",
+						Done:  true,
+						Error: &filev1beta1.Status{Code: int64(code), Message: "lro error"},
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+			svc, err := filev1beta1.NewService(ctx, option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(ts.Client()))
+			if err != nil {
+				t.Fatalf("NewService failed: %v", err)
+			}
+			mgr := &gcfsServiceManager{
+				fileService:       svc,
+				instancesService:  filev1beta1.NewProjectsLocationsInstancesService(svc),
+				operationsService: filev1beta1.NewProjectsLocationsOperationsService(svc),
+			}
+			_, err = mgr.CreateInstance(ctx, &ServiceInstance{
+				Project: "proj", Location: "us-central1-c", Name: "inst-1", Tier: "ZONAL",
+				Volume: Volume{Name: "vol1", SizeBytes: 1024 * util.Gb}, Network: Network{Name: "default"},
+			})
+			if got := status.Code(StatusError(err)); got != codes.Unavailable {
+				t.Errorf("StatusError code = %v, want Unavailable", got)
+			}
+			if gotOpCode, ok := OperationErrorCode(err); !ok || gotOpCode != code {
+				t.Errorf("OperationErrorCode = (%v, %v), want (%v, true)", gotOpCode, ok, code)
+			}
+		})
+	}
+	var typedNil *OperationError
+	if c, ok := OperationErrorCode(nil); ok || c != codes.OK {
+		t.Errorf("OperationErrorCode(nil) = (%v, %v), want (OK, false)", c, ok)
+	}
+	if c, ok := OperationErrorCode(typedNil); ok || c != codes.OK || typedNil.Error() != "" {
+		t.Errorf("typedNil OperationErrorCode = (%v, %v), Error()=%q", c, ok, typedNil.Error())
+	}
 }
