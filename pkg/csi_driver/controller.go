@@ -497,6 +497,14 @@ func (s *controllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 		return response, nil
 	}
 
+	pscMode, err := resolvePSCEndpointMode(nil, s.config.pscEndpointMode)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if pscMode == PSCEndpointModeManual {
+		return s.pscManualProvisioner.Delete(ctx, req)
+	}
+
 	filer, _, err := getFileInstanceFromID(volumeID)
 	if err != nil {
 		// An invalid ID should be treated as doesn't exist

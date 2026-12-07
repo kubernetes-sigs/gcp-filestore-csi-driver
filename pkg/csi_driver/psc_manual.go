@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -33,6 +34,8 @@ import (
 	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider/file"
 	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/util"
 )
+
+const pscManualRollbackTimeout = 30 * time.Second
 
 type pscManualProvisioner struct {
 	cs *controllerServer
@@ -84,6 +87,14 @@ func (p *pscManualProvisioner) Create(ctx context.Context, req *csi.CreateVolume
 	if err != nil {
 		return nil, mapComputeError(err)
 	}
+	var rollbackInst *file.ServiceInstance
+	rollbackFR := false
+	rollbackOnTerminal := func(err error) error {
+		if isTerminalRollbackError(err) {
+			p.rollback(ctx, project, parsed.region, parsed.pscResourceName, parsed.ownershipDesc, rollbackInst, true, rollbackFR)
+		}
+		return err
+	}
 
 	filer, err := p.cs.config.fileService.GetInstance(ctx, parsed.instance)
 	if err != nil && !(file.IsNotFoundErr(err) || file.IsHTTPNotFoundErr(err)) {
@@ -96,15 +107,17 @@ func (p *pscManualProvisioner) Create(ctx context.Context, req *csi.CreateVolume
 	} else {
 		labels, labelErr := extractLabels(req.GetParameters(), p.cs.config.extraVolumeLabels, p.cs.config.driver.config.Name)
 		if labelErr != nil {
-			return nil, file.StatusError(labelErr)
+			return nil, rollbackOnTerminal(file.StatusError(labelErr))
 		}
 		parsed.instance.Labels = labels
 		parsed.instance.ManualPSC = true
+		rollbackInst = parsed.instance
 		filer, err = p.cs.config.fileService.CreateInstance(ctx, parsed.instance)
 		if err != nil {
-			return nil, mapFilestoreError(err)
+			return nil, rollbackOnTerminal(mapFilestoreError(err))
 		}
 	}
+	rollbackInst = filer
 
 	if filer.State == "CREATING" {
 		return nil, status.Errorf(codes.DeadlineExceeded, "Volume %v not ready, current state: %v", parsed.instance.Name, filer.State)
@@ -115,24 +128,25 @@ func (p *pscManualProvisioner) Create(ctx context.Context, req *csi.CreateVolume
 
 	pscInfo, err := p.cs.config.fileService.GetPscServiceAttachment(ctx, filer)
 	if err != nil {
-		return nil, mapFilestoreError(err)
+		return nil, rollbackOnTerminal(mapFilestoreError(err))
 	}
 	if isAutoPSCInstance(pscInfo) {
 		return nil, status.Errorf(codes.AlreadyExists, "Filestore instance %s already exists with a non-manual PSC network configuration", parsed.instance.Name)
 	}
 	if pscInfo.ServiceAttachmentURI == "" {
-		return nil, status.Errorf(codes.FailedPrecondition, "Filestore instance %s is READY without serviceAttachmentUri (project %s may be missing visibility label for PSC manual mode)", parsed.instance.Name, project)
+		return nil, rollbackOnTerminal(status.Errorf(codes.FailedPrecondition, "Filestore instance %s is READY without serviceAttachmentUri (project %s may be missing visibility label for PSC manual mode)", parsed.instance.Name, project))
 	}
 
+	rollbackFR = true
 	fr, err := p.ensureForwardingRuleAndRegistration(ctx, parsed, project, addr, filer, pscInfo)
 	if err != nil {
-		return nil, err
+		return nil, rollbackOnTerminal(err)
 	}
 
 	switch fr.PscConnectionStatus {
 	case compute.ForwardingRuleStatusAccepted:
 	case compute.ForwardingRuleStatusRejected, compute.ForwardingRuleStatusClosed:
-		return nil, status.Errorf(codes.FailedPrecondition, "PSC forwarding rule %s has terminal connection status %s", fr.Name, fr.PscConnectionStatus)
+		return nil, rollbackOnTerminal(status.Errorf(codes.FailedPrecondition, "PSC forwarding rule %s has terminal connection status %s", fr.Name, fr.PscConnectionStatus))
 	default:
 		return nil, status.Errorf(codes.DeadlineExceeded, "PSC forwarding rule %s is not ACCEPTED yet, current status: %q", fr.Name, fr.PscConnectionStatus)
 	}
@@ -227,10 +241,99 @@ func (p *pscManualProvisioner) ensureForwardingRuleAndRegistration(
 	return refreshed, nil
 }
 
+func (p *pscManualProvisioner) Delete(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+	volumeID := req.GetVolumeId()
+	filer, _, err := getFileInstanceFromID(volumeID)
+	if err != nil {
+		return &csi.DeleteVolumeResponse{}, nil
+	}
+	if !p.cs.config.volumeLocks.TryAcquire(volumeID) {
+		return nil, status.Errorf(codes.Aborted, util.VolumeOperationAlreadyExistsFmt, volumeID)
+	}
+	defer p.cs.config.volumeLocks.Release(volumeID)
+
+	filer.Project = p.cs.config.cloud.Project
+	shouldCleanupCompute := true
+	if existing, err := p.cs.config.fileService.GetInstance(ctx, filer); err != nil {
+		if !(file.IsNotFoundErr(err) || file.IsHTTPNotFoundErr(err)) {
+			return nil, file.StatusError(err)
+		}
+	} else {
+		if existing.State == "DELETING" {
+			return nil, status.Errorf(codes.DeadlineExceeded, "Volume %s is in state: %s", volumeID, existing.State)
+		}
+		shouldCleanupCompute, err = p.isManualPSCOwnedInstance(ctx, existing)
+		if err != nil {
+			return nil, mapFilestoreError(err)
+		}
+		if err := p.cs.config.fileService.DeleteInstance(ctx, existing); err != nil {
+			return nil, file.StatusError(err)
+		}
+	}
+
+	if !shouldCleanupCompute {
+		return &csi.DeleteVolumeResponse{}, nil
+	}
+	if p.cs.config.cloud == nil || p.cs.config.cloud.Compute == nil {
+		return nil, status.Error(codes.Internal, "compute service is not initialized for PSC manual mode")
+	}
+	region, err := regionFromLocation(filer.Location)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	pscResName := compute.PSCEndpointResourceName(filer.Name)
+	ownershipDesc := compute.BuildPSCOwnershipDescription(p.cs.config.driver.config.Name, filer.Name)
+	if err := p.cs.config.cloud.Compute.DeleteForwardingRule(ctx, filer.Project, region, pscResName, ownershipDesc); err != nil {
+		return nil, mapComputeError(err)
+	}
+	if err := p.cs.config.cloud.Compute.DeleteAddress(ctx, filer.Project, region, pscResName, ownershipDesc); err != nil {
+		return nil, mapComputeError(err)
+	}
+	return &csi.DeleteVolumeResponse{}, nil
+}
+
+func (p *pscManualProvisioner) isManualPSCOwnedInstance(ctx context.Context, existing *file.ServiceInstance) (bool, error) {
+	if existing == nil || existing.Network.Name == "" {
+		return true, nil
+	}
+	if existing.Network.ConnectMode != privateServiceConnect {
+		return false, nil
+	}
+	pscInfo, err := p.cs.config.fileService.GetPscServiceAttachment(ctx, existing)
+	if err != nil {
+		if file.IsNotFoundErr(err) || file.IsHTTPNotFoundErr(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	return !isAutoPSCInstance(pscInfo), nil
+}
+
 func isAutoPSCInstance(pscInfo *file.PscInstanceInfo) bool {
 	return pscInfo != nil && pscInfo.Network != "" &&
 		pscInfo.PscEndpointCreationMode != file.PscEndpointCreationModeUserCreated &&
 		len(pscInfo.UserCreatedPscEndpoints) == 0
+}
+
+func (p *pscManualProvisioner) rollback(ctx context.Context, project, region, pscResName, ownershipDesc string, inst *file.ServiceInstance, rollbackAddr, rollbackFR bool) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pscManualRollbackTimeout)
+	defer cancel()
+	if rollbackFR {
+		if err := p.cs.config.cloud.Compute.DeleteForwardingRule(cleanupCtx, project, region, pscResName, ownershipDesc); err != nil {
+			klog.Warningf("PSC manual rollback failed deleting forwarding rule %s: %v", pscResName, err)
+		}
+	}
+	if rollbackAddr {
+		if err := p.cs.config.cloud.Compute.DeleteAddress(cleanupCtx, project, region, pscResName, ownershipDesc); err != nil {
+			klog.Warningf("PSC manual rollback failed deleting address %s: %v", pscResName, err)
+		}
+	}
+	if inst != nil {
+		if err := p.cs.config.fileService.DeleteInstance(cleanupCtx, inst); err != nil && !(file.IsNotFoundErr(err) || file.IsHTTPNotFoundErr(err)) {
+			klog.Warningf("PSC manual rollback failed deleting instance %s: %v", inst.Name, err)
+		}
+	}
 }
 
 func (p *pscManualProvisioner) validateAndBuildRequest(req *csi.CreateVolumeRequest) (*pscManualRequest, error) {
@@ -511,4 +614,13 @@ func mapFilestoreError(err error) error {
 		return status.Error(opCode, err.Error())
 	}
 	return file.StatusError(err)
+}
+
+func isTerminalRollbackError(err error) bool {
+	switch status.Code(err) {
+	case codes.InvalidArgument, codes.FailedPrecondition, codes.PermissionDenied:
+		return true
+	default:
+		return false
+	}
 }

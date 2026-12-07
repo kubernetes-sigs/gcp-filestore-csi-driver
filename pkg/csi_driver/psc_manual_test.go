@@ -18,15 +18,19 @@ package driver
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	cloud "sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider"
 	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider/compute"
 	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider/file"
+	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/common"
 	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/util"
 )
 
@@ -300,4 +304,147 @@ func TestPSCManual_ValidationAndSubnetworkOverride(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPSCManual_RollbackAndTransientErrors(t *testing.T) {
+	ctx := context.Background()
+	req := &csi.CreateVolumeRequest{
+		Name: "pvc-rb", VolumeCapabilities: defaultManualCaps(),
+		Parameters: map[string]string{paramTier: zonalTier, ParamConnectMode: privateServiceConnect},
+	}
+
+	t.Run("missing serviceAttachmentUri rolls back address and instance", func(t *testing.T) {
+		cs, fakeFile, fakeCompute := newManualPSCTestHarness(t, nil, "")
+		fakeFile.FakeSetInstance(&file.ServiceInstance{
+			Project: testProject, Location: testZone, Name: "pvc-rb", Tier: zonalTier,
+			Volume: file.Volume{Name: newInstanceVolume, SizeBytes: zonalSmallTierMinSize}, State: "READY", ManualPSC: true,
+		})
+		fakeFile.FakeSetPscInfo("pvc-rb", &file.PscInstanceInfo{})
+		if _, err := cs.CreateVolume(ctx, req); status.Code(err) != codes.FailedPrecondition || len(fakeCompute.Addresses) != 0 || fakeFile.FakeGetInstance("pvc-rb") != nil {
+			t.Fatalf("expected FailedPrecondition + full rollback")
+		}
+	})
+
+	t.Run("FR PermissionDenied rolls back address and instance; FR REJECTED rolls back FR too", func(t *testing.T) {
+		cs, fakeFile, fakeCompute := newManualPSCTestHarness(t, nil, "")
+		fakeCompute.GetOrCreatePSCForwardingRuleErr = &googleapi.Error{Code: http.StatusForbidden, Errors: []googleapi.ErrorItem{{Reason: "forbidden"}}}
+		if _, err := cs.CreateVolume(ctx, req); status.Code(err) != codes.PermissionDenied || len(fakeCompute.Addresses) != 0 || fakeFile.FakeGetInstance("pvc-rb") != nil {
+			t.Fatalf("expected PermissionDenied + rollback")
+		}
+		cs2, fakeFile2, fakeCompute2 := newManualPSCTestHarness(t, nil, "")
+		fakeCompute2.DefaultPscConnectionStatus = compute.ForwardingRuleStatusRejected
+		if _, err := cs2.CreateVolume(ctx, req); status.Code(err) != codes.FailedPrecondition || len(fakeCompute2.ForwardingRules) != 0 || len(fakeCompute2.Addresses) != 0 || fakeFile2.FakeGetInstance("pvc-rb") != nil {
+			t.Fatalf("expected FailedPrecondition + FR/address/instance rollback on REJECTED")
+		}
+	})
+
+	t.Run("transient 429 on RegisterPscEndpoint preserves instance/FR/address", func(t *testing.T) {
+		cs, fakeFile, fakeCompute := newManualPSCTestHarness(t, nil, "")
+		fakeFile.RegisterPscEndpointErr = &googleapi.Error{Code: http.StatusTooManyRequests, Message: "rate limit"}
+		if _, err := cs.CreateVolume(ctx, req); status.Code(err) != codes.ResourceExhausted || fakeFile.FakeGetInstance("pvc-rb") == nil || len(fakeCompute.Addresses) != 1 || len(fakeCompute.ForwardingRules) != 1 {
+			t.Fatalf("transient 429 must preserve READY instance/FR/address")
+		}
+	})
+
+	t.Run("CreateInstance LRO terminal vs transient rollback", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, pscMode string
+			createErr     error
+			wantCode      codes.Code
+			wantRollback  bool
+		}{
+			{"terminal InvalidArgument LRO rolls back", PSCEndpointModeManual, common.NewTemporaryError(codes.Unavailable, &file.OperationError{Code: codes.InvalidArgument, Message: "bad perf"}), codes.InvalidArgument, true},
+			{"transient ResourceExhausted LRO preserves", PSCEndpointModeManual, common.NewTemporaryError(codes.Unavailable, &file.OperationError{Code: codes.ResourceExhausted, Message: "quota"}), codes.ResourceExhausted, false},
+			{"non-LRO Unavailable preserves", PSCEndpointModeManual, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("transient 503")), codes.Unavailable, false},
+			{"auto mode preserves Unavailable on LRO error", PSCEndpointModeAuto, common.NewTemporaryError(codes.Unavailable, &file.OperationError{Code: codes.InvalidArgument, Message: "bad"}), codes.Unavailable, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cs, fakeFile, fakeCompute := newManualPSCTestHarness(t, nil, "")
+				cs.config.pscEndpointMode = tc.pscMode
+				fakeFile.CreateInstanceErr = tc.createErr
+				if _, err := cs.CreateVolume(ctx, req); status.Code(err) != tc.wantCode {
+					t.Fatalf("got %v, want %v", status.Code(err), tc.wantCode)
+				}
+				if tc.pscMode == PSCEndpointModeAuto {
+					return
+				}
+				if (len(fakeCompute.Addresses) == 0) != tc.wantRollback || (len(fakeFile.DeleteInstanceLog) == 1) != tc.wantRollback {
+					t.Fatalf("rollback=%v mismatch: addrs=%d delLog=%v", tc.wantRollback, len(fakeCompute.Addresses), fakeFile.DeleteInstanceLog)
+				}
+				if tc.wantRollback {
+					fakeFile.CreateInstanceErr = nil
+					if _, err := cs.CreateVolume(ctx, req); err != nil {
+						t.Fatalf("retry after rollback failed: %v", err)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestPSCManual_DeleteVolume(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("delete order instance -> FR -> address, idempotent NotFound, ownership guard", func(t *testing.T) {
+		cs, fakeFile, fakeCompute := newManualPSCTestHarness(t, nil, "")
+		if _, err := cs.CreateVolume(ctx, &csi.CreateVolumeRequest{
+			Name: "pvc-del", VolumeCapabilities: defaultManualCaps(),
+			Parameters: map[string]string{paramTier: zonalTier, ParamConnectMode: privateServiceConnect},
+		}); err != nil {
+			t.Fatalf("CreateVolume failed: %v", err)
+		}
+		volID := fmt.Sprintf("%s/%s/%s/%s", modeInstance, testZone, "pvc-del", newInstanceVolume)
+		if _, err := cs.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: volID}); err != nil {
+			t.Fatalf("DeleteVolume failed: %v", err)
+		}
+		if len(fakeFile.DeleteInstanceLog) != 1 || len(fakeCompute.DeleteLog) != 2 ||
+			fakeCompute.DeleteLog[0] != "fr:pvc-del-psc" || fakeCompute.DeleteLog[1] != "addr:pvc-del-psc" {
+			t.Fatalf("unexpected delete order: file=%v compute=%v", fakeFile.DeleteInstanceLog, fakeCompute.DeleteLog)
+		}
+		if _, err := cs.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: volID}); err != nil {
+			t.Fatalf("repeat DeleteVolume NotFound failed: %v", err)
+		}
+
+		foreignKey := testProject + "/" + testRegion + "/pvc-foreign-psc"
+		fakeCompute.Addresses[foreignKey] = &compute.Address{Name: "pvc-foreign-psc", Description: "user-owned"}
+		fakeCompute.ForwardingRules[foreignKey] = &compute.ForwardingRule{Name: "pvc-foreign-psc", Description: "user-owned"}
+		if _, err := cs.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: fmt.Sprintf("%s/%s/%s/%s", modeInstance, testZone, "pvc-foreign", newInstanceVolume)}); err != nil {
+			t.Fatalf("DeleteVolume foreign failed: %v", err)
+		}
+		if fakeCompute.Addresses[foreignKey] == nil || fakeCompute.ForwardingRules[foreignKey] == nil {
+			t.Errorf("foreign resources must NOT be deleted")
+		}
+	})
+
+	t.Run("skip non-manual and auto-PSC; clean orphaned compute resources", func(t *testing.T) {
+		for _, connectMode := range []string{directPeering, privateServiceConnect} {
+			cs, fakeFile, fakeCompute := newManualPSCTestHarness(t, nil, "")
+			fakeFile.FakeSetInstance(&file.ServiceInstance{
+				Project: testProject, Location: testZone, Name: "pvc-skip", Tier: zonalTier,
+				Volume: file.Volume{Name: newInstanceVolume, SizeBytes: zonalSmallTierMinSize}, State: "READY",
+				Network: file.Network{Name: "default", ConnectMode: connectMode, Ip: "10.0.0.2"},
+			})
+			if connectMode == privateServiceConnect {
+				fakeFile.FakeSetPscInfo("pvc-skip", &file.PscInstanceInfo{Network: "default"})
+			}
+			if _, err := cs.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: fmt.Sprintf("%s/%s/%s/%s", modeInstance, testZone, "pvc-skip", newInstanceVolume)}); err != nil {
+				t.Fatalf("DeleteVolume(%s) failed: %v", connectMode, err)
+			}
+			if fakeFile.FakeGetInstance("pvc-skip") != nil || fakeCompute.DeleteForwardingRuleCalls != 0 || fakeCompute.DeleteAddressCalls != 0 {
+				t.Fatalf("mode=%s expected instance deleted and 0 compute delete calls", connectMode)
+			}
+		}
+
+		cs, _, fakeCompute := newManualPSCTestHarness(t, nil, "")
+		desc := compute.BuildPSCOwnershipDescription(cs.config.driver.config.Name, "pvc-orphan")
+		key := testProject + "/" + testRegion + "/pvc-orphan-psc"
+		fakeCompute.Addresses[key] = &compute.Address{Name: "pvc-orphan-psc", Description: desc}
+		fakeCompute.ForwardingRules[key] = &compute.ForwardingRule{Name: "pvc-orphan-psc", Description: desc}
+		if _, err := cs.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: fmt.Sprintf("%s/%s/%s/%s", modeInstance, testZone, "pvc-orphan", newInstanceVolume)}); err != nil {
+			t.Fatalf("DeleteVolume orphan failed: %v", err)
+		}
+		if len(fakeCompute.Addresses) != 0 || len(fakeCompute.ForwardingRules) != 0 {
+			t.Errorf("expected orphaned compute resources cleaned up")
+		}
+	})
 }
