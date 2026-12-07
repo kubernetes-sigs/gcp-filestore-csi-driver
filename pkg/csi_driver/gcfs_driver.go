@@ -110,6 +110,12 @@ type GCFSDriverFeatureOptions struct {
 type FeatureVolumePools struct {
 	Enabled      bool
 	QuotaEnabled bool
+	// KubeClient lets the controller look up Kubernetes Nodes, to find the IP
+	// address that volume pool volumes are published to. A controller needs
+	// it when Enabled is set: without it, ControllerPublishVolume and
+	// ControllerUnpublishVolume of volume pool volumes return Internal. The
+	// driver's main always sets it.
+	KubeClient kubernetes.Interface
 }
 
 type FeatureMultishareBackups struct {
@@ -201,12 +207,23 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 			csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
 			csi.ControllerServiceCapability_RPC_MODIFY_VOLUME,
 		}
+		// Volume pool volumes are published to nodes through their IP ACLs,
+		// read-only if the request asks for it.
+		if vp := config.FeatureOptions.FeatureVolumePools; vp != nil && vp.Enabled {
+			csc = append(csc,
+				csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME,
+				csi.ControllerServiceCapability_RPC_PUBLISH_READONLY)
+		}
 		driver.addControllerServiceCapabilities(csc)
 
 		if config.FeatureOptions.FeatureStateful != nil && config.FeatureOptions.FeatureStateful.Enabled {
 			driver.recon, driver.factory, driver.coreFactory, driver.driverFactory = initMultishareReconciler(config)
 		}
 		// Configure controller server
+		var nodes *volumePoolNodes
+		if vp := config.FeatureOptions.FeatureVolumePools; vp != nil && vp.Enabled && vp.KubeClient != nil {
+			nodes = newVolumePoolNodes(vp.KubeClient)
+		}
 		driver.cs = newControllerServer(&controllerServerConfig{
 			driver:            driver,
 			fileService:       config.Cloud.File,
@@ -221,6 +238,7 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 			features:          config.FeatureOptions,
 			extraVolumeLabels: config.ExtraVolumeLabels,
 			tagManager:        config.TagManager,
+			volumePoolNodes:   nodes,
 		})
 	}
 

@@ -9,7 +9,7 @@ This overlay enables the **GCP Filestore CSI Driver** to integrate natively with
 | Component | Manifest File | Rationale |
 | :--- | :--- | :--- |
 | **GKE Workload Identity** | `serviceaccount_patch.yaml` | Annotates `gcp-filestore-csi-controller-sa` with the GCP Service Account (`iam.gke.io/gcp-service-account`), eliminating static JSON key secrets. |
-| **Controller Patch** | `controller_patch.yaml` | 1. Sets `hostNetwork: false` so Workload Identity metadata server requests (`169.254.169.254`) succeed.<br>2. Deploys a privileged `envoy` mTLS proxy bridging TCP port `10000` to Unix domain socket `/csi/csi.sock`, with the image pinned by tag and digest.<br>3. Adds label `role: controller-plugin`.<br>4. Enables `--feature-volume-pools=true` and `--feature-volume-pool-quota=true`. |
+| **Controller Patch** | `controller_patch.yaml` | 1. Sets `hostNetwork: false` so Workload Identity metadata server requests (`169.254.169.254`) succeed.<br>2. Deploys a privileged `envoy` mTLS proxy bridging TCP port `10000` to Unix domain socket `/csi/csi.sock`, with the image pinned by tag and digest.<br>3. Adds label `role: controller-plugin`.<br>4. Enables `--feature-volume-pools=true` and `--feature-volume-pool-quota=true`.<br>5. Sets controller rollout `maxSurge: 0` and `maxUnavailable: 1` to avoid surging a second controller pod. |
 | **Node DaemonSet Patch** | `node_patch.yaml` | 1. Adds label `role: node-plugin`.<br>2. Mounts `/var/lib/ateom-gvisor` (Substrate up to release-0.2) and `/var/lib/ate` (Substrate release-0.3 and later) with `mountPropagation: Bidirectional` so NFS mounts are accessible to Substrate actors. |
 | **Envoy mTLS Config** | `envoy_configmap.yaml` | Envoy bootstrap plus two file-based SDS secrets: the serving certificate (`/run/servicedns/credential-bundle.pem`, a `podCertificate` projection) and the client CA bundle (`/run/podidentity-ca/trust-bundle.pem`, a `clusterTrustBundle` projection), with the client SAN pinned to `spiffe://cluster.local/ns/ate-system/sa/ate-api-server`. Kubelet rotates both in place, and Envoy reloads them through SDS `watched_directory` without a restart (see [Certificate rotation](#-certificate-rotation)). |
 | **gRPC Controller Service** | `service.yaml` | Creates `Service/csi-filestore-controller` (port `10000` -> targetPort `10000` over mTLS) selecting `app=gcp-filestore-csi-driver` and `role=controller-plugin`, guaranteeing traffic reaches only the controller. |
@@ -40,6 +40,8 @@ This overlay enables the **GCP Filestore CSI Driver** to integrate natively with
 3. **VolumePool Setup**: Ensure your GCP Project is allowlisted for Filestore VolumePools and that you have precreated a VolumePool instance in your target location before continuing. On the backend, a reconciler provisions pre-warmed shares on this VolumePool which are then instantly claimed by the GCP Filestore CSI driver for your Substrate workloads (for volumes of the VolumePool's default volume quota; see [Volume Size](#-volume-size)). You can reach out to the Filestore Control Plane team for allowlisting and creation.
 
 4. **IAM Permissions Requirement**: The user or automation executing the deployment script *must* have the permissions to create Service Accounts and assign IAM bindings in the target GCP Project (e.g. `roles/iam.serviceAccountAdmin` and `roles/resourcemanager.projectIamAdmin`, or broadly `roles/owner`).
+
+5. **Volume IP ACL Updates**: The driver publishes a volume to a node by updating the volume's IP ACLs (see [Publishing Volumes to Nodes](#-publishing-volumes-to-nodes)), so your GCP Project must also be allowlisted for volume IP ACL updates. Without it, publishing fails with `FailedPrecondition` and the message `Volume Freeze and Thaw APIs are not enabled`.
 
 This integration utilizes **GKE Workload Identity** to securely authenticate against Google Cloud Filestore APIs without storing static JSON credentials in Kubernetes secrets.
 
@@ -137,6 +139,95 @@ While `--replace-storageclass` replaces a StorageClass, creating Substrate actor
          examples/kubernetes/substrate/storageclass.yaml.tmpl \
          | kubectl apply -f -
      ```
+
+---
+
+## 🔐 Publishing Volumes to Nodes
+
+With `--feature-volume-pools=true`, the controller advertises the `PUBLISH_UNPUBLISH_VOLUME` and `PUBLISH_READONLY` capabilities, and Substrate publishes a volume to the node that mounts it:
+
+- `ControllerPublishVolume` restricts the volume's IP ACLs to the node's internal IPv4 address. A new volume gets the IP ACLs of the share it is bound to, by default a rule that exports it to all private IP ranges, and keeps them until it is first published. Anything that mounts the volume without being published loses access when the volume is first published, for example a VM outside the cluster, or a Kubernetes pod: Kubernetes never publishes these volumes, since the CSIDriver has `attachRequired: false`.
+- Publishing gives the node's entry fixed options: `READ_WRITE` (or `READ_ONLY` for a read-only publish), `NO_ROOT_SQUASH`, the `AUTH_SYS` security flavor, and no anonymous UID, anonymous GID or network. A single-node publish replaces all of the volume's entries with the node's entry, and a multi-node publish moves the node's address into an entry with these options. This is by design: options set by hand on an entry for the node's address aren't kept.
+- `ControllerUnpublishVolume` removes the node's address. Once a volume has been published, unpublishing it from its last node exports it to no client, unless its IP ACLs also list addresses that it wasn't published to, such as an entry added by hand. A volume that was never published keeps the IP ACLs it was created with, so unpublishing it changes nothing; the controller logs a warning whenever IP ranges wider than one address remain after an unpublish. For a node that is gone, that GKE created again with another address, as when it repairs a node, or whose address changed, it also removes the address that the node had before the controller saw it deleted or saw its address change, in the last day, unless another node has that address now.
+- With a single-node access mode, such as `SINGLE_NODE_WRITER`, a volume is published to one node at a time. As the CSI spec requires, publishing a volume that is published to another node fails with `FAILED_PRECONDITION`, naming that node: unpublish the volume from it first, as Substrate does when it suspends an actor or reverts a crashed one. If that is the volume's only other node entry and no node in the controller's node cache has its address (for example, a node that is gone left it behind), it is replaced instead: the controller then logs a warning and increments the `filestorecsi_volume_pool_publish_eviction_count` metric. Because this check reads the controller's node cache (plus a short-lived fallback index of nodes recently fetched from the API server by this controller), a live node that neither the cache nor the fallback index has seen yet (for example if the informer watch lags on an externally modified ACL) can still lose its entry. A volume with entries for two or more node addresses (counting the requesting node) is always refused with `FAILED_PRECONDITION` and must first be unpublished from the other node(s) individually (or from every node with an empty node ID). The controller exports metrics only when it runs with both `--http-endpoint` (for example `--http-endpoint=:22024`, served at `--metrics-path`, `/metrics` by default) and the `GKE_FILESTORECSI_VERSION` environment variable set. This overlay sets neither, so the warnings in the controller's logs are the only sign of a replacement.
+- Publishing fails with `FAILED_PRECONDITION` if your project isn't allowlisted for volume IP ACL updates (prerequisite 5), and with `ABORTED`, which callers can retry, while another operation, such as a backup, holds the volume.
+- The controller finds a node's address in the cache of a Node informer, and gets the node from the API server when the cache can't answer: before it has synced, for a node added since, or for a node that the cache has without an address yet. It uses the `get`, `list` and `watch` permissions on nodes that its ClusterRole already grants.
+- Because the controller advertises `PUBLISH_UNPUBLISH_VOLUME`, csi-provisioner watches VolumeAttachments, so that it doesn't delete a volume that is still attached. The base ClusterRole grants it `get`, `list` and `watch` on `volumeattachments`; without them, csi-provisioner never starts, and no PVC is provisioned.
+- The CSIDriver object keeps `attachRequired: false`, so Kubernetes itself never calls these RPCs.
+- **Run one controller replica.** Publishing reads a volume's IP ACLs and writes them back whole. The API has no etag, and the lock that serializes changes to one volume's IP ACLs is held in the controller process, so two controller pods could lose one of two changes to the same volume. Keep `replicas: 1`, as the base Deployment sets it, and don't add a HorizontalPodAutoscaler. `controller_patch.yaml` sets the rollout to `maxSurge: 0` and `maxUnavailable: 1` so Kubernetes scales the old ReplicaSet down before scaling the new one up rather than surging a second pod (calls fail until the new pod is ready). Note that `RollingUpdate` does not wait for a terminating pod to finish exiting, so brief overlap during shutdown is still possible; if strict zero-overlap is required during an upgrade, drain or scale the Deployment to 0 before applying the new image.
+
+### Upgrading from a driver without publishing
+
+`ate-api-server` reads the driver's controller capabilities when it first connects to the controller and keeps them until it restarts: Substrate v1.0 and v1.1 both cache them per CSI driver connection. After you upgrade to a driver that publishes, wait for the new controller to roll out, then restart `ate-api-server`:
+
+```bash
+kubectl -n gcp-filestore-csi-driver rollout status deployment/gcp-filestore-csi-controller
+kubectl -n ate-system rollout restart deployment/ate-api-server
+kubectl -n ate-system rollout status deployment/ate-api-server
+```
+
+Until it restarts, `ate-api-server` neither publishes nor unpublishes volumes, so volumes keep the IP ACLs they were created with. Volumes of actors that are running when you upgrade keep them until the actor is next resumed. Suspending such an actor unpublishes a volume that was never published, so the controller logs the warning about IP ranges wider than one address.
+
+To check, resume an actor, then check that the controller published its volume and that the volume's IP ACLs list only the actor's node. The controller logs every publish that changes a volume's IP ACLs, with the IP ACLs before and after:
+
+```bash
+kubectl -n gcp-filestore-csi-driver logs deployment/gcp-filestore-csi-controller -c gcp-filestore-driver --since=10m | grep 'Published Volume Pool volume'
+```
+
+### Rolling back to a driver without publishing
+
+An older driver doesn't add nodes to a volume's IP ACLs, so after a rollback, a volume that this driver unpublished (exported to no client) or published to one node can't be mounted from any other node. Before you resume actors on the older driver, give the volume pool's volumes a read-write rule for your nodes. The script below gives them the IP ranges in `RANGES`. By default, these are the ranges of the API's default rule for a new volume, which lets every private IP address mount the volumes; set `RANGES` to your cluster's node subnet to let only your nodes mount them.
+
+You don't need to restart `ate-api-server` after a rollback: when the older driver answers `ControllerPublishVolume` or `ControllerUnpublishVolume` with `UNIMPLEMENTED`, Substrate v1.0 and v1.1 log a warning, stop calling them and treat the call as done.
+
+> [!WARNING]
+> Run this command only when rolling back to a driver without publishing. It overwrites any custom or read-only IP ACLs on every mountable volume in the volume pool with read-write access for the IP ranges in `RANGES`, by default every private IP address.
+
+```bash
+(
+  POOL="projects/<PROJECT_ID>/locations/<LOCATION>/volumePools/<VOLUMEPOOL_NAME>"
+  RANGES=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16)
+  API="https://file.googleapis.com/v1beta1"
+  command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
+  BODY="$(jq -cn '{ipAcls: [{ipRanges: $ARGS.positional, accessMode: "READ_WRITE", squashMode: "NO_ROOT_SQUASH", securityFlavors: ["AUTH_SYS"]}]}' --args "${RANGES[@]}")" || exit 1
+  api_curl() { printf 'header = "Authorization: Bearer %s"\n' "${TOKEN}" | curl -K - -sSf "$@"; }
+  PAGE_TOKEN=""
+  FAILED=0
+  while :; do
+    TOKEN="$(gcloud auth print-access-token)" || exit 1
+    CURL_ARGS=(-G)
+    [ -n "${PAGE_TOKEN}" ] && CURL_ARGS+=(--data-urlencode "pageToken=${PAGE_TOKEN}")
+    RESP="$(api_curl "${CURL_ARGS[@]}" "${API}/${POOL}/volumes")" || exit 1
+    VOLS="$(printf '%s' "${RESP}" | jq -r '.volumes[]? | select((.state == "HOT" or .state == "STATE_UNSPECIFIED" or (.state == null)) and ((.mountPoint.ipAddress // "") != "")) | .name')" || exit 1
+    while IFS= read -r VOL; do
+      [ -z "${VOL}" ] && continue
+      if api_curl -X PATCH -H "Content-Type: application/json" "${API}/${VOL}?updateMask=ipAcls" -d "${BODY}" >/dev/null; then
+        echo "Restored the IP ACLs of ${VOL}"
+      else
+        echo "FAILED to restore the IP ACLs of ${VOL}" >&2
+        FAILED=1
+      fi
+    done <<< "${VOLS}"
+    PAGE_TOKEN="$(printf '%s' "${RESP}" | jq -r '.nextPageToken // empty')" || exit 1
+    [ -z "${PAGE_TOKEN}" ] && break
+  done
+  exit "${FAILED}"
+)
+```
+
+The loop (for `bash` or `zsh`, requiring `curl`, `gcloud`, and `jq` 1.6 or later) follows `nextPageToken` through every page of volumes and exits non-zero if `jq`, any list call, or any patch call fails. Both the list and the patch calls go through the `api_curl` function, which passes the access token to `curl` on standard input (`-K -`), so that it doesn't appear in the process list. The loop gets a new token for each page, so that a long run is less likely to outlive a token; if some volumes fail with HTTP 401, run it again. The account that runs it needs permission to update the volume pool's volumes, such as `roles/file.editor`.
+
+### Known limitation: entries that outlive their node
+
+An IP ACL entry doesn't record which node it belongs to, so an entry stays after its node is gone if:
+
+- GKE gives the deleted node's address to another node;
+- the controller restarted after the node was deleted or changed its address, so it doesn't know the node's old address; or
+- Substrate stops tracking an actor's node without unpublishing the actor's volume.
+
+Until the volume is published again, whatever machine has that address can mount the volume. If a node in the controller's node cache has it, a single-node publish to another node fails with `FAILED_PRECONDITION` naming that node; if it is the sole other node entry and no cached node has it, the publish replaces the entry (if two or more node entries exist, unpublish the other node(s) individually or unpublish from every node with an empty node ID first). When an unpublish can't find the node's address, or the node ID isn't a valid node name, the controller leaves the IP ACLs unchanged, logs a warning that names the node, and increments the `filestorecsi_volume_pool_unpublish_unknown_node_count` metric.
+
+The unpublish then returns `OK` although the entry stays, which deviates from the CSI spec: the spec has a plugin return `OK` for a node that it can't find when the volume can safely be regarded as unpublished from that node. The controller does so because it can't tell which entry belonged to the node, and failing the call would keep the orchestrator from finishing the unpublish of a node that no longer exists. The warning, the metric, and the replacement of a sole stale entry when the volume is next published mitigate this.
 
 ---
 

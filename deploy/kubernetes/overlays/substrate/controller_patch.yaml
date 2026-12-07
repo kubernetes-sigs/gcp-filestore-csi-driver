@@ -27,6 +27,17 @@
 # 5. Workload Identity Cleanup ($patch: delete)
 #    - Removes static secret volume mounts (cloud-sa-volume) and GOOGLE_APPLICATION_CREDENTIALS
 #      env variables in favor of dynamic, short-lived OAuth tokens via GKE Workload Identity.
+#
+# 6. Rollout with maxSurge: 0 and maxUnavailable: 1
+#    - Publishing a VolumePool volume reads its IP ACLs and writes them back whole, and only
+#      a lock in the controller process serializes changes to one volume, so the controller
+#      must run a single replica (replicas: 1 in the base). With maxSurge: 0 and
+#      maxUnavailable: 1, Kubernetes scales the old ReplicaSet down before scaling the new
+#      one up instead of surging a second pod as the default rollout does. Note that
+#      RollingUpdate does not wait for a terminating pod to finish exiting, so brief overlap
+#      during shutdown is still possible; Kubernetes rejects switching an existing Deployment
+#      from RollingUpdate to Recreate via kubectl apply because kustomize drops
+#      rollingUpdate: null while API-defaulted rollingUpdate fields remain.
 
 apiVersion: apps/v1
 kind: Deployment
@@ -36,6 +47,12 @@ metadata:
   labels:
     role: controller-plugin
 spec:
+  # Avoid surging a second controller pod during rollouts; see 6 above.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   template:
     metadata:
       labels:

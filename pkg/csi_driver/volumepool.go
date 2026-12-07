@@ -57,13 +57,14 @@ func buildVolumePoolVolumeID(parentPool, volumeID, ipAddress string) string {
 }
 
 func parseVolumePoolVolumeID(volumeID string) (parent, volID, ipAddress string, err error) {
+	// url.Parse lowercases the scheme, so check the exact prefix first:
+	// CreateVolume only returns IDs that start with it.
+	if !strings.HasPrefix(volumeID, volumePoolURLPrefix) {
+		return "", "", "", fmt.Errorf("invalid composite volume ID %q: want the prefix %q", volumeID, volumePoolURLPrefix)
+	}
 	u, err := url.Parse(volumeID)
 	if err != nil {
 		return "", "", "", err
-	}
-
-	if u.Scheme != volumePoolURLScheme {
-		return "", "", "", fmt.Errorf("invalid volume ID scheme %q: expected %q", u.Scheme, volumePoolURLScheme)
 	}
 
 	// Require exactly {project} as the host and
@@ -73,11 +74,11 @@ func parseVolumePoolVolumeID(volumeID string) (parent, volID, ipAddress string, 
 	// identifies the volume without it.
 	if u.Host == "" || u.EscapedPath() != u.Path || u.Opaque != "" || u.User != nil ||
 		strings.Contains(volumeID, "#") {
-		return "", "", "", fmt.Errorf("invalid composite volume ID: %s", volumeID)
+		return "", "", "", fmt.Errorf("invalid composite volume ID: %q", volumeID)
 	}
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
 	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] != "volumes" || parts[3] == "" {
-		return "", "", "", fmt.Errorf("invalid composite volume ID path: %s", volumeID)
+		return "", "", "", fmt.Errorf("invalid composite volume ID path: %q", volumeID)
 	}
 
 	project := u.Host
@@ -91,8 +92,21 @@ func parseVolumePoolVolumeID(volumeID string) (parent, volID, ipAddress string, 
 	return
 }
 
+// isVolumePoolVolumeID reports whether volumeID starts with the exact
+// "volumepool://" prefix that CreateVolume returns.
 func isVolumePoolVolumeID(volumeID string) bool {
 	return strings.HasPrefix(volumeID, volumePoolURLPrefix)
+}
+
+// hasVolumePoolURLScheme reports whether volumeID starts with "volumepool://"
+// in any case. Only ControllerPublishVolume and ControllerUnpublishVolume use
+// it: they route an ID such as "VolumePool://..." into the volume pool path,
+// which refuses it with InvalidArgument because parseVolumePoolVolumeID
+// requires the exact lowercase prefix, instead of returning OK without updating
+// the volume's IP ACLs. Other RPCs keep isVolumePoolVolumeID so their behavior
+// for such IDs is unchanged.
+func hasVolumePoolURLScheme(volumeID string) bool {
+	return len(volumeID) >= len(volumePoolURLPrefix) && strings.EqualFold(volumeID[:len(volumePoolURLPrefix)], volumePoolURLPrefix)
 }
 
 var (
@@ -141,6 +155,27 @@ func volumePoolVolumeName(poolName, volumeID string) string {
 	return fmt.Sprintf("%s/volumes/%s", poolName, volumeID)
 }
 
+// volumePoolVolumeNameFromID returns the resource name of the volume pool
+// volume with CSI volume ID volumeID. It checks and canonicalizes the ID's
+// parts so CreateVolume, DeleteVolume, ControllerPublishVolume and
+// ControllerUnpublishVolume all act on, and lock, the same volume. An ID that
+// doesn't parse, or that names an invalid volume or volume pool, gives
+// InvalidArgument.
+func volumePoolVolumeNameFromID(volumeID string) (string, error) {
+	parent, volID, _, err := parseVolumePoolVolumeID(volumeID)
+	if err != nil {
+		return "", status.Errorf(codes.InvalidArgument, "failed to parse composite volume ID: %v", err)
+	}
+	if err := checkVolumePoolVolumeName(volID); err != nil {
+		return "", err
+	}
+	pool, err := canonicalVolumePoolName(parent)
+	if err != nil {
+		return "", status.Errorf(codes.InvalidArgument, "invalid volume pool in volume ID %q: want volumepool://{project}/{location}/{pool}/volumes/{volume}", volumeID)
+	}
+	return volumePoolVolumeName(pool, volID), nil
+}
+
 // volumePoolStatusError converts an error from a Volume Pool API call to a gRPC
 // status error. An HTTP 409 ABORTED (concurrent claims on the same pool volume)
 // becomes codes.Aborted, which tells the caller that an immediate retry can
@@ -151,7 +186,10 @@ func volumePoolVolumeName(poolName, volumeID string) string {
 // API stopped waiting for the call, whose outcome is then unknown, so it
 // becomes codes.DeadlineExceeded instead of codes.Internal. Everything else,
 // including HTTP 409 ALREADY_EXISTS, keeps the mapping of file.StatusError,
-// which the non-Volume Pool paths also use.
+// which the non-Volume Pool paths also use. When ControllerPublishVolume and
+// ControllerUnpublishVolume update a volume's IP ACLs, they check
+// isVolumePoolVolumeBusy first, and return Aborted for a volume that another
+// operation holds.
 func volumePoolStatusError(err error) error {
 	if file.IsAbortedErr(err) {
 		return status.Error(codes.Aborted, err.Error())
@@ -170,6 +208,51 @@ func volumePoolStatusError(err error) error {
 		klog.Warningf("Volume Pool call failed with HTTP 409 that is not ABORTED, response body: %s", googleErr.Body)
 	}
 	return file.StatusError(err)
+}
+
+// volumePoolsEnabled reports whether the controller runs with the Volume Pools
+// feature (--feature-volume-pools).
+func (s *controllerServer) volumePoolsEnabled() bool {
+	return s.config.features != nil &&
+		s.config.features.FeatureVolumePools != nil &&
+		s.config.features.FeatureVolumePools.Enabled
+}
+
+// volumePoolBusyPhrases are parts, in lower case, of the messages of the
+// Volume Pool API's HTTP 400 FAILED_PRECONDITION answers for a volume that
+// another operation holds, such as a backup, a restore, a freeze or an
+// unfreeze. Their wording depends on the call.
+var volumePoolBusyPhrases = []string{
+	"another operation is in progress",
+	"in use by another operation",
+	"ongoing operation",
+	"conflicting operation",
+}
+
+// isVolumePoolVolumeBusy reports whether err, the error of a Volume Pool API
+// call, is the API's FAILED_PRECONDITION for a volume that another operation
+// holds. That clears when the other operation ends, so the RPCs that the CO
+// retries on Aborted, such as ControllerPublishVolume, return Aborted for it.
+// The answers carry no machine-readable reason, so the message is matched
+// against volumePoolBusyPhrases. An answer with other wording stays
+// FailedPrecondition, as volumePoolStatusError returns it.
+func isVolumePoolVolumeBusy(err error) bool {
+	if !file.IsFailedPreconditionErr(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, phrase := range volumePoolBusyPhrases {
+		if strings.Contains(msg, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// isVolumePoolNotFound reports whether err, the error of a Volume Pool API
+// call, says that the volume doesn't exist.
+func isVolumePoolNotFound(err error) bool {
+	return file.IsNotFoundErr(err) || file.IsHTTPNotFoundErr(err)
 }
 
 func (s *controllerServer) volumePoolQuotaEnabled() bool {
@@ -485,23 +568,15 @@ func volumePoolVolumeCapacityBytes(vol *file.PoolVolume, capRange *csi.CapacityR
 func (s *controllerServer) handleDeleteVolumePoolVolume(ctx context.Context, req *csi.DeleteVolumeRequest, volumeID string) (*csi.DeleteVolumeResponse, error) {
 	klog.V(4).Infof("Deleting Volume Pool volume from composite ID: %q", volumeID)
 
-	parent, volID, ipAddress, err := parseVolumePoolVolumeID(volumeID)
+	// The ID came from CreateVolume, which checked its parts. Check them
+	// again, as they become part of the API request path, with the parser
+	// that ControllerPublishVolume and ControllerUnpublishVolume use, so that
+	// all of them act on, and lock, the same volume.
+	name, err := volumePoolVolumeNameFromID(volumeID)
 	if err != nil {
-		klog.Errorf("Failed to parse composite volume ID %q: %v", volumeID, err)
-		return nil, status.Errorf(codes.InvalidArgument, "failed to parse composite volume ID: %v", err)
-	}
-
-	klog.V(4).Infof("Parsed release parameters: parent=%q, volID=%q, ipAddress=%q", parent, volID, ipAddress)
-
-	// The ID came from CreateVolume, which checked both parts. Check them
-	// again, as both become part of the API request path.
-	if err := checkVolumePoolVolumeName(volID); err != nil {
+		klog.Errorf("Invalid composite volume ID %q: %v", volumeID, err)
 		return nil, err
 	}
-	if parent, err = canonicalVolumePoolName(parent); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid volume pool in volume ID %q: want volumepool://{project}/{location}/{pool}/volumes/{volume}", volumeID)
-	}
-	name := volumePoolVolumeName(parent, volID)
 	if acquired := s.config.volumeLocks.TryAcquire(name); !acquired {
 		return nil, status.Errorf(codes.Aborted, util.VolumeOperationAlreadyExistsFmt, name)
 	}
@@ -591,7 +666,7 @@ func (s *controllerServer) volumePoolCapacityBytes(ctx context.Context, poolVol 
 // volume's lock.
 func (s *controllerServer) deleteVolumePoolVolume(ctx context.Context, volumeName string) error {
 	err := s.config.fileService.DeleteVolumePoolVolume(ctx, volumeName)
-	if err != nil && (file.IsNotFoundErr(err) || file.IsHTTPNotFoundErr(err)) {
+	if err != nil && isVolumePoolNotFound(err) {
 		klog.Warningf("Volume Pool volume %q not found, treating it as deleted", volumeName)
 		return nil
 	}
