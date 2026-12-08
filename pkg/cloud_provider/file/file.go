@@ -267,11 +267,12 @@ type Service interface {
 }
 
 type gcfsServiceManager struct {
-	httpClient        *http.Client
-	fileService       *filev1beta1.Service
-	instancesService  *filev1beta1.ProjectsLocationsInstancesService
-	operationsService *filev1beta1.ProjectsLocationsOperationsService
-	backupService     *filev1beta1.ProjectsLocationsBackupsService
+	httpClient                    *http.Client
+	fileService                   *filev1beta1.Service
+	instancesService              *filev1beta1.ProjectsLocationsInstancesService
+	operationsService             *filev1beta1.ProjectsLocationsOperationsService
+	backupService                 *filev1beta1.ProjectsLocationsBackupsService
+	useRegionalVolumePoolEndpoint bool
 
 	// multishare definitions
 	fileMultishareService            *filev1beta1multishare.Service
@@ -291,7 +292,24 @@ const (
 	fileShareUpdateMask          = "file_shares"
 	multishareCapacityUpdateMask = "capacity_gb"
 	prodBasePath                 = "https://file.googleapis.com/"
+	regionalEndpointFmt          = "https://file.%s.rep.googleapis.com/"
 )
+
+// ServiceOption configures optional behavior of NewGCFSService.
+type ServiceOption func(*serviceConfig)
+
+type serviceConfig struct {
+	useRegionalVolumePoolEndpoint bool
+}
+
+// WithoutVolumePoolRegionalEndpoint disables automatic routing of production
+// Volume Pool API requests to Filestore regional endpoints
+// (https://file.<region>.rep.googleapis.com/).
+func WithoutVolumePoolRegionalEndpoint() ServiceOption {
+	return func(cfg *serviceConfig) {
+		cfg.useRegionalVolumePoolEndpoint = false
+	}
+}
 
 var _ Service = &gcfsServiceManager{}
 
@@ -308,8 +326,17 @@ var userErrorCodeMap = map[int]codes.Code{
 	http.StatusNotFound:        codes.NotFound,
 }
 
-func NewGCFSService(version string, client *http.Client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string) (Service, error) {
+func NewGCFSService(version string, client *http.Client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string, opts ...ServiceOption) (Service, error) {
 	ctx := context.Background()
+
+	cfg := serviceConfig{
+		useRegionalVolumePoolEndpoint: true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 
 	fsOpts := []option.ClientOption{
 		option.WithHTTPClient(client),
@@ -340,12 +367,20 @@ func NewGCFSService(version string, client *http.Client, primaryFilestoreService
 
 	klog.Infof("Using endpoint %q for multishare filestore", fileMultishareService.BasePath)
 
+	useRegionalVP := cfg.useRegionalVolumePoolEndpoint && isProdGlobalEndpoint(fileService.BasePath)
+	if useRegionalVP {
+		klog.Infof("Using Filestore regional endpoints (https://file.<region>.rep.googleapis.com/) for volume pool requests")
+	} else {
+		klog.Infof("Using endpoint %q for volume pool requests", fileService.BasePath)
+	}
+
 	return &gcfsServiceManager{
 		httpClient:                       client,
 		fileService:                      fileService,
 		instancesService:                 filev1beta1.NewProjectsLocationsInstancesService(fileService),
 		operationsService:                filev1beta1.NewProjectsLocationsOperationsService(fileService),
 		backupService:                    filev1beta1.NewProjectsLocationsBackupsService(fileService),
+		useRegionalVolumePoolEndpoint:    useRegionalVP,
 		fileMultishareService:            fileMultishareService,
 		multishareInstancesService:       filev1beta1multishare.NewProjectsLocationsInstancesService(fileMultishareService),
 		multishareInstancesSharesService: filev1beta1multishare.NewProjectsLocationsInstancesSharesService(fileMultishareService),
@@ -1632,19 +1667,66 @@ const (
 	betaBasePath = "v1beta1"
 )
 
-func (manager *gcfsServiceManager) executeRESTRequest(ctx context.Context, method, endpointURI string, reqBody interface{}) (*http.Response, error) {
+// isProdGlobalEndpoint reports whether basePath points to the default
+// production global Filestore API endpoint (https://file.googleapis.com[/]).
+func isProdGlobalEndpoint(basePath string) bool {
+	u, err := url.Parse(basePath)
+	if err != nil {
+		return false
+	}
+	port := u.Port()
+	return strings.EqualFold(u.Scheme, "https") &&
+		u.User == nil &&
+		strings.EqualFold(u.Hostname(), prodEndpoint) &&
+		(port == "" || port == "443") &&
+		(u.Path == "" || u.Path == "/") &&
+		!u.ForceQuery &&
+		u.RawQuery == "" &&
+		u.Fragment == ""
+}
+
+// volumePoolRegion extracts the GCP region from a Volume Pool REST endpoint URI
+// (projects/{project}/locations/{region}/volumePools...). It returns "" if
+// endpointURI does not match a regional Volume Pool path.
+func volumePoolRegion(endpointURI string) string {
+	path, _, _ := strings.Cut(endpointURI, "?")
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	if len(parts) < 5 || parts[0] != "projects" || parts[1] == "" || parts[2] != "locations" || parts[4] != "volumePools" {
+		return ""
+	}
+	location := parts[3]
+	if len(location) > 63 || !hasRegionPattern(location) {
+		return ""
+	}
+	return location
+}
+
+func (manager *gcfsServiceManager) volumePoolBasePath(endpointURI string) string {
+	if manager.useRegionalVolumePoolEndpoint {
+		if region := volumePoolRegion(endpointURI); region != "" {
+			return fmt.Sprintf(regionalEndpointFmt, region)
+		}
+		klog.V(4).Infof("Falling back to base endpoint %q for non-regional volume pool path %q", manager.fileService.BasePath, endpointURI)
+	}
 	basePath := manager.fileService.BasePath
 	if !strings.HasSuffix(basePath, "/") {
 		basePath += "/"
 	}
-	url := fmt.Sprintf("%s%s/%s", basePath, betaBasePath, endpointURI)
+	return basePath
+}
+
+func (manager *gcfsServiceManager) executeRESTRequest(ctx context.Context, method, endpointURI string, reqBody interface{}) (*http.Response, error) {
+	trimmedURI := strings.TrimPrefix(endpointURI, "/")
+	basePath := manager.volumePoolBasePath(trimmedURI)
+	reqURL := fmt.Sprintf("%s%s/%s", basePath, betaBasePath, trimmedURI)
+	klog.V(4).Infof("Executing Filestore REST request: %s %s", method, reqURL)
 
 	if reqBody != nil {
 		jsonBytes, err := json.Marshal(reqBody)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal request body: %w", err)
 		}
-		req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewBuffer(jsonBytes))
+		req, err := http.NewRequestWithContext(ctx, method, reqURL, bytes.NewBuffer(jsonBytes))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create http request: %w", err)
 		}
@@ -1652,7 +1734,7 @@ func (manager *gcfsServiceManager) executeRESTRequest(ctx context.Context, metho
 		return manager.httpClient.Do(req)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, url, nil)
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create http request: %w", err)
 	}

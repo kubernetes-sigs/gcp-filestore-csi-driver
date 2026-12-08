@@ -51,7 +51,7 @@ type ConfigGlobal struct {
 	Zone      string `gcfg:"zone"`
 }
 
-func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string) (*Cloud, error) {
+func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string, fileOpts ...file.ServiceOption) (*Cloud, error) {
 	configFile, err := maybeReadConfig(configPath)
 	if err != nil {
 		return nil, err
@@ -67,7 +67,7 @@ func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceE
 		return nil, err
 	}
 
-	file, err := file.NewGCFSService(version, client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint)
+	fileService, err := file.NewGCFSService(version, client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint, fileOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize Filestore service: %w", err)
 	}
@@ -78,7 +78,7 @@ func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceE
 	}
 	return &Cloud{
 		Config:  configFile,
-		File:    file,
+		File:    fileService,
 		Project: project,
 		Zone:    zone,
 	}, nil
