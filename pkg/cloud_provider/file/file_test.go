@@ -102,6 +102,59 @@ func TestCompareInstances(t *testing.T) {
 			},
 		},
 		{
+			name: "matches empty and MODE_IPV4 address mode",
+			a: &ServiceInstance{
+				Tier: "tier",
+				Volume: Volume{
+					Name:      "volName",
+					SizeBytes: 10 * util.Gb,
+				},
+				Network: Network{
+					Name:        "networkName",
+					AddressMode: "",
+				},
+			},
+			b: &ServiceInstance{
+				Tier: "tier",
+				Volume: Volume{
+					Name:      "volName",
+					SizeBytes: 10 * util.Gb,
+				},
+				Network: Network{
+					Name:        "networkName",
+					AddressMode: AddressModeIPv4,
+				},
+			},
+		},
+		{
+			name: "mismatched address mode",
+			a: &ServiceInstance{
+				Tier: "tier",
+				Volume: Volume{
+					Name:      "volName",
+					SizeBytes: 10 * util.Gb,
+				},
+				Network: Network{
+					Name:        "networkName",
+					AddressMode: AddressModeIPv6,
+				},
+			},
+			b: &ServiceInstance{
+				Tier: "tier",
+				Volume: Volume{
+					Name:      "volName",
+					SizeBytes: 10 * util.Gb,
+				},
+				Network: Network{
+					Name:        "networkName",
+					AddressMode: AddressModeIPv4,
+				},
+			},
+			expectedMismatches: []string{
+				"address mode",
+			},
+		},
+		{
 			name: "nothing matches",
 			a: &ServiceInstance{
 				Tier: "tier",
@@ -1446,6 +1499,301 @@ func TestCloudInstanceToMultishareInstance_PscEndpointProject(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildNetworkModes(t *testing.T) {
+	cases := []struct {
+		name        string
+		addressMode string
+		want        []string
+	}{
+		{
+			name:        "empty defaults to MODE_IPV4",
+			addressMode: "",
+			want:        []string{AddressModeIPv4},
+		},
+		{
+			name:        "MODE_IPV4",
+			addressMode: AddressModeIPv4,
+			want:        []string{AddressModeIPv4},
+		},
+		{
+			name:        "MODE_IPV6",
+			addressMode: AddressModeIPv6,
+			want:        []string{AddressModeIPv6},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildNetworkModes(tc.addressMode)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("buildNetworkModes(%q) returned unexpected diff (-want +got):\n%s", tc.addressMode, diff)
+			}
+		})
+	}
+}
+
+func TestExtractAddressMode(t *testing.T) {
+	cases := []struct {
+		name          string
+		networkConfig *filev1beta1.NetworkConfig
+		want          string
+	}{
+		{
+			name:          "nil NetworkConfig",
+			networkConfig: nil,
+			want:          "",
+		},
+		{
+			name:          "empty Modes",
+			networkConfig: &filev1beta1.NetworkConfig{Network: "net"},
+			want:          "",
+		},
+		{
+			name: "MODE_IPV4",
+			networkConfig: &filev1beta1.NetworkConfig{
+				Network: "net",
+				Modes:   []string{AddressModeIPv4},
+			},
+			want: AddressModeIPv4,
+		},
+		{
+			name: "MODE_IPV6",
+			networkConfig: &filev1beta1.NetworkConfig{
+				Network: "net",
+				Modes:   []string{AddressModeIPv6},
+			},
+			want: AddressModeIPv6,
+		},
+		{
+			name: "ADDRESS_MODE_UNSPECIFIED treated as unset",
+			networkConfig: &filev1beta1.NetworkConfig{
+				Network: "net",
+				Modes:   []string{addressModeUnspecified},
+			},
+			want: "",
+		},
+		{
+			name: "multiple modes containing MODE_IPV6",
+			networkConfig: &filev1beta1.NetworkConfig{
+				Network: "net",
+				Modes:   []string{AddressModeIPv4, AddressModeIPv6},
+			},
+			want: AddressModeIPv6,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractAddressMode(tc.networkConfig); got != tc.want {
+				t.Errorf("extractAddressMode() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCloudInstanceToInstances_AddressMode(t *testing.T) {
+	cases := []struct {
+		name  string
+		modes []string
+		ip    string
+		want  string
+	}{
+		{
+			name:  "empty modes",
+			modes: nil,
+			ip:    "1.2.3.4",
+			want:  "",
+		},
+		{
+			name:  "MODE_IPV4",
+			modes: []string{AddressModeIPv4},
+			ip:    "1.2.3.4",
+			want:  AddressModeIPv4,
+		},
+		{
+			name:  "MODE_IPV6",
+			modes: []string{AddressModeIPv6},
+			ip:    "fd20:1234::2",
+			want:  AddressModeIPv6,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := &filev1beta1.Instance{
+				Name:       "projects/proj/locations/loc/instances/name",
+				Tier:       "ENTERPRISE",
+				FileShares: []*filev1beta1.FileShareConfig{{Name: "vol", CapacityGb: 1024}},
+				Networks: []*filev1beta1.NetworkConfig{
+					{
+						Network:     "net",
+						ConnectMode: "PRIVATE_SERVICE_CONNECT",
+						Modes:       tc.modes,
+						IpAddresses: []string{tc.ip},
+					},
+				},
+			}
+
+			si, err := cloudInstanceToServiceInstance(inst)
+			if err != nil {
+				t.Fatalf("cloudInstanceToServiceInstance() unexpected error: %v", err)
+			}
+			if si.Network.AddressMode != tc.want {
+				t.Errorf("ServiceInstance AddressMode = %q, want %q", si.Network.AddressMode, tc.want)
+			}
+			if si.Network.Ip != tc.ip {
+				t.Errorf("ServiceInstance Ip = %q, want %q", si.Network.Ip, tc.ip)
+			}
+
+			mi, err := cloudInstanceToMultishareInstance(inst)
+			if err != nil {
+				t.Fatalf("cloudInstanceToMultishareInstance() unexpected error: %v", err)
+			}
+			if mi.Network.AddressMode != tc.want {
+				t.Errorf("MultishareInstance AddressMode = %q, want %q", mi.Network.AddressMode, tc.want)
+			}
+			if mi.Network.Ip != tc.ip {
+				t.Errorf("MultishareInstance Ip = %q, want %q", mi.Network.Ip, tc.ip)
+			}
+		})
+	}
+}
+
+func TestCompareMultishareInstances_AddressMode(t *testing.T) {
+	base := func(mode string) *MultishareInstance {
+		return &MultishareInstance{
+			Project:  "proj",
+			Location: "us-central1",
+			Name:     "ms-inst",
+			Tier:     "enterprise",
+			Network: Network{
+				Name:        "projects/host/global/networks/vpc",
+				ConnectMode: "PRIVATE_SERVICE_CONNECT",
+				AddressMode: mode,
+			},
+		}
+	}
+
+	cases := []struct {
+		name      string
+		a         *MultishareInstance
+		b         *MultishareInstance
+		expectErr bool
+	}{
+		{
+			name:      "empty matches MODE_IPV4",
+			a:         base(""),
+			b:         base(AddressModeIPv4),
+			expectErr: false,
+		},
+		{
+			name:      "unspecified matches MODE_IPV4",
+			a:         base(addressModeUnspecified),
+			b:         base(AddressModeIPv4),
+			expectErr: false,
+		},
+		{
+			name:      "MODE_IPV6 matches MODE_IPV6",
+			a:         base(AddressModeIPv6),
+			b:         base(AddressModeIPv6),
+			expectErr: false,
+		},
+		{
+			name:      "MODE_IPV6 mismatches MODE_IPV4",
+			a:         base(AddressModeIPv6),
+			b:         base(AddressModeIPv4),
+			expectErr: true,
+		},
+		{
+			name:      "MODE_IPV6 mismatches empty",
+			a:         base(AddressModeIPv6),
+			b:         base(""),
+			expectErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CompareMultishareInstances(tc.a, tc.b)
+			if (err != nil) != tc.expectErr {
+				t.Errorf("CompareMultishareInstances() error = %v, expectErr = %v", err, tc.expectErr)
+			}
+		})
+	}
+}
+
+func TestBuildInstanceRequests_AddressMode(t *testing.T) {
+	t.Run("CreateInstance defaults empty AddressMode to MODE_IPV4", func(t *testing.T) {
+		req, err := buildCreateInstanceRequest(&ServiceInstance{
+			Tier:   "ZONAL",
+			Volume: Volume{Name: "vol1", SizeBytes: 1024 * util.Gb},
+			Network: Network{
+				Name:        "projects/host/global/networks/vpc",
+				ConnectMode: "PRIVATE_SERVICE_CONNECT",
+			},
+		})
+		if err != nil {
+			t.Fatalf("buildCreateInstanceRequest failed: %v", err)
+		}
+		if diff := cmp.Diff([]string{AddressModeIPv4}, req.Networks[0].Modes); diff != "" {
+			t.Errorf("Modes diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("CreateInstance sets MODE_IPV6", func(t *testing.T) {
+		req, err := buildCreateInstanceRequest(&ServiceInstance{
+			Tier:   "ZONAL",
+			Volume: Volume{Name: "vol1", SizeBytes: 1024 * util.Gb},
+			Network: Network{
+				Name:               "projects/host/global/networks/vpc",
+				ConnectMode:        "PRIVATE_SERVICE_CONNECT",
+				PscEndpointProject: "service-proj",
+				AddressMode:        AddressModeIPv6,
+			},
+		})
+		if err != nil {
+			t.Fatalf("buildCreateInstanceRequest failed: %v", err)
+		}
+		if diff := cmp.Diff([]string{AddressModeIPv6}, req.Networks[0].Modes); diff != "" {
+			t.Errorf("Modes diff (-want +got):\n%s", diff)
+		}
+		if req.Networks[0].PscConfig == nil || req.Networks[0].PscConfig.EndpointProject != "service-proj" {
+			t.Errorf("unexpected PscConfig: %+v", req.Networks[0].PscConfig)
+		}
+	})
+
+	t.Run("ResizeInstance preserves MODE_IPV6", func(t *testing.T) {
+		req := buildResizeInstanceRequest(&ServiceInstance{
+			Tier:   "ZONAL",
+			Volume: Volume{Name: "vol1", SizeBytes: 2048 * util.Gb},
+			Network: Network{
+				Name:        "projects/host/global/networks/vpc",
+				ConnectMode: "PRIVATE_SERVICE_CONNECT",
+				AddressMode: AddressModeIPv6,
+			},
+		})
+		if diff := cmp.Diff([]string{AddressModeIPv6}, req.Networks[0].Modes); diff != "" {
+			t.Errorf("Modes diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("StartCreateMultishareInstanceOp sets MODE_IPV6", func(t *testing.T) {
+		req := buildCreateMultishareInstanceRequest(&MultishareInstance{
+			Tier:          "ENTERPRISE",
+			CapacityBytes: 1024 * util.Gb,
+			Network: Network{
+				Name:               "projects/host/global/networks/vpc",
+				ConnectMode:        "PRIVATE_SERVICE_CONNECT",
+				PscEndpointProject: "service-proj",
+				AddressMode:        AddressModeIPv6,
+			},
+		})
+		if diff := cmp.Diff([]string{AddressModeIPv6}, req.Networks[0].Modes); diff != "" {
+			t.Errorf("Modes diff (-want +got):\n%s", diff)
+		}
+	})
 }
 
 func TestIsAbortedErr(t *testing.T) {

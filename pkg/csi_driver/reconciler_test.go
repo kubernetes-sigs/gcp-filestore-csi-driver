@@ -275,7 +275,9 @@ func TestReconcilerGenerateNewMultishareInstance(t *testing.T) {
 	cases := []struct {
 		name               string
 		params             map[string]string
+		connectMode        string
 		pscEndpointProject string
+		addressMode        string
 		expectErr          bool
 	}{
 		{
@@ -283,7 +285,8 @@ func TestReconcilerGenerateNewMultishareInstance(t *testing.T) {
 			params: map[string]string{
 				ParamConnectMode: privateServiceConnect,
 			},
-			expectErr: false,
+			connectMode: privateServiceConnect,
+			expectErr:   false,
 		},
 		{
 			name: "private service connect with psc-endpoint-project",
@@ -291,14 +294,53 @@ func TestReconcilerGenerateNewMultishareInstance(t *testing.T) {
 				ParamConnectMode:        privateServiceConnect,
 				ParamPscEndpointProject: "service-project",
 			},
+			connectMode:        privateServiceConnect,
 			pscEndpointProject: "service-project",
 			expectErr:          false,
+		},
+		{
+			name: "private service connect with MODE_IPV6 and psc-endpoint-project",
+			params: map[string]string{
+				ParamConnectMode:        privateServiceConnect,
+				ParamPscEndpointProject: "service-project",
+				ParamAddressMode:        file.AddressModeIPv6,
+			},
+			connectMode:        privateServiceConnect,
+			pscEndpointProject: "service-project",
+			addressMode:        file.AddressModeIPv6,
+			expectErr:          false,
+		},
+		{
+			name: "direct peering with MODE_IPV4",
+			params: map[string]string{
+				ParamConnectMode: directPeering,
+				ParamAddressMode: file.AddressModeIPv4,
+			},
+			connectMode: directPeering,
+			addressMode: file.AddressModeIPv4,
+			expectErr:   false,
 		},
 		{
 			name: "psc-endpoint-project without private service connect",
 			params: map[string]string{
 				ParamConnectMode:        privateServiceAccess,
 				ParamPscEndpointProject: "service-project",
+			},
+			expectErr: true,
+		},
+		{
+			name: "MODE_IPV6 without private service connect",
+			params: map[string]string{
+				ParamConnectMode: privateServiceAccess,
+				ParamAddressMode: file.AddressModeIPv6,
+			},
+			expectErr: true,
+		},
+		{
+			name: "invalid address-mode",
+			params: map[string]string{
+				ParamConnectMode: privateServiceConnect,
+				ParamAddressMode: "INVALID_MODE",
 			},
 			expectErr: true,
 		},
@@ -359,11 +401,14 @@ func TestReconcilerGenerateNewMultishareInstance(t *testing.T) {
 				return
 			}
 			if err == nil {
-				if instance.Network.ConnectMode != privateServiceConnect {
-					t.Errorf("got connect mode %q, want %q", instance.Network.ConnectMode, privateServiceConnect)
+				if instance.Network.ConnectMode != test.connectMode {
+					t.Errorf("got connect mode %q, want %q", instance.Network.ConnectMode, test.connectMode)
 				}
 				if instance.Network.PscEndpointProject != test.pscEndpointProject {
 					t.Errorf("got psc endpoint project %q, want %q", instance.Network.PscEndpointProject, test.pscEndpointProject)
+				}
+				if instance.Network.AddressMode != test.addressMode {
+					t.Errorf("got address mode %q, want %q", instance.Network.AddressMode, test.addressMode)
 				}
 			}
 		})

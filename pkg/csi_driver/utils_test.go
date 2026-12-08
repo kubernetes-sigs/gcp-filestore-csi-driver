@@ -18,6 +18,8 @@ package driver
 
 import (
 	"testing"
+
+	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider/file"
 )
 
 func TestValidateAndBuildPerformanceConfig_NoParams(t *testing.T) {
@@ -468,6 +470,122 @@ func TestValidateAndBuildPerformanceConfig_BothParamsError(t *testing.T) {
 			result, err := validateAndBuildPerformanceConfig(tc.params, 1024*1024*1024*1024, tc.tier)
 			if err == nil {
 				t.Fatalf("expected error for both parameters, got result: %+v", result)
+			}
+		})
+	}
+}
+
+func TestValidateAddressModeParam(t *testing.T) {
+	tests := []struct {
+		name        string
+		addressMode string
+		expectErr   bool
+	}{
+		{name: "empty treated as unset", addressMode: "", expectErr: false},
+		{name: "MODE_IPV4", addressMode: file.AddressModeIPv4, expectErr: false},
+		{name: "MODE_IPV6", addressMode: file.AddressModeIPv6, expectErr: false},
+		{name: "lowercase ipv6", addressMode: "mode_ipv6", expectErr: true},
+		{name: "invalid value", addressMode: "IPV6", expectErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateAddressModeParam(tc.addressMode)
+			if (err != nil) != tc.expectErr {
+				t.Errorf("validateAddressModeParam(%q) error = %v, expectErr = %v", tc.addressMode, err, tc.expectErr)
+			}
+		})
+	}
+}
+
+func TestValidateAddressModeForConnectMode(t *testing.T) {
+	tests := []struct {
+		name        string
+		addressMode string
+		connectMode string
+		expectErr   bool
+	}{
+		{name: "empty with direct peering", addressMode: "", connectMode: directPeering, expectErr: false},
+		{name: "MODE_IPV4 with direct peering", addressMode: file.AddressModeIPv4, connectMode: directPeering, expectErr: false},
+		{name: "MODE_IPV4 with PSA", addressMode: file.AddressModeIPv4, connectMode: privateServiceAccess, expectErr: false},
+		{name: "MODE_IPV6 with PSC", addressMode: file.AddressModeIPv6, connectMode: privateServiceConnect, expectErr: false},
+		{name: "MODE_IPV6 with direct peering", addressMode: file.AddressModeIPv6, connectMode: directPeering, expectErr: true},
+		{name: "MODE_IPV6 with PSA", addressMode: file.AddressModeIPv6, connectMode: privateServiceAccess, expectErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateAddressModeForConnectMode(tc.addressMode, tc.connectMode)
+			if (err != nil) != tc.expectErr {
+				t.Errorf("validateAddressModeForConnectMode(%q, %q) error = %v, expectErr = %v", tc.addressMode, tc.connectMode, err, tc.expectErr)
+			}
+		})
+	}
+}
+
+func TestSupportsLockRelease(t *testing.T) {
+	tests := []struct {
+		name        string
+		ip          string
+		addressMode string
+		want        bool
+	}{
+		{name: "IPv4 with empty mode", ip: "10.0.0.1", addressMode: "", want: true},
+		{name: "IPv4 with MODE_IPV4", ip: "10.0.0.1", addressMode: file.AddressModeIPv4, want: true},
+		{name: "IPv6 by IP only", ip: "fd20::1", addressMode: "", want: false},
+		{name: "IPv6 by mode with empty IP", ip: "", addressMode: file.AddressModeIPv6, want: false},
+		{name: "IPv6 by IP and mode", ip: "fd20::1", addressMode: file.AddressModeIPv6, want: false},
+		{name: "IPv4-mapped IPv6 treated as IPv4", ip: "::ffff:10.0.0.1", addressMode: "", want: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := supportsLockRelease(tc.ip, tc.addressMode); got != tc.want {
+				t.Errorf("supportsLockRelease(%q, %q) = %v, want %v", tc.ip, tc.addressMode, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsIPv6Address(t *testing.T) {
+	tests := []struct {
+		name string
+		ip   string
+		want bool
+	}{
+		{name: "IPv4", ip: "10.0.0.1", want: false},
+		{name: "IPv6 ULA", ip: "fd20:1234::2", want: true},
+		{name: "IPv6 global", ip: "2001:db8::1", want: true},
+		{name: "IPv4-mapped IPv6", ip: "::ffff:10.0.0.1", want: false},
+		{name: "empty", ip: "", want: false},
+		{name: "invalid", ip: "not-an-ip", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isIPv6Address(tc.ip); got != tc.want {
+				t.Errorf("isIPv6Address(%q) = %v, want %v", tc.ip, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFormatNFSMountSource(t *testing.T) {
+	tests := []struct {
+		name  string
+		ip    string
+		share string
+		want  string
+	}{
+		{name: "IPv4", ip: "10.0.0.1", share: "vol1", want: "10.0.0.1:/vol1"},
+		{name: "IPv6", ip: "fd20:1234::2", share: "vol1", want: "[fd20:1234::2]:/vol1"},
+		{name: "IPv4-mapped IPv6 normalized to IPv4", ip: "::ffff:10.0.0.1", share: "vol1", want: "10.0.0.1:/vol1"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatNFSMountSource(tc.ip, tc.share); got != tc.want {
+				t.Errorf("formatNFSMountSource(%q, %q) = %q, want %q", tc.ip, tc.share, got, tc.want)
 			}
 		})
 	}
