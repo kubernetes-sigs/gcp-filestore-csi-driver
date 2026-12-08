@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"math/rand"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -37,10 +38,16 @@ const (
 )
 
 var (
-	project         = flag.String("project", "", "Project to run tests in")
-	serviceAccount  = flag.String("service-account", "", "Service account to bring up instance with")
-	runInProw       = flag.Bool("run-in-prow", false, "If true, use a Boskos loaned project and special CI service accounts and ssh keys")
-	deleteInstances = flag.Bool("delete-instances", false, "Delete the instances after tests run")
+	project                  = flag.String("project", "", "Project to run tests in")
+	serviceAccount           = flag.String("service-account", "", "Service account to bring up instance with")
+	runInProw                = flag.Bool("run-in-prow", false, "If true, use a Boskos loaned project and special CI service accounts and ssh keys")
+	deleteInstances          = flag.Bool("delete-instances", false, "Delete the instances after tests run")
+	zonesFlag                = flag.String("zones", "us-central1-c,us-central1-b", "Comma-separated GCE zones for test instances")
+	enablePSCManualE2E       = flag.Bool("enable-psc-manual-e2e", false, "Enable manual PSC endpoint creation E2E test")
+	enablePSCAutoE2E         = flag.Bool("enable-psc-auto-e2e", false, "Enable auto PSC endpoint creation E2E test (requires Service Connection Policy)")
+	pscManualSubnetwork      = flag.String("psc-manual-subnetwork", "default", "Subnetwork for manual PSC endpoints")
+	filestoreServiceEndpoint = flag.String("filestore-service-endpoint", "", "Optional Filestore service endpoint URL override")
+	computeServiceEndpoint   = flag.String("compute-service-endpoint", "", "Optional Compute Engine service endpoint URL override")
 
 	testContexts         = []*remote.TestContext{}
 	zones                []string
@@ -65,14 +72,20 @@ var _ = BeforeSuite(func() {
 	ctx := context.Background()
 	tcc := make(chan *remote.TestContext)
 	defer close(tcc)
-	zones = []string{"us-central1-c", "us-central1-b"}
+	zones = nil
+	for _, z := range strings.Split(*zonesFlag, ",") {
+		if z = strings.TrimSpace(z); z != "" {
+			zones = append(zones, z)
+		}
+	}
+	Expect(zones).ToNot(BeEmpty(), "Zones should not be empty")
 
 	rand.Seed(time.Now().UnixNano())
 
-	computeService, err = remote.GetComputeClient(ctx, "")
+	computeService, err = remote.GetComputeClient(ctx, *computeServiceEndpoint)
 	Expect(err).To(BeNil())
 
-	fileService, err = remote.GetFileClient(ctx, "")
+	fileService, err = remote.GetFileClient(ctx, *filestoreServiceEndpoint)
 	Expect(err).To(BeNil())
 
 	fileInstancesService = filev1beta1.NewProjectsLocationsInstancesService(fileService)
