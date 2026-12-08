@@ -740,13 +740,21 @@ func (manager *gcfsServiceManager) DeleteBackup(ctx context.Context, backupId st
 }
 
 func (manager *gcfsServiceManager) waitForOp(ctx context.Context, op *filev1beta1.Operation) error {
-	return wait.Poll(5*time.Second, 5*time.Minute, func() (bool, error) {
-		pollOp, err := manager.operationsService.Get(op.Name).Context(ctx).Do()
+	return pollOperation(ctx, manager.operationsService, op.Name, PollOpts{Interval: 5 * time.Second, Timeout: 5 * time.Minute}, isOpDone)
+}
+
+func pollOperation(ctx context.Context, opSvc *filev1beta1.ProjectsLocationsOperationsService, opName string, opts PollOpts, isDone func(*filev1beta1.Operation) (bool, error)) error {
+	err := wait.PollUntilContextTimeout(ctx, opts.Interval, opts.Timeout, false, func(ctx context.Context) (bool, error) {
+		pollOp, err := opSvc.Get(opName).Context(ctx).Do()
 		if err != nil {
 			return false, err
 		}
-		return isOpDone(pollOp)
+		return isDone(pollOp)
 	})
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return fmt.Errorf("timed out after %v waiting for operation %s: %w", opts.Timeout, opName, err)
+	}
+	return err
 }
 
 // TODO: unify this function behavior with IsOpDone
@@ -1308,13 +1316,7 @@ func (manager *gcfsServiceManager) StartResizeShareOp(ctx context.Context, share
 }
 
 func (manager *gcfsServiceManager) WaitForOpWithOpts(ctx context.Context, op string, opts PollOpts) error {
-	return wait.Poll(opts.Interval, opts.Timeout, func() (bool, error) {
-		pollOp, err := manager.multishareOperationsServices.Get(op).Context(ctx).Do()
-		if err != nil {
-			return false, err
-		}
-		return manager.IsOpDone(pollOp)
-	})
+	return pollOperation(ctx, manager.multishareOperationsServices, op, opts, manager.IsOpDone)
 }
 
 func (manager *gcfsServiceManager) GetOp(ctx context.Context, op string) (*filev1beta1multishare.Operation, error) {
