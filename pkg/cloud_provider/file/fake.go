@@ -310,16 +310,21 @@ func (manager *fakeServiceManager) ListMultishareInstances(ctx context.Context, 
 }
 
 func (manager *fakeServiceManager) StartCreateMultishareInstanceOp(ctx context.Context, obj *MultishareInstance) (*filev1beta1multishare.Operation, error) {
+	network := obj.Network
+	if network.Ip == "" {
+		network.Ip = "1.1.1.1"
+	}
 	instance := &MultishareInstance{
 		Project:       defaultProject,
 		Location:      obj.Location,
 		Name:          obj.Name,
 		Tier:          obj.Tier,
 		CapacityBytes: obj.CapacityBytes,
-		Network:       obj.Network,
+		Network:       network,
 		KmsKeyName:    obj.KmsKeyName,
 		Labels:        obj.Labels,
 		State:         "READY",
+		Protocol:      obj.Protocol,
 	}
 	manager.createdMultishareInstance[obj.Name] = instance
 	meta := &filev1beta1multishare.OperationMetadata{
@@ -370,8 +375,18 @@ func (manager *fakeServiceManager) StartResizeMultishareInstanceOp(ctx context.C
 }
 
 func (manager *fakeServiceManager) StartCreateShareOp(ctx context.Context, obj *Share) (*filev1beta1multishare.Operation, error) {
-	if _, ok := manager.createdMultishareInstance[obj.Parent.Name]; !ok {
+	storedParent, ok := manager.createdMultishareInstance[obj.Parent.Name]
+	if !ok {
 		return nil, fmt.Errorf("host instance %s not found", obj.Parent.Name)
+	}
+
+	parentIP := obj.Parent.Network.Ip
+	if parentIP == "" {
+		parentIP = storedParent.Network.Ip
+	}
+	parentProtocol := obj.Parent.Protocol
+	if parentProtocol == "" {
+		parentProtocol = storedParent.Protocol
 	}
 
 	parent := &MultishareInstance{
@@ -382,13 +397,14 @@ func (manager *fakeServiceManager) StartCreateShareOp(ctx context.Context, obj *
 		CapacityBytes: obj.CapacityBytes,
 		Network: Network{
 			Name:               obj.Parent.Network.Name,
-			Ip:                 obj.Parent.Network.Ip,
+			Ip:                 parentIP,
 			ReservedIpRange:    obj.Parent.Network.ReservedIpRange,
 			ConnectMode:        obj.Parent.Network.ConnectMode,
 			PscEndpointProject: obj.Parent.Network.PscEndpointProject,
 		},
-		Labels: obj.Parent.Labels,
-		State:  "READY",
+		Labels:   obj.Parent.Labels,
+		State:    "READY",
+		Protocol: parentProtocol,
 	}
 	share := &Share{
 		Name:             obj.Name,
