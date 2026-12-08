@@ -2,10 +2,15 @@
 
 # Deploy GKE Substrate integration overlay for GCP Filestore CSI Driver.
 #
+# Supports both Substrate v1.0.x (CSIDriverConfig CRD + StorageClass) and
+# Substrate v1.1+ (CsiDriver + ExternalVolumeClass via `kubectl ate`),
+# auto-detecting what the target cluster serves.
+#
 # Usage: ./deploy.sh [OPTIONS]
 #
 # Note: All options can alternatively be provided as environment variables
-#       (PROJECT_ID, GCP_SERVICE_ACCOUNT, VOLUMEPOOL_LOCATION, VOLUMEPOOL_NAME, EXTERNAL_VOLUME_CLASS).
+#       (PROJECT_ID, GCP_SERVICE_ACCOUNT, VOLUMEPOOL_LOCATION, VOLUMEPOOL_NAME,
+#       STORAGECLASS_NAME, EXTERNAL_VOLUME_CLASS).
 #       Command-line arguments will always take precedence over environment variables.
 #
 # Required Options:
@@ -17,25 +22,34 @@
 #                                default Service Account creation if you manage IAM externally.
 #                                Otherwise, the script will automatically create a default GSA
 #                                and bind the proper IAM roles for you.
-# Optional ExternalVolumeClass Automation:
-#   Provide both volumepool-location and volumepool-name to automatically generate and register a ready-to-use ExternalVolumeClass.
+# Optional VolumePool Class Automation:
+#   Provide both volumepool-location and volumepool-name to automatically generate and register a
+#   ready-to-use ExternalVolumeClass (Substrate v1.1+) or StorageClass (Substrate v1.0.x).
 #   -l, --volumepool-location    GCP region or zone (e.g., 'us-central1') where your VolumePool resides.
-#   -v, --volumepool-name        The actual name of the FiFA VolumePool to bind the ExternalVolumeClass to.
-#   -c, --external-volume-class  Custom name for the generated ExternalVolumeClass (DNS-1123 label, no dots).
-#                                If you omit this but provide volumepool-location and volumepool-name,
-#                                you will be prompted interactively for a name (or given a smart default).
+#   -v, --volumepool-name        The actual name of the FiFA VolumePool to bind the class to.
+#   --external-volume-class      Custom ExternalVolumeClass name (Substrate v1.1+, DNS-1123 label, no dots).
+#                                Defaults to 'substrate-volumepool' (or prompts interactively).
+#   -c, --storageclass-name      Custom StorageClass name (Substrate v1.0.x).
+#                                Defaults to 'substrate-volumepool-sc' (or prompts interactively).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 
+CSI_DRIVER_NAME="csi-filestore"
+CSI_DRIVER_ID="filestore.csi.storage.gke.io"
+CSI_CONTROLLER_HOST="csi-filestore-controller.gcp-filestore-csi-driver.svc.cluster.local"
+CSI_CONTROLLER_PORT=10000
+CSI_TLS_SERVER_NAME="csi-filestore-controller.gcp-filestore-csi-driver.svc"
+
 print_usage() {
   cat << 'EOF'
 Usage: ./deploy.sh [OPTIONS]
 
 Note: All options can alternatively be provided as environment variables
-      (PROJECT_ID, GCP_SERVICE_ACCOUNT, VOLUMEPOOL_LOCATION, VOLUMEPOOL_NAME, EXTERNAL_VOLUME_CLASS).
+      (PROJECT_ID, GCP_SERVICE_ACCOUNT, VOLUMEPOOL_LOCATION, VOLUMEPOOL_NAME,
+      STORAGECLASS_NAME, EXTERNAL_VOLUME_CLASS).
       Command-line arguments will always take precedence over environment variables.
 
 Required Options:
@@ -48,13 +62,15 @@ Optional IAM Overrides:
                                Otherwise, the script will automatically create a default GSA
                                and bind the proper IAM roles for you.
 
-Optional ExternalVolumeClass Automation:
-  Provide both volumepool-location and volumepool-name to automatically generate and register a ready-to-use ExternalVolumeClass.
+Optional VolumePool Class Automation:
+  Provide both volumepool-location and volumepool-name to automatically generate and register a
+  ready-to-use ExternalVolumeClass (Substrate v1.1+) or StorageClass (Substrate v1.0.x).
   -l, --volumepool-location    GCP region or zone (e.g., 'us-central1') where your VolumePool resides.
-  -v, --volumepool-name        The actual name of the FiFA VolumePool to bind the ExternalVolumeClass to.
-  -c, --external-volume-class  Custom name for the generated ExternalVolumeClass (DNS-1123 label, no dots).
-                               If you omit this but provide volumepool-location and volumepool-name,
-                               you will be prompted interactively for a name (or given a smart default).
+  -v, --volumepool-name        The actual name of the FiFA VolumePool to bind the class to.
+  --external-volume-class      Custom ExternalVolumeClass name (Substrate v1.1+, DNS-1123 label, no dots).
+                               Defaults to 'substrate-volumepool' (or prompts interactively).
+  -c, --storageclass-name      Custom StorageClass name (Substrate v1.0.x).
+                               Defaults to 'substrate-volumepool-sc' (or prompts interactively).
 EOF
 }
 
@@ -63,6 +79,7 @@ PROJ=""
 SA=""
 LOC=""
 VP=""
+SC=""
 EVC=""
 
 # Parse arguments
@@ -73,44 +90,29 @@ while [[ $# -gt 0 ]]; do
     -s|--service-account)        SA="$2"; shift 2 ;;
     -l|--volumepool-location)    LOC="$2"; shift 2 ;;
     -v|--volumepool-name)        VP="$2"; shift 2 ;;
-    -c|--external-volume-class)  EVC="$2"; shift 2 ;;
-    --storageclass-name)
-      echo "❌ [ERROR] --storageclass-name was removed for Substrate v1.1+. Use --external-volume-class instead." >&2
-      exit 1
-      ;;
+    -c|--storageclass-name)      SC="$2"; shift 2 ;;
+    --external-volume-class)     EVC="$2"; shift 2 ;;
     *) echo "Unknown option: $1"; echo "Run ./deploy.sh --help for usage details."; exit 1 ;;
   esac
 done
-
-if [[ -n "${STORAGECLASS_NAME:-}" ]]; then
-  echo "❌ [ERROR] STORAGECLASS_NAME was removed for Substrate v1.1+. Set EXTERNAL_VOLUME_CLASS instead." >&2
-  exit 1
-fi
 
 # Fallback to Environment Variables
 PROJECT_ID="${PROJ:-${PROJECT_ID:-}}"
 GCP_SERVICE_ACCOUNT="${SA:-${GCP_SERVICE_ACCOUNT:-}}"
 VOLUMEPOOL_LOCATION="${LOC:-${VOLUMEPOOL_LOCATION:-}}"
 VOLUMEPOOL_NAME="${VP:-${VOLUMEPOOL_NAME:-}}"
+STORAGECLASS_NAME="${SC:-${STORAGECLASS_NAME:-}}"
 EXTERNAL_VOLUME_CLASS="${EVC:-${EXTERNAL_VOLUME_CLASS:-}}"
 
 echo "================================================================="
 echo "  🚀 GKE Substrate Filestore CSI Driver Overlay Deployment"
 echo "================================================================="
 
-# 1. Validate Required Environment Variables & Tools
+# 1. Validate Required Environment Variables
 if [[ -z "${PROJECT_ID:-}" ]]; then
   echo "" >&2
   echo "❌ [ERROR] PROJECT_ID is required but not set." >&2
   echo "   Use flag --project-id or set PROJECT_ID environment variable." >&2
-  echo "" >&2
-  exit 1
-fi
-
-if ! command -v kubectl-ate >/dev/null 2>&1; then
-  echo "" >&2
-  echo "❌ [ERROR] kubectl-ate is required to register CsiDriver and ExternalVolumeClass resources (Substrate v1.1+)." >&2
-  echo "   Install kubectl-ate from https://github.com/agent-substrate/substrate and ensure it is on your PATH." >&2
   echo "" >&2
   exit 1
 fi
@@ -127,6 +129,7 @@ echo "   - GCP Service Account  : ${GCP_SERVICE_ACCOUNT}"
 [[ -n "$VOLUMEPOOL_LOCATION" ]] && echo "   - VolumePool Location  : ${VOLUMEPOOL_LOCATION}"
 [[ -n "$VOLUMEPOOL_NAME" ]] && echo "   - VolumePool Name      : ${VOLUMEPOOL_NAME}"
 [[ -n "$EXTERNAL_VOLUME_CLASS" ]] && echo "   - ExternalVolumeClass  : ${EXTERNAL_VOLUME_CLASS}"
+[[ -n "$STORAGECLASS_NAME" ]] && echo "   - StorageClass Name    : ${STORAGECLASS_NAME}"
 echo "================================================================="
 
 # 2. Configure Service Account & IAM Bindings
@@ -181,57 +184,167 @@ sed -e "s|\${GCP_SERVICE_ACCOUNT}|${GCP_SERVICE_ACCOUNT}|g" \
 echo "📦 Applying Substrate Filestore CSI Driver Overlay via Kustomize..."
 kubectl apply -k "${SCRIPT_DIR}"
 
-# 5. Register Substrate CsiDriver resource
-echo "🔌 Registering Substrate CsiDriver 'csi-filestore'..."
-if create_out="$(kubectl ate --preview create csi-driver -f "${SCRIPT_DIR}/csi_driver.yaml" 2>&1)"; then
-  printf '%s\n' "${create_out}"
-elif [[ "${create_out}" == *"AlreadyExists"* ]]; then
-  echo "   - CsiDriver 'csi-filestore' already exists; keeping existing resource."
-  echo "   - To update it, fetch it with 'kubectl ate get csi-driver csi-filestore -o yaml' and run 'kubectl ate --preview update csi-driver -f <file>'."
-elif [[ "${create_out}" == *"FailedPrecondition"* && "${create_out}" == *"ExternalVolumes"* ]]; then
-  echo "" >&2
-  echo "❌ [ERROR] ate-api-server does not have the ExternalVolumes preview gate enabled." >&2
-  echo "   Deploy Substrate with --preview=ExternalVolumes and re-run this script." >&2
-  printf '%s\n' "${create_out}" >&2
-  exit 1
+# 5. Detect Substrate CSI Registration API (v1.1+ CsiDriver API vs v1.0.x CSIDriverConfig CRD)
+HAS_CRD=false
+if kubectl get crd csidriverconfigs.ate.dev >/dev/null 2>&1; then
+  HAS_CRD=true
+fi
+
+HAS_ATE_API=false
+MISSING_KUBECTL_ATE=false
+OLD_KUBECTL_ATE=false
+
+if command -v kubectl-ate >/dev/null 2>&1; then
+  probe_err_file="$(mktemp)"
+  probe_rc=0
+  probe_out="$(kubectl ate get csi-drivers -o json 2>"${probe_err_file}")" || probe_rc=$?
+  probe_err="$(cat "${probe_err_file}")"
+  rm -f "${probe_err_file}"
+
+  if [[ "${probe_rc}" -eq 0 ]]; then
+    trimmed_out="${probe_out#"${probe_out%%[![:space:]]*}"}"
+    if [[ "${trimmed_out}" == "{"* ]]; then
+      HAS_ATE_API=true
+    else
+      # Older kubectl-ate (v1.0.x) lacks the csi-drivers subcommand and prints help with exit 0.
+      OLD_KUBECTL_ATE=true
+    fi
+  elif [[ "${probe_err}" == *"code = Unimplemented"* ]]; then
+    # Substrate v1.0.x ate-api-server does not implement ListCsiDrivers.
+    HAS_ATE_API=false
+  else
+    echo "" >&2
+    echo "❌ [ERROR] Failed to probe Substrate CsiDriver API via 'kubectl ate get csi-drivers -o json':" >&2
+    printf '%s\n' "${probe_err}" >&2
+    exit 1
+  fi
 else
-  printf '%s\n' "${create_out}" >&2
+  MISSING_KUBECTL_ATE=true
+fi
+
+if [[ "${HAS_ATE_API}" == "true" ]]; then
+  SUBSTRATE_MODE="v1.1"
+  if [[ "${HAS_CRD}" == "true" ]]; then
+    echo "ℹ️  Detected Substrate v1.1+ CsiDriver API (ignoring leftover csidriverconfigs.ate.dev CRD)."
+  fi
+elif [[ "${HAS_CRD}" == "true" ]]; then
+  SUBSTRATE_MODE="v1.0"
+  if [[ "${OLD_KUBECTL_ATE}" == "true" ]]; then
+    echo "⚠️  Warning: kubectl-ate does not support 'csi-drivers'. Using CSIDriverConfig CRD (Substrate v1.0.x)." >&2
+    echo "   If this cluster was upgraded to Substrate v1.1+, upgrade kubectl-ate and re-run this script." >&2
+  elif [[ "${MISSING_KUBECTL_ATE}" == "true" ]]; then
+    echo "ℹ️  kubectl-ate not found; using CSIDriverConfig CRD (Substrate v1.0.x)."
+    echo "   If this cluster was upgraded to Substrate v1.1+, install kubectl-ate and re-run this script."
+  fi
+else
+  echo "" >&2
+  echo "❌ [ERROR] Neither the Substrate v1.1+ CsiDriver API nor the v1.0.x csidriverconfigs.ate.dev CRD is available." >&2
+  if [[ "${MISSING_KUBECTL_ATE}" == "true" ]]; then
+    echo "   Install kubectl-ate (v1.1+) from https://github.com/agent-substrate/substrate and ensure it is on your PATH," >&2
+    echo "   or verify that Substrate is deployed on this cluster." >&2
+  elif [[ "${OLD_KUBECTL_ATE}" == "true" ]]; then
+    echo "   Your kubectl-ate binary does not support 'csi-drivers'. Upgrade kubectl-ate to v1.1+ and re-run." >&2
+  else
+    echo "   Deploy Substrate on this cluster before running this script." >&2
+  fi
   exit 1
 fi
 
-echo ""
-echo "================================================================="
-echo "✅ Deployment complete!"
-echo "   - CSI Driver overlay applied and Substrate CsiDriver registered."
-echo "   - Check controller status : kubectl get pods -n gcp-filestore-csi-driver"
-echo "   - Check Substrate driver  : kubectl ate get csi-driver csi-filestore"
-echo "================================================================="
-echo ""
-
-# 6. Optional ExternalVolumeClass Generation
-if [[ -n "${VOLUMEPOOL_LOCATION:-}" && -n "${VOLUMEPOOL_NAME:-}" ]]; then
-  if [[ -z "${EXTERNAL_VOLUME_CLASS:-}" ]]; then
-    if [ -t 0 ]; then
-      read -r -p "💬 No ExternalVolumeClass name provided. Enter custom name or press Enter for default [substrate-volumepool]: " USER_EVC_NAME
-    else
-      USER_EVC_NAME=""
-    fi
-    EXTERNAL_VOLUME_CLASS="${USER_EVC_NAME:-substrate-volumepool}"
+# 6. Register CSI Driver and Optional VolumePool Class
+if [[ "${SUBSTRATE_MODE}" == "v1.1" ]]; then
+  if [[ -n "${STORAGECLASS_NAME:-}" && -z "${EXTERNAL_VOLUME_CLASS:-}" ]]; then
+    echo "" >&2
+    echo "❌ [ERROR] --storageclass-name / STORAGECLASS_NAME is only for Substrate v1.0.x." >&2
+    echo "   This cluster serves Substrate v1.1+; use --external-volume-class / EXTERNAL_VOLUME_CLASS instead." >&2
+    exit 1
   fi
-  EXPECTED_VOLUME_POOL="projects/${PROJECT_ID}/locations/${VOLUMEPOOL_LOCATION}/volumePools/${VOLUMEPOOL_NAME}"
-  echo "📦 Creating ExternalVolumeClass '${EXTERNAL_VOLUME_CLASS}'..."
-  if evc_out="$(sed -e "s|<PROJECT_ID>|${PROJECT_ID}|g" \
-      -e "s|<LOCATION>|${VOLUMEPOOL_LOCATION}|g" \
-      -e "s|<VOLUMEPOOL_NAME>|${VOLUMEPOOL_NAME}|g" \
-      -e "s|<EXTERNAL_VOLUME_CLASS_NAME>|${EXTERNAL_VOLUME_CLASS}|g" \
-      "${REPO_ROOT}/examples/kubernetes/substrate/externalvolumeclass.yaml.tmpl" | kubectl ate --preview create external-volume-class -f - 2>&1)"; then
-    printf '%s\n' "${evc_out}"
-  elif [[ "${evc_out}" == *"AlreadyExists"* ]]; then
-    if command -v jq >/dev/null 2>&1; then
+
+  echo "🔌 Registering Substrate CsiDriver '${CSI_DRIVER_NAME}'..."
+  if create_out="$(kubectl ate --preview create csi-driver -f "${SCRIPT_DIR}/csi_driver.yaml" 2>&1)"; then
+    printf '%s\n' "${create_out}"
+  elif [[ "${create_out}" == *"code = AlreadyExists"* ]]; then
+    if ! command -v jq >/dev/null 2>&1; then
+      echo "" >&2
+      echo "❌ [ERROR] CsiDriver '${CSI_DRIVER_NAME}' already exists, and jq is required to verify or reconcile its spec." >&2
+      echo "   Install jq and re-run this script." >&2
+      exit 1
+    fi
+    existing_driver="$(kubectl ate get csi-driver "${CSI_DRIVER_NAME}" -o json)"
+    existing_driver_id="$(printf '%s\n' "${existing_driver}" | jq -r '.driverName // ""')"
+    if [[ "${existing_driver_id}" != "${CSI_DRIVER_ID}" ]]; then
+      echo "" >&2
+      echo "❌ [ERROR] CsiDriver '${CSI_DRIVER_NAME}' already exists with immutable driverName '${existing_driver_id}' (expected '${CSI_DRIVER_ID}')." >&2
+      echo "   Delete and recreate it: kubectl ate delete csi-driver ${CSI_DRIVER_NAME}" >&2
+      exit 1
+    fi
+    if printf '%s\n' "${existing_driver}" | jq -e \
+        --arg host "${CSI_CONTROLLER_HOST}" \
+        --argjson port "${CSI_CONTROLLER_PORT}" \
+        --arg sni "${CSI_TLS_SERVER_NAME}" '
+        .controllerEndpoint.host == $host and
+        .controllerEndpoint.port == $port and
+        (.tls.serverName // "") == $sni
+      ' >/dev/null; then
+      echo "   - CsiDriver '${CSI_DRIVER_NAME}' already exists with matching spec; keeping it."
+    else
+      echo "   - CsiDriver '${CSI_DRIVER_NAME}' exists with different endpoint or TLS config; updating..."
+      printf '%s\n' "${existing_driver}" | jq \
+        --arg driver "${CSI_DRIVER_ID}" \
+        --arg host "${CSI_CONTROLLER_HOST}" \
+        --argjson port "${CSI_CONTROLLER_PORT}" \
+        --arg sni "${CSI_TLS_SERVER_NAME}" '{
+          metadata: {name: .metadata.name, uid: .metadata.uid, version: .metadata.version},
+          driverName: $driver,
+          controllerEndpoint: {host: $host, port: $port},
+          tls: {serverName: $sni}
+        }' | kubectl ate --preview update csi-driver -f -
+    fi
+  elif [[ "${create_out}" == *"code = FailedPrecondition"* && "${create_out}" == *"requires the ExternalVolumes preview gate"* ]]; then
+    echo "" >&2
+    echo "❌ [ERROR] ate-api-server does not have the ExternalVolumes preview gate enabled." >&2
+    echo "   Deploy Substrate with --preview=ExternalVolumes and re-run this script." >&2
+    printf '%s\n' "${create_out}" >&2
+    exit 1
+  elif [[ "${create_out}" == *"code = FailedPrecondition"* && "${create_out}" == *"driver_name"* && "${create_out}" == *"already exists"* ]]; then
+    echo "" >&2
+    echo "❌ [ERROR] Another CsiDriver already registers '${CSI_DRIVER_ID}'." >&2
+    echo "   Inspect existing drivers with 'kubectl ate get csi-drivers' and delete or update the conflicting resource." >&2
+    printf '%s\n' "${create_out}" >&2
+    exit 1
+  else
+    printf '%s\n' "${create_out}" >&2
+    exit 1
+  fi
+
+  if [[ -n "${VOLUMEPOOL_LOCATION:-}" && -n "${VOLUMEPOOL_NAME:-}" ]]; then
+    if [[ -z "${EXTERNAL_VOLUME_CLASS:-}" ]]; then
+      if [ -t 0 ]; then
+        read -r -p "💬 No ExternalVolumeClass name provided. Enter custom name or press Enter for default [substrate-volumepool]: " USER_EVC_NAME
+      else
+        USER_EVC_NAME=""
+      fi
+      EXTERNAL_VOLUME_CLASS="${USER_EVC_NAME:-substrate-volumepool}"
+    fi
+    EXPECTED_VOLUME_POOL="projects/${PROJECT_ID}/locations/${VOLUMEPOOL_LOCATION}/volumePools/${VOLUMEPOOL_NAME}"
+    echo "📦 Creating ExternalVolumeClass '${EXTERNAL_VOLUME_CLASS}'..."
+    if evc_out="$(sed -e "s|<PROJECT_ID>|${PROJECT_ID}|g" \
+        -e "s|<LOCATION>|${VOLUMEPOOL_LOCATION}|g" \
+        -e "s|<VOLUMEPOOL_NAME>|${VOLUMEPOOL_NAME}|g" \
+        -e "s|<EXTERNAL_VOLUME_CLASS_NAME>|${EXTERNAL_VOLUME_CLASS}|g" \
+        "${REPO_ROOT}/examples/kubernetes/substrate/externalvolumeclass.yaml.tmpl" | kubectl ate --preview create external-volume-class -f - 2>&1)"; then
+      printf '%s\n' "${evc_out}"
+    elif [[ "${evc_out}" == *"code = AlreadyExists"* ]]; then
+      if ! command -v jq >/dev/null 2>&1; then
+        echo "" >&2
+        echo "❌ [ERROR] ExternalVolumeClass '${EXTERNAL_VOLUME_CLASS}' already exists, and jq is required to verify it matches the requested VolumePool." >&2
+        echo "   Install jq and re-run this script." >&2
+        exit 1
+      fi
       existing_json="$(kubectl ate get external-volume-class "${EXTERNAL_VOLUME_CLASS}" -o json)"
-      if ! printf '%s\n' "${existing_json}" | jq -e --arg vp "${EXPECTED_VOLUME_POOL}" '
-        .csi.csiDriver.name == "csi-filestore" and
-        (.csi.parameters["volume-pool"] // "") == $vp
+      if ! printf '%s\n' "${existing_json}" | jq -e --arg vp "${EXPECTED_VOLUME_POOL}" --arg drv "${CSI_DRIVER_NAME}" '
+        .csi.csiDriver.name == $drv and
+        (.csi.parameters // {}) == {"volume-pool": $vp} and
+        (.csi.mountOptions // []) == []
       ' >/dev/null; then
         echo "" >&2
         echo "❌ [ERROR] ExternalVolumeClass '${EXTERNAL_VOLUME_CLASS}' already exists with a different spec." >&2
@@ -240,11 +353,57 @@ if [[ -n "${VOLUMEPOOL_LOCATION:-}" && -n "${VOLUMEPOOL_NAME:-}" ]]; then
         exit 1
       fi
       echo "   - ExternalVolumeClass '${EXTERNAL_VOLUME_CLASS}' already exists with matching spec; keeping it."
+    elif [[ "${evc_out}" == *"code = FailedPrecondition"* && "${evc_out}" == *"requires the ExternalVolumes preview gate"* ]]; then
+      echo "" >&2
+      echo "❌ [ERROR] ate-api-server does not have the ExternalVolumes preview gate enabled." >&2
+      echo "   Deploy Substrate with --preview=ExternalVolumes and re-run this script." >&2
+      printf '%s\n' "${evc_out}" >&2
+      exit 1
     else
-      echo "   - ExternalVolumeClass '${EXTERNAL_VOLUME_CLASS}' already exists; install jq to verify it matches the requested VolumePool." >&2
+      printf '%s\n' "${evc_out}" >&2
+      exit 1
     fi
-  else
-    printf '%s\n' "${evc_out}" >&2
+  fi
+else
+  if [[ -n "${EXTERNAL_VOLUME_CLASS:-}" && -z "${STORAGECLASS_NAME:-}" ]]; then
+    echo "" >&2
+    echo "❌ [ERROR] --external-volume-class / EXTERNAL_VOLUME_CLASS requires Substrate v1.1+." >&2
+    echo "   This cluster serves Substrate v1.0.x (CSIDriverConfig CRD); use --storageclass-name / STORAGECLASS_NAME instead." >&2
     exit 1
   fi
+
+  echo "🔌 Applying Substrate CSIDriverConfig CRD (Substrate v1.0.x)..."
+  kubectl apply -f "${SCRIPT_DIR}/csi_driver_config.yaml"
+
+  if [[ -n "${VOLUMEPOOL_LOCATION:-}" && -n "${VOLUMEPOOL_NAME:-}" ]]; then
+    if [[ -z "${STORAGECLASS_NAME:-}" ]]; then
+      if [ -t 0 ]; then
+        read -r -p "💬 No StorageClass name provided. Enter custom name or press Enter for default [substrate-volumepool-sc]: " USER_SC_NAME
+      else
+        USER_SC_NAME=""
+      fi
+      STORAGECLASS_NAME="${USER_SC_NAME:-substrate-volumepool-sc}"
+    fi
+    echo "📦 Creating StorageClass '${STORAGECLASS_NAME}'..."
+    sed -e "s|<PROJECT_ID>|${PROJECT_ID}|g" \
+        -e "s|<LOCATION>|${VOLUMEPOOL_LOCATION}|g" \
+        -e "s|<VOLUMEPOOL_NAME>|${VOLUMEPOOL_NAME}|g" \
+        -e "s|<STORAGECLASS_NAME>|${STORAGECLASS_NAME}|g" \
+        "${REPO_ROOT}/examples/kubernetes/substrate/storageclass.yaml.tmpl" | kubectl apply -f -
+  fi
 fi
+
+echo ""
+echo "================================================================="
+echo "✅ Deployment complete!"
+if [[ "${SUBSTRATE_MODE}" == "v1.1" ]]; then
+  echo "   - CSI Driver overlay applied and Substrate CsiDriver registered."
+  echo "   - Check controller status : kubectl get pods -n gcp-filestore-csi-driver"
+  echo "   - Check Substrate driver  : kubectl ate get csi-driver ${CSI_DRIVER_NAME}"
+else
+  echo "   - CSI Driver overlay and Substrate CSIDriverConfig applied."
+  echo "   - Check controller status : kubectl get pods -n gcp-filestore-csi-driver"
+  echo "   - Check Substrate driver  : kubectl get csidriverconfig"
+fi
+echo "================================================================="
+echo ""

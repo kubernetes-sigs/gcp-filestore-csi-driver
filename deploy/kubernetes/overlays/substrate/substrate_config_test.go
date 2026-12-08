@@ -28,8 +28,10 @@ import (
 
 const (
 	csiDriverFile           = "csi_driver.yaml"
+	csiDriverConfigFile     = "csi_driver_config.yaml"
 	serviceFile             = "service.yaml"
 	externalVolumeClassTmpl = "../../../../examples/kubernetes/substrate/externalvolumeclass.yaml.tmpl"
+	storageClassTmpl        = "../../../../examples/kubernetes/substrate/storageclass.yaml.tmpl"
 	filestoreDriverName     = "filestore.csi.storage.gke.io"
 )
 
@@ -77,11 +79,30 @@ func TestCsiDriverManifest(t *testing.T) {
 	}
 }
 
+func TestCsiDriverConfigMatchesCsiDriver(t *testing.T) {
+	v11 := readYAML(t, csiDriverFile)
+	v10 := readYAML(t, csiDriverConfigFile)
+
+	if got := getString(t, v10, "apiVersion"); got != "ate.dev/v1" {
+		t.Errorf("%s apiVersion = %q, want %q", csiDriverConfigFile, got, "ate.dev/v1")
+	}
+	if got, want := getString(t, v10, "spec", "driverName"), getString(t, v11, "driverName"); got != want {
+		t.Errorf("%s driverName = %q, want %q (from %s)", csiDriverConfigFile, got, want, csiDriverFile)
+	}
+	if got, want := getString(t, v10, "spec", "tls", "serverName"), getString(t, v11, "tls", "serverName"); got != want {
+		t.Errorf("%s tls.serverName = %q, want %q (from %s)", csiDriverConfigFile, got, want, csiDriverFile)
+	}
+	wantEndpoint := fmt.Sprintf("tcp://%s:%v", getString(t, v11, "tls", "serverName"), get(t, v11, "controllerEndpoint", "port"))
+	if got := getString(t, v10, "spec", "controllerEndpoint"); got != wantEndpoint {
+		t.Errorf("%s controllerEndpoint = %q, want %q", csiDriverConfigFile, got, wantEndpoint)
+	}
+}
+
 func TestKustomizationExcludesSubstrateAPIResources(t *testing.T) {
 	k := readYAML(t, kustomizationFile)
-	for _, forbidden := range []string{"csi_driver_config.yaml", csiDriverFile} {
+	for _, forbidden := range []string{csiDriverConfigFile, csiDriverFile} {
 		if found := findStrings(k, forbidden); len(found) > 0 {
-			t.Errorf("%s references %s (%v); Substrate v1.1 CsiDriver is registered via kubectl ate, not kustomize", kustomizationFile, forbidden, found)
+			t.Errorf("%s references %s (%v); deploy.sh registers Substrate resources based on cluster version", kustomizationFile, forbidden, found)
 		}
 	}
 }
@@ -137,7 +158,7 @@ func TestDeployScript(t *testing.T) {
 		if err := os.MkdirAll(exampleDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		for _, f := range []string{"deploy.sh", "serviceaccount_patch.yaml.tmpl", csiDriverFile} {
+		for _, f := range []string{"deploy.sh", "serviceaccount_patch.yaml.tmpl", csiDriverFile, csiDriverConfigFile} {
 			b, err := os.ReadFile(f)
 			if err != nil {
 				t.Fatal(err)
@@ -150,12 +171,17 @@ func TestDeployScript(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		b, err := os.ReadFile(externalVolumeClassTmpl)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(exampleDir, "externalvolumeclass.yaml.tmpl"), b, 0o644); err != nil {
-			t.Fatal(err)
+		for _, tmpl := range []struct{ src, dst string }{
+			{externalVolumeClassTmpl, "externalvolumeclass.yaml.tmpl"},
+			{storageClassTmpl, "storageclass.yaml.tmpl"},
+		} {
+			b, err := os.ReadFile(tmpl.src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(exampleDir, tmpl.dst), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
 		return repoRoot, filepath.Join(overlayDir, "deploy.sh")
 	}
@@ -168,68 +194,271 @@ func TestDeployScript(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		args        []string
-		env         []string
-		noKubectlAt bool
-		kubectlBody string
-		wantErr     bool
-		wantOutput  string
+		name         string
+		args         []string
+		env          []string
+		noKubectlAte bool
+		hideJQ       bool
+		needsJQ      bool
+		kubectlBody  string
+		wantErr      bool
+		wantOutput   []string
+		forbidOutput []string
 	}{
 		{
-			name:       "rejects legacy --storageclass-name flag",
-			args:       []string{"--project-id", "p1", "--storageclass-name", "old-sc"},
-			wantErr:    true,
-			wantOutput: "--storageclass-name was removed",
-		},
-		{
-			name:       "rejects legacy STORAGECLASS_NAME env var",
-			args:       []string{"--project-id", "p1"},
-			env:        []string{"STORAGECLASS_NAME=old-sc"},
-			wantErr:    true,
-			wantOutput: "STORAGECLASS_NAME was removed",
-		},
-		{
-			name:        "fails when kubectl-ate is missing",
-			args:        []string{"--project-id", "p1"},
-			noKubectlAt: true,
-			wantErr:     true,
-			wantOutput:  "kubectl-ate is required",
-		},
-		{
-			name: "creates CsiDriver and ExternalVolumeClass",
-			args: []string{"--project-id", "p1", "--volumepool-location", "us-central1", "--volumepool-name", "vp1", "--external-volume-class", "my-vp"},
+			name:         "v1.0.x cluster without kubectl-ate applies CSIDriverConfig and StorageClass",
+			args:         []string{"--project-id", "p1", "--volumepool-location", "us-central1", "--volumepool-name", "vp1", "--storageclass-name", "my-sc"},
+			noKubectlAte: true,
 			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 0
+fi
 echo "kubectl $*"
-if [[ "$1" == "ate" ]]; then
-  cat >/dev/null || true
+if [[ "$*" == *"apply -f -"* ]]; then
+  cat >/dev/null
 fi
 `,
-			wantOutput: "kubectl ate --preview create external-volume-class -f -",
+			wantOutput:   []string{"Applying Substrate CSIDriverConfig CRD", "csi_driver_config.yaml", "Creating StorageClass 'my-sc'", "Deployment complete!"},
+			forbidOutput: []string{"create csi-driver"},
+		},
+		{
+			name: "v1.0.x cluster where ate-api-server returns Unimplemented falls back to CSIDriverConfig",
+			args: []string{"--project-id", "p1"},
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "rpc error: code = Unimplemented desc = unknown method ListCsiDrivers" >&2
+  exit 1
+fi
+echo "kubectl $*"
+`,
+			wantOutput:   []string{"Applying Substrate CSIDriverConfig CRD", "csi_driver_config.yaml"},
+			forbidOutput: []string{"create csi-driver"},
+		},
+		{
+			name: "v1.0.x cluster with old kubectl-ate that prints help on exit 0 uses CSIDriverConfig and warns",
+			args: []string{"--project-id", "p1"},
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "Display one or many resources"
+  exit 0
+fi
+echo "kubectl $*"
+`,
+			wantOutput:   []string{"does not support 'csi-drivers'", "Applying Substrate CSIDriverConfig CRD"},
+			forbidOutput: []string{"create csi-driver"},
+		},
+		{
+			name: "fresh v1.1+ cluster registers CsiDriver and ExternalVolumeClass even with stderr warning on probe",
+			args: []string{"--project-id", "p1", "--volumepool-location", "us-central1", "--volumepool-name", "vp1", "--external-volume-class", "my-vp"},
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "Warning: using shared identity" >&2
+  echo "{}"
+  exit 0
+fi
+echo "kubectl $*"
+if [[ "$1" == "ate" && "$*" == *"-f -"* ]]; then
+  cat >/dev/null
+fi
+`,
+			wantOutput:   []string{"kubectl ate --preview create csi-driver", "kubectl ate --preview create external-volume-class -f -", "Deployment complete!"},
+			forbidOutput: []string{"csi_driver_config.yaml", "Creating StorageClass"},
+		},
+		{
+			name: "upgraded v1.1+ cluster with leftover CRD uses CsiDriver API instead of CRD",
+			args: []string{"--project-id", "p1", "--volumepool-location", "us-central1", "--volumepool-name", "vp1", "--external-volume-class", "my-vp"},
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo '{"csiDrivers":[]}'
+  exit 0
+fi
+echo "kubectl $*"
+if [[ "$1" == "ate" && "$*" == *"-f -"* ]]; then
+  cat >/dev/null
+fi
+`,
+			wantOutput:   []string{"ignoring leftover csidriverconfigs.ate.dev CRD", "kubectl ate --preview create csi-driver", "kubectl ate --preview create external-volume-class -f -"},
+			forbidOutput: []string{"csi_driver_config.yaml", "Creating StorageClass"},
+		},
+		{
+			name:         "fails when neither CsiDriver API nor CSIDriverConfig CRD is available",
+			args:         []string{"--project-id", "p1"},
+			noKubectlAte: true,
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 1
+fi
+`,
+			wantErr:    true,
+			wantOutput: []string{"Neither the Substrate v1.1+ CsiDriver API nor the v1.0.x csidriverconfigs.ate.dev CRD is available"},
+		},
+		{
+			name: "fails loudly on PermissionDenied during CsiDriver API probe instead of falling back",
+			args: []string{"--project-id", "p1"},
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "rpc error: code = PermissionDenied desc = caller lacks permission" >&2
+  exit 1
+fi
+`,
+			wantErr:      true,
+			wantOutput:   []string{"Failed to probe Substrate CsiDriver API", "PermissionDenied"},
+			forbidOutput: []string{"csi_driver_config.yaml"},
+		},
+		{
+			name: "rejects --storageclass-name on Substrate v1.1+ cluster",
+			args: []string{"--project-id", "p1", "--storageclass-name", "old-sc"},
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "{}"
+  exit 0
+fi
+`,
+			wantErr:    true,
+			wantOutput: []string{"--storageclass-name / STORAGECLASS_NAME is only for Substrate v1.0.x"},
+		},
+		{
+			name:         "rejects --external-volume-class on Substrate v1.0.x cluster",
+			args:         []string{"--project-id", "p1", "--external-volume-class", "my-vp"},
+			noKubectlAte: true,
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 0
+fi
+`,
+			wantErr:    true,
+			wantOutput: []string{"--external-volume-class / EXTERNAL_VOLUME_CLASS requires Substrate v1.1+"},
 		},
 		{
 			name: "fails with guidance when ExternalVolumes preview gate is disabled",
 			args: []string{"--project-id", "p1"},
 			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "{}"
+  exit 0
+fi
 if [[ "$1" == "ate" && "$*" == *"create csi-driver"* ]]; then
-  echo "rpc error: code = FailedPrecondition desc = CreateCsiDriver requires the ExternalVolumes preview gate" >&2
+  echo "rpc error: code = FailedPrecondition desc = CreateCsiDriver requires the ExternalVolumes preview gate and the Ate-Preview-Allowed header" >&2
   exit 1
 fi
 `,
 			wantErr:    true,
-			wantOutput: "does not have the ExternalVolumes preview gate enabled",
+			wantOutput: []string{"does not have the ExternalVolumes preview gate enabled"},
 		},
 		{
-			name: "idempotent re-run when CsiDriver and matching ExternalVolumeClass already exist",
-			args: []string{"--project-id", "p1", "--volumepool-location", "us-central1", "--volumepool-name", "vp1", "--external-volume-class", "my-vp"},
+			name: "fails with guidance when another CsiDriver already registers driver_name",
+			args: []string{"--project-id", "p1"},
 			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "{}"
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"create csi-driver"* ]]; then
+  echo "rpc error: code = FailedPrecondition desc = CsiDriver for driver_name \"filestore.csi.storage.gke.io\" already exists" >&2
+  exit 1
+fi
+`,
+			wantErr:    true,
+			wantOutput: []string{"Another CsiDriver already registers 'filestore.csi.storage.gke.io'"},
+		},
+		{
+			name:    "reconciles drifted mutable fields on existing CsiDriver via update",
+			args:    []string{"--project-id", "p1"},
+			needsJQ: true,
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "{}"
+  exit 0
+fi
 if [[ "$1" == "ate" && "$*" == *"create csi-driver"* ]]; then
   echo "rpc error: code = AlreadyExists desc = CsiDriver \"csi-filestore\" already exists" >&2
   exit 1
 fi
+if [[ "$1" == "ate" && "$*" == *"get csi-driver csi-filestore"* ]]; then
+  echo '{"metadata":{"name":"csi-filestore","uid":"u1","version":"2"},"driverName":"filestore.csi.storage.gke.io","controllerEndpoint":{"host":"old.host","port":9999}}'
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"update csi-driver -f -"* ]]; then
+  echo "UPDATED: $(cat)"
+  exit 0
+fi
+`,
+			wantOutput: []string{"exists with different endpoint or TLS config; updating", `"uid": "u1"`, `"version": "2"`, `"port": 10000`},
+		},
+		{
+			name:    "fails when existing CsiDriver has different immutable driverName",
+			args:    []string{"--project-id", "p1"},
+			needsJQ: true,
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "{}"
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"create csi-driver"* ]]; then
+  echo "rpc error: code = AlreadyExists" >&2
+  exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-driver csi-filestore"* ]]; then
+  echo '{"metadata":{"name":"csi-filestore","uid":"u1","version":"1"},"driverName":"other.csi.driver"}'
+  exit 0
+fi
+`,
+			wantErr:    true,
+			wantOutput: []string{"immutable driverName 'other.csi.driver'"},
+		},
+		{
+			name:    "idempotent re-run when CsiDriver and matching ExternalVolumeClass already exist",
+			args:    []string{"--project-id", "p1", "--volumepool-location", "us-central1", "--volumepool-name", "vp1", "--external-volume-class", "my-vp"},
+			needsJQ: true,
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "{}"
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"create csi-driver"* ]]; then
+  echo "rpc error: code = AlreadyExists" >&2
+  exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-driver csi-filestore"* ]]; then
+  echo '{"metadata":{"name":"csi-filestore","uid":"u1","version":"1"},"driverName":"filestore.csi.storage.gke.io","controllerEndpoint":{"host":"csi-filestore-controller.gcp-filestore-csi-driver.svc.cluster.local","port":10000},"tls":{"serverName":"csi-filestore-controller.gcp-filestore-csi-driver.svc"}}'
+  exit 0
+fi
 if [[ "$1" == "ate" && "$*" == *"create external-volume-class"* ]]; then
   cat >/dev/null
-  echo "rpc error: code = AlreadyExists desc = ExternalVolumeClass my-vp already exists" >&2
+  echo "rpc error: code = AlreadyExists" >&2
   exit 1
 fi
 if [[ "$1" == "ate" && "$*" == *"get external-volume-class"* ]]; then
@@ -237,15 +466,22 @@ if [[ "$1" == "ate" && "$*" == *"get external-volume-class"* ]]; then
   exit 0
 fi
 `,
-			wantOutput: "already exists with matching spec",
+			wantOutput: []string{"CsiDriver 'csi-filestore' already exists with matching spec", "ExternalVolumeClass 'my-vp' already exists with matching spec", "Deployment complete!"},
 		},
 		{
-			name: "fails when existing ExternalVolumeClass points to a different VolumePool",
-			args: []string{"--project-id", "p1", "--volumepool-location", "us-central1", "--volumepool-name", "vp1", "--external-volume-class", "my-vp"},
+			name:    "fails when existing ExternalVolumeClass has extra parameters or mountOptions",
+			args:    []string{"--project-id", "p1", "--volumepool-location", "us-central1", "--volumepool-name", "vp1", "--external-volume-class", "my-vp"},
+			needsJQ: true,
 			kubectlBody: `
-if [[ "$1" == "ate" && "$*" == *"create csi-driver"* ]]; then
-  echo "rpc error: code = AlreadyExists" >&2
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
   exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "{}"
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"create csi-driver"* ]]; then
+  exit 0
 fi
 if [[ "$1" == "ate" && "$*" == *"create external-volume-class"* ]]; then
   cat >/dev/null
@@ -253,36 +489,69 @@ if [[ "$1" == "ate" && "$*" == *"create external-volume-class"* ]]; then
   exit 1
 fi
 if [[ "$1" == "ate" && "$*" == *"get external-volume-class"* ]]; then
-  echo '{"metadata":{"name":"my-vp"},"csi":{"csiDriver":{"name":"csi-filestore"},"parameters":{"volume-pool":"projects/p1/locations/us-central1/volumePools/other-vp"}}}'
+  echo '{"metadata":{"name":"my-vp"},"csi":{"csiDriver":{"name":"csi-filestore"},"parameters":{"volume-pool":"projects/p1/locations/us-central1/volumePools/vp1","extra":"1"},"mountOptions":["nolock"]}}'
   exit 0
 fi
 `,
-			wantErr:    true,
-			wantOutput: "already exists with a different spec",
+			wantErr:      true,
+			wantOutput:   []string{"already exists with a different spec"},
+			forbidOutput: []string{"Deployment complete!"},
+		},
+		{
+			name:   "fails non-zero when ExternalVolumeClass already exists and jq is missing",
+			args:   []string{"--project-id", "p1", "--volumepool-location", "us-central1", "--volumepool-name", "vp1", "--external-volume-class", "my-vp"},
+			hideJQ: true,
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "{}"
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"create csi-driver"* ]]; then
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"create external-volume-class"* ]]; then
+  cat >/dev/null
+  echo "rpc error: code = AlreadyExists" >&2
+  exit 1
+fi
+`,
+			wantErr:      true,
+			wantOutput:   []string{"jq is required to verify"},
+			forbidOutput: []string{"Deployment complete!"},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if (tc.name == "idempotent re-run when CsiDriver and matching ExternalVolumeClass already exist" ||
-				tc.name == "fails when existing ExternalVolumeClass points to a different VolumePool") &&
-				func() bool { _, err := exec.LookPath("jq"); return err != nil }() {
-				t.Skip("jq not installed")
+			if tc.needsJQ {
+				if _, err := exec.LookPath("jq"); err != nil {
+					t.Skip("jq not installed")
+				}
 			}
 
 			_, scriptPath := setupFakeRepo(t)
 			binDir := t.TempDir()
 			writeBin(t, binDir, "gcloud", "exit 0\n")
 			writeBin(t, binDir, "kubectl", tc.kubectlBody)
-			if !tc.noKubectlAt {
+			if !tc.noKubectlAte {
 				writeBin(t, binDir, "kubectl-ate", "exit 0\n")
 			}
 
-			// Keep standard system tools (sed, jq, etc.) while stripping any real
-			// kubectl-ate when testing the missing-binary branch.
 			pathEnv := binDir + ":" + os.Getenv("PATH")
-			if tc.noKubectlAt {
+			if tc.noKubectlAte {
 				pathEnv = binDir + ":/usr/bin:/bin"
+			}
+			if tc.hideJQ {
+				// Build a minimal PATH with only the standard tools deploy.sh needs, excluding jq.
+				for _, tool := range []string{"bash", "cat", "dirname", "grep", "mktemp", "rm", "sed"} {
+					if p, err := exec.LookPath(tool); err == nil {
+						_ = os.Symlink(p, filepath.Join(binDir, tool))
+					}
+				}
+				pathEnv = binDir
 			}
 
 			cmd := exec.Command("bash", append([]string{scriptPath}, tc.args...)...)
@@ -294,8 +563,15 @@ fi
 			if !tc.wantErr && err != nil {
 				t.Fatalf("unexpected error: %v; output:\n%s", err, out)
 			}
-			if tc.wantOutput != "" && !strings.Contains(string(out), tc.wantOutput) {
-				t.Errorf("output does not contain %q;\ngot:\n%s", tc.wantOutput, out)
+			for _, want := range tc.wantOutput {
+				if !strings.Contains(string(out), want) {
+					t.Errorf("output does not contain %q;\ngot:\n%s", want, out)
+				}
+			}
+			for _, forbid := range tc.forbidOutput {
+				if strings.Contains(string(out), forbid) {
+					t.Errorf("output unexpectedly contains %q;\ngot:\n%s", forbid, out)
+				}
 			}
 		})
 	}
