@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -34,7 +35,10 @@ import (
 const (
 	// baseControllerFile is the base controller Deployment that overlays patch.
 	baseControllerFile = "../../base/controller/controller.yaml"
+	baseCSIDriverFile  = "../../base/controller/csi_driver.yaml"
+	baseNodeFile       = "../../base/node_linux/node.yaml"
 	controllerName     = "gcp-filestore-csi-controller"
+	csiDriverName      = "filestore.csi.storage.gke.io"
 )
 
 // TestControllerRunsOnePod checks that every overlay enabling
@@ -129,9 +133,429 @@ func TestControllerRunsOnePod(t *testing.T) {
 	}
 }
 
+// TestVolumePoolOverlaysLeaveWarmOff checks that:
+//   - the base CSIDriver keeps attachRequired: false and no overlay (via
+//     resources, strategic-merge patches, or JSON6902 patches) flips or removes
+//     spec.attachRequired (so Kubernetes never publishes Volume Pool volumes);
+//   - neither the base controller Deployment nor the base node DaemonSet
+//     mentions --feature-volume-pool-warm; and
+//   - no overlay resource, controller/node patch (referenced or unreferenced),
+//     or JSON6902 patch mentions --feature-volume-pool-warm (not even =false,
+//     which exits at startup on older driver images).
+func TestVolumePoolOverlaysLeaveWarmOff(t *testing.T) {
+	csiDriver := readYAMLMap(t, baseCSIDriverFile)
+	if got := yamlGet(t, csiDriver, "spec", "attachRequired"); got != false {
+		t.Errorf("%s: spec.attachRequired = %v, want false", baseCSIDriverFile, got)
+	}
+	// inspectOverlay stops before ../../base, so check the base controller and
+	// base node DaemonSet too: a flag there reaches every overlay.
+	for _, baseFile := range []string{baseControllerFile, baseNodeFile} {
+		if containsFlag(readYAMLMap(t, baseFile), "feature-volume-pool-warm") {
+			t.Errorf("%s sets --feature-volume-pool-warm for every overlay, including overlays pinned to older images or Kubernetes overlays", baseFile)
+		}
+	}
+
+	kustFiles, err := filepath.Glob("../*/kustomization.yaml")
+	if err != nil {
+		t.Fatalf("glob overlay kustomizations: %v", err)
+	}
+	checkedVolumePools := map[string]bool{}
+	for _, kustFile := range kustFiles {
+		overlayDir := filepath.Dir(kustFile)
+		overlayName := filepath.Base(overlayDir)
+		summary := inspectOverlay(t, overlayDir)
+		for _, item := range summary.allDocs {
+			if containsFlag(item.val, "feature-volume-pool-warm") {
+				t.Errorf("%s sets --feature-volume-pool-warm, which breaks overlays pinned to images predating the flag or Kubernetes overlays", item.source)
+			}
+		}
+		for _, r := range summary.csiDriverResources {
+			spec, _ := r.doc["spec"].(map[string]any)
+			if spec == nil || spec["attachRequired"] != false {
+				t.Errorf("%s defines CSIDriver without spec.attachRequired: false", r.source)
+			}
+		}
+		for _, p := range summary.csiDriverPatches {
+			spec, _ := p.doc["spec"].(map[string]any)
+			if spec != nil {
+				if val, exists := spec["attachRequired"]; exists && val != false {
+					t.Errorf("%s sets CSIDriver spec.attachRequired = %v, want false", p.source, val)
+				}
+			}
+		}
+		for _, jp := range summary.csiDriverJSON6902 {
+			checkCSIDriverJSON6902Patch(t, jp.source, jp.val)
+		}
+		if !summary.enablesVolumePools {
+			continue
+		}
+		checkedVolumePools[overlayName] = true
+		if len(summary.controllerPatches) == 0 {
+			t.Errorf("overlay %s enables --feature-volume-pools without a controller patch", overlayName)
+		}
+	}
+	for _, pattern := range []string{"../*/controller_patch.yaml", "../*/node_patch.yaml"} {
+		files, err := filepath.Glob(pattern)
+		if err != nil {
+			t.Fatalf("glob %s: %v", pattern, err)
+		}
+		for _, f := range files {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatalf("reading %s: %v", f, err)
+			}
+			for _, val := range decodeYAMLValues(t, f, data) {
+				if containsFlag(val, "feature-volume-pool-warm") {
+					t.Errorf("%s sets --feature-volume-pool-warm, which breaks overlays pinned to images predating the flag or Kubernetes overlays", f)
+				}
+			}
+		}
+	}
+	for _, required := range []string{"substrate", "volumepool"} {
+		if !checkedVolumePools[required] {
+			t.Errorf("expected overlay %q to be audited for --feature-volume-pool-warm", required)
+		}
+	}
+}
+
+// TestRollbackScriptInREADME extracts the rollback script from README.md,
+// syntax-checks it with bash (and zsh when installed), and executes it against
+// stub gcloud and curl binaries to verify pagination, auth-via-stdin,
+// state-aware PATCHes (?updateMask=state,ipAcls for WARM vs ?updateMask=ipAcls
+// for HOT/STATE_UNSPECIFIED/unset with mountPoint), ipAcls payload fields,
+// stderr warnings for skipped COLD/CREATING/mountPoint-less volumes, and
+// non-zero exit when a PATCH fails.
+func TestRollbackScriptInREADME(t *testing.T) {
+	data, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatalf("reading README.md: %v", err)
+	}
+	script := extractSectionBashBlock(t, string(data), "### Rolling back to a driver without publishing")
+	if script == "" {
+		t.Fatalf("could not find bash rollback script under rollback section in README.md")
+	}
+
+	shells := []string{"bash"}
+	if zshPath, err := exec.LookPath("zsh"); err == nil && zshPath != "" {
+		shells = append(shells, "zsh")
+	}
+
+	// 1. Unconditional syntax check (does not require jq).
+	syntaxScript := filepath.Join(t.TempDir(), "rollback.sh")
+	if err := os.WriteFile(syntaxScript, []byte(script), 0700); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	for _, shell := range shells {
+		t.Run("syntax/"+shell, func(t *testing.T) {
+			if out, err := exec.Command(shell, "-n", syntaxScript).CombinedOutput(); err != nil {
+				t.Fatalf("%s -n failed: %v\n%s", shell, err, out)
+			}
+		})
+	}
+
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not in PATH; skipping rollback script execution test")
+	}
+
+	wantACL := map[string]any{
+		"ipRanges":        []any{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
+		"accessMode":      "READ_WRITE",
+		"squashMode":      "NO_ROOT_SQUASH",
+		"securityFlavors": []any{"AUTH_SYS"},
+	}
+
+	for _, shell := range shells {
+		t.Run("exec/"+shell, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			scriptFile := filepath.Join(tmpDir, "rollback.sh")
+			if err := os.WriteFile(scriptFile, []byte(script), 0700); err != nil {
+				t.Fatalf("write script: %v", err)
+			}
+
+			binDir := filepath.Join(tmpDir, "bin")
+			if err := os.MkdirAll(binDir, 0755); err != nil {
+				t.Fatalf("mkdir bin: %v", err)
+			}
+			gcloudStub := "#!/usr/bin/env bash\necho fake-token\n"
+			if err := os.WriteFile(filepath.Join(binDir, "gcloud"), []byte(gcloudStub), 0755); err != nil {
+				t.Fatalf("write gcloud stub: %v", err)
+			}
+			curlStub := `#!/usr/bin/env bash
+set -euo pipefail
+STDIN_CFG="$(cat)"
+if [[ "${STDIN_CFG}" != *'Authorization: Bearer fake-token'* ]]; then
+  echo "missing auth header on stdin" >&2
+  exit 1
+fi
+for arg in "$@"; do
+  if [[ "${arg}" == *fake-token* ]]; then
+    echo "token leaked on argv" >&2
+    exit 1
+  fi
+done
+METHOD="GET"
+DATA=""
+PAGE_TOKEN=""
+URL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -X) METHOD="$2"; shift 2 ;;
+    -d) DATA="$2"; shift 2 ;;
+    --data-urlencode) PAGE_TOKEN="$2"; shift 2 ;;
+    -K|-H) shift 2 ;;
+    -*) shift ;;
+    *) URL="$1"; shift ;;
+  esac
+done
+if [ "${METHOD}" = "GET" ]; then
+  if [ -z "${PAGE_TOKEN}" ]; then
+    cat <<'JSON'
+{"volumes":[
+  {"name":"projects/p/locations/l/volumePools/vp/volumes/v-warm","state":"WARM"},
+  {"name":"projects/p/locations/l/volumePools/vp/volumes/v-hot","state":"HOT","mountPoint":{"ipAddress":"10.1.1.1","mountName":"share_1"}},
+  {"name":"projects/p/locations/l/volumePools/vp/volumes/v-unspec","state":"STATE_UNSPECIFIED","mountPoint":{"ipAddress":"10.1.1.2","mountName":"share_2"}},
+  {"name":"projects/p/locations/l/volumePools/vp/volumes/v-null","mountPoint":{"ipAddress":"10.1.1.3","mountName":"share_3"}}
+],"nextPageToken":"page-2"}
+JSON
+  elif [ "${PAGE_TOKEN}" = "pageToken=page-2" ]; then
+    cat <<'JSON'
+{"volumes":[
+  {"name":"projects/p/locations/l/volumePools/vp/volumes/v-unspec-nomp","state":"STATE_UNSPECIFIED"},
+  {"name":"projects/p/locations/l/volumePools/vp/volumes/v-hot-partialmp","state":"HOT","mountPoint":{"ipAddress":"10.1.1.4"}},
+  {"name":"projects/p/locations/l/volumePools/vp/volumes/v-cold","state":"COLD"},
+  {"name":"projects/p/locations/l/volumePools/vp/volumes/v-creating","state":"CREATING"}
+]}
+JSON
+  else
+    echo "unexpected pageToken: ${PAGE_TOKEN}" >&2
+    exit 1
+  fi
+elif [ "${METHOD}" = "PATCH" ]; then
+  printf '%s\t%s\n' "${URL}" "${DATA}" >> "${PATCH_LOG}"
+  if [ -n "${FAIL_PATCH_VOL:-}" ] && [[ "${URL}" == *"/${FAIL_PATCH_VOL}?"* ]]; then
+    exit 22
+  fi
+  echo "{}"
+else
+  echo "unexpected method ${METHOD}" >&2
+  exit 1
+fi
+`
+			if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(curlStub), 0755); err != nil {
+				t.Fatalf("write curl stub: %v", err)
+			}
+
+			patchLog := filepath.Join(tmpDir, "patches.log")
+			cmd := exec.Command(shell, scriptFile)
+			cmd.Env = append(os.Environ(),
+				"PATH="+binDir+":"+os.Getenv("PATH"),
+				"PATCH_LOG="+patchLog,
+			)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("%s rollback script failed: %v\nstdout:\n%s\nstderr:\n%s", shell, err, stdout.String(), stderr.String())
+			}
+
+			rawPatches, err := os.ReadFile(patchLog)
+			if err != nil {
+				t.Fatalf("read patch log: %v", err)
+			}
+			gotPatches := map[string]struct {
+				url  string
+				body map[string]any
+			}{}
+			for _, line := range strings.Split(strings.TrimSpace(string(rawPatches)), "\n") {
+				if line == "" {
+					continue
+				}
+				parts := strings.SplitN(line, "\t", 2)
+				if len(parts) != 2 {
+					t.Fatalf("malformed patch log line: %q", line)
+				}
+				var body map[string]any
+				if err := json.Unmarshal([]byte(parts[1]), &body); err != nil {
+					t.Fatalf("unmarshal patch body %q: %v", parts[1], err)
+				}
+				volPath := strings.SplitN(parts[0], "?", 2)[0]
+				volName := filepath.Base(volPath)
+				if _, dup := gotPatches[volName]; dup {
+					t.Fatalf("duplicate PATCH call for %s", volName)
+				}
+				gotPatches[volName] = struct {
+					url  string
+					body map[string]any
+				}{url: parts[0], body: body}
+			}
+
+			if len(gotPatches) != 4 {
+				t.Fatalf("got %d PATCH calls (%v), want 4 (v-warm, v-hot, v-unspec, v-null)", len(gotPatches), gotPatches)
+			}
+			checkIpAcls := func(vol string, body map[string]any) {
+				t.Helper()
+				acls, ok := body["ipAcls"].([]any)
+				if !ok || len(acls) != 1 {
+					t.Errorf("%s body ipAcls = %#v, want 1 entry", vol, body["ipAcls"])
+					return
+				}
+				entry, ok := acls[0].(map[string]any)
+				if !ok {
+					t.Errorf("%s body ipAcls[0] = %#v, want object", vol, acls[0])
+					return
+				}
+				gotJSON, _ := json.Marshal(entry)
+				wantJSON, _ := json.Marshal(wantACL)
+				if string(gotJSON) != string(wantJSON) {
+					t.Errorf("%s body ipAcls[0] = %s, want %s", vol, gotJSON, wantJSON)
+				}
+			}
+			// v-warm: updateMask=state,ipAcls with state=="HOT" and ipAcls.
+			warmPatch, ok := gotPatches["v-warm"]
+			if !ok {
+				t.Fatalf("missing PATCH for v-warm")
+			}
+			if !strings.HasSuffix(warmPatch.url, "/v-warm?updateMask=state,ipAcls") {
+				t.Errorf("v-warm URL = %q, want suffix /v-warm?updateMask=state,ipAcls", warmPatch.url)
+			}
+			if warmPatch.body["state"] != "HOT" {
+				t.Errorf("v-warm body state = %v, want HOT", warmPatch.body["state"])
+			}
+			checkIpAcls("v-warm", warmPatch.body)
+			// v-hot, v-unspec, v-null: updateMask=ipAcls with ipAcls only (no state).
+			for _, name := range []string{"v-hot", "v-unspec", "v-null"} {
+				p, ok := gotPatches[name]
+				if !ok {
+					t.Errorf("missing PATCH for %s", name)
+					continue
+				}
+				if !strings.HasSuffix(p.url, "/"+name+"?updateMask=ipAcls") {
+					t.Errorf("%s URL = %q, want suffix /%s?updateMask=ipAcls", name, p.url, name)
+				}
+				if _, hasState := p.body["state"]; hasState {
+					t.Errorf("%s body unexpectedly contains state: %v", name, p.body)
+				}
+				checkIpAcls(name, p.body)
+			}
+			// Skipped volumes must not be patched and must emit stderr warnings.
+			errOut := stderr.String()
+			errLines := strings.Split(errOut, "\n")
+			findErrLine := func(vol string) string {
+				for _, line := range errLines {
+					if strings.Contains(line, vol) {
+						return line
+					}
+				}
+				return ""
+			}
+			for _, skipped := range []struct {
+				vol        string
+				wantTokens []string
+				forbid     string
+			}{
+				{vol: "v-unspec-nomp", wantTokens: []string{"no complete mountPoint"}},
+				{vol: "v-hot-partialmp", wantTokens: []string{"no complete mountPoint"}},
+				{vol: "v-cold", wantTokens: []string{"COLD", "unfreeze COLD volumes"}},
+				{vol: "v-creating", wantTokens: []string{"CREATING"}, forbid: "unfreeze COLD volumes"},
+			} {
+				if _, patched := gotPatches[skipped.vol]; patched {
+					t.Errorf("volume %s should have been skipped, but was patched", skipped.vol)
+				}
+				line := findErrLine(skipped.vol)
+				if line == "" {
+					t.Errorf("stderr missing warning line for %s:\n%s", skipped.vol, errOut)
+					continue
+				}
+				for _, tok := range skipped.wantTokens {
+					if !strings.Contains(line, tok) {
+						t.Errorf("warning line for %s = %q, want it to contain %q", skipped.vol, line, tok)
+					}
+				}
+				if skipped.forbid != "" && strings.Contains(line, skipped.forbid) {
+					t.Errorf("warning line for %s = %q, must not contain %q", skipped.vol, line, skipped.forbid)
+				}
+			}
+			if !strings.Contains(errOut, "skipped 4 volume(s)") {
+				t.Errorf("stderr missing skipped summary:\n%s", errOut)
+			}
+
+			// Verify a failing PATCH (both on a HOT volume and on a WARM
+			// volume) causes non-zero exit while still continuing to process
+			// remaining volumes.
+			for _, failCase := range []struct {
+				vol     string
+				wantMsg string
+			}{
+				{vol: "v-hot", wantMsg: "FAILED to restore the IP ACLs of"},
+				{vol: "v-warm", wantMsg: "FAILED to restore state=HOT and IP ACLs of"},
+			} {
+				failPatchLog := filepath.Join(tmpDir, "patches_fail_"+failCase.vol+".log")
+				failCmd := exec.Command(shell, scriptFile)
+				failCmd.Env = append(os.Environ(),
+					"PATH="+binDir+":"+os.Getenv("PATH"),
+					"PATCH_LOG="+failPatchLog,
+					"FAIL_PATCH_VOL="+failCase.vol,
+				)
+				var failErr bytes.Buffer
+				failCmd.Stderr = &failErr
+				if err := failCmd.Run(); err == nil {
+					t.Fatalf("%s rollback script exited 0 despite failed PATCH on %s, want non-zero", shell, failCase.vol)
+				}
+				if !strings.Contains(failErr.String(), failCase.wantMsg) {
+					t.Errorf("stderr missing %q for %s:\n%s", failCase.wantMsg, failCase.vol, failErr.String())
+				}
+				failRaw, err := os.ReadFile(failPatchLog)
+				if err != nil {
+					t.Fatalf("read fail patch log for %s: %v", failCase.vol, err)
+				}
+				if lines := strings.Split(strings.TrimSpace(string(failRaw)), "\n"); len(lines) != 4 {
+					t.Errorf("got %d PATCH attempts on partial failure (%s), want 4 (script should continue past one failure)", len(lines), failCase.vol)
+				}
+			}
+		})
+	}
+}
+
+func extractSectionBashBlock(t *testing.T, md, heading string) string {
+	t.Helper()
+	var inSec, inCode bool
+	var lines []string
+	for _, line := range strings.Split(md, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !inSec {
+			if trimmed == heading {
+				inSec = true
+			}
+			continue
+		}
+		if !inCode {
+			if strings.HasPrefix(trimmed, "## ") || strings.HasPrefix(trimmed, "### ") {
+				break
+			}
+			if trimmed == "```bash" {
+				inCode = true
+			}
+			continue
+		}
+		if trimmed == "```" {
+			break
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
 type overlayPatchDoc struct {
 	source string
 	doc    map[string]any
+}
+
+type overlayPatchValue struct {
+	source string
+	val    any
 }
 
 type overlayInspection struct {
@@ -140,6 +564,10 @@ type overlayInspection struct {
 	replicaOverrides   []string
 	hpaResources       []string
 	controllerJSON6902 []string
+	allDocs            []overlayPatchValue
+	csiDriverResources []overlayPatchDoc
+	csiDriverPatches   []overlayPatchDoc
+	csiDriverJSON6902  []overlayPatchValue
 }
 
 func inspectOverlay(t *testing.T, rootDir string) overlayInspection {
@@ -193,12 +621,16 @@ func inspectOverlay(t *testing.T, rootDir string) overlayInspection {
 					t.Fatalf("reading resource %s: %v", resolved, err)
 				}
 				for _, val := range decodeYAMLValues(t, resolved, data) {
+					out.allDocs = append(out.allDocs, overlayPatchValue{source: resolved, val: val})
 					doc, ok := val.(map[string]any)
 					if !ok {
 						continue
 					}
 					if isControllerHPA(doc) {
 						out.hpaResources = append(out.hpaResources, resolved)
+					}
+					if isCSIDriverDoc(doc, nil) {
+						out.csiDriverResources = append(out.csiDriverResources, overlayPatchDoc{source: resolved, doc: doc})
 					}
 				}
 			}
@@ -227,14 +659,22 @@ func inspectOverlay(t *testing.T, rootDir string) overlayInspection {
 			for _, item := range jsonPatches {
 				pm, _ := item.(map[string]any)
 				target, _ := pm["target"].(map[string]any)
-				if !targetMatchesController(target) {
-					continue
-				}
 				src, data := loadPatchEntryBytes(t, clean, kustFile, pm)
-				out.controllerJSON6902 = append(out.controllerJSON6902, src)
-				for _, val := range decodeYAMLValues(t, src, data) {
-					if containsVolumePoolsFlag(val) {
-						out.enablesVolumePools = true
+				vals := decodeYAMLValues(t, src, data)
+				for _, val := range vals {
+					out.allDocs = append(out.allDocs, overlayPatchValue{source: src, val: val})
+				}
+				if targetMatchesController(target) {
+					out.controllerJSON6902 = append(out.controllerJSON6902, src)
+					for _, val := range vals {
+						if containsVolumePoolsFlag(val) {
+							out.enablesVolumePools = true
+						}
+					}
+				}
+				if targetMatchesCSIDriver(target) {
+					for _, val := range vals {
+						out.csiDriverJSON6902 = append(out.csiDriverJSON6902, overlayPatchValue{source: src, val: val})
 					}
 				}
 			}
@@ -259,6 +699,7 @@ func inspectPatchEntry(t *testing.T, dir, kustFile string, item any, out *overla
 		return
 	}
 	for _, val := range decodeYAMLValues(t, src, data) {
+		out.allDocs = append(out.allDocs, overlayPatchValue{source: src, val: val})
 		switch doc := val.(type) {
 		case []any:
 			if targetMatchesController(target) {
@@ -267,14 +708,19 @@ func inspectPatchEntry(t *testing.T, dir, kustFile string, item any, out *overla
 					out.enablesVolumePools = true
 				}
 			}
+			if targetMatchesCSIDriver(target) {
+				out.csiDriverJSON6902 = append(out.csiDriverJSON6902, overlayPatchValue{source: src, val: doc})
+			}
 		case map[string]any:
-			if !isControllerDeploymentDoc(doc, target) {
-				continue
+			if isControllerDeploymentDoc(doc, target) {
+				if enablesVolumePools(doc) {
+					out.enablesVolumePools = true
+				}
+				out.controllerPatches = append(out.controllerPatches, overlayPatchDoc{source: src, doc: doc})
 			}
-			if enablesVolumePools(doc) {
-				out.enablesVolumePools = true
+			if isCSIDriverDoc(doc, target) {
+				out.csiDriverPatches = append(out.csiDriverPatches, overlayPatchDoc{source: src, doc: doc})
 			}
-			out.controllerPatches = append(out.controllerPatches, overlayPatchDoc{source: src, doc: doc})
 		}
 	}
 }
@@ -365,6 +811,71 @@ func isControllerDeploymentDoc(doc, target map[string]any) bool {
 	return meta != nil && meta["name"] == controllerName
 }
 
+func targetMatchesCSIDriver(target map[string]any) bool {
+	if target == nil {
+		return false
+	}
+	kind, _ := target["kind"].(string)
+	if kind != "" && kind != "CSIDriver" {
+		return false
+	}
+	name, _ := target["name"].(string)
+	if name == "" {
+		labelSel, _ := target["labelSelector"].(string)
+		annSel, _ := target["annotationSelector"].(string)
+		return kind == "CSIDriver" || labelSel != "" || annSel != ""
+	}
+	if name == csiDriverName {
+		return true
+	}
+	matched, err := regexp.MatchString("^(?:"+name+")$", csiDriverName)
+	return err == nil && matched
+}
+
+func isCSIDriverDoc(doc, target map[string]any) bool {
+	if targetMatchesCSIDriver(target) {
+		return true
+	}
+	if doc["kind"] != "CSIDriver" {
+		return false
+	}
+	meta, _ := doc["metadata"].(map[string]any)
+	return meta == nil || meta["name"] == nil || meta["name"] == csiDriverName
+}
+
+func checkCSIDriverJSON6902Patch(t *testing.T, source string, val any) {
+	t.Helper()
+	ops, ok := val.([]any)
+	if !ok {
+		return
+	}
+	for _, rawOp := range ops {
+		opMap, ok := rawOp.(map[string]any)
+		if !ok {
+			continue
+		}
+		op, _ := opMap["op"].(string)
+		path, _ := opMap["path"].(string)
+		switch path {
+		case "/spec/attachRequired":
+			if op == "remove" || opMap["value"] != false {
+				t.Errorf("%s modifies CSIDriver /spec/attachRequired (op=%q, value=%v); keep attachRequired: false", source, op, opMap["value"])
+			}
+		case "/spec":
+			specMap, _ := opMap["value"].(map[string]any)
+			if op == "remove" || specMap == nil || specMap["attachRequired"] != false {
+				t.Errorf("%s modifies CSIDriver /spec without attachRequired: false (op=%q)", source, op)
+			}
+		case "", "/":
+			rootMap, _ := opMap["value"].(map[string]any)
+			specMap, _ := rootMap["spec"].(map[string]any)
+			if op == "remove" || specMap == nil || specMap["attachRequired"] != false {
+				t.Errorf("%s modifies CSIDriver root without spec.attachRequired: false (op=%q)", source, op)
+			}
+		}
+	}
+}
+
 func isControllerHPA(doc map[string]any) bool {
 	if doc["kind"] != "HorizontalPodAutoscaler" {
 		return false
@@ -379,11 +890,24 @@ func isControllerHPA(doc map[string]any) bool {
 }
 
 func isVolumePoolsFlag(arg string) bool {
+	return enablesFlag(arg, "feature-volume-pools")
+}
+
+func containsVolumePoolsFlag(v any) bool {
+	return containsEnabledFlag(v, "feature-volume-pools")
+}
+
+// enablesFlag reports whether arg, a command-line argument, turns the boolean
+// flag name on: -name or --name, alone or with a true value.
+func enablesFlag(arg, name string) bool {
+	if !strings.HasPrefix(arg, "-") {
+		return false
+	}
 	flag := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
-	if flag == "feature-volume-pools" {
+	if flag == name {
 		return true
 	}
-	val, ok := strings.CutPrefix(flag, "feature-volume-pools=")
+	val, ok := strings.CutPrefix(flag, name+"=")
 	if !ok {
 		return false
 	}
@@ -391,19 +915,53 @@ func isVolumePoolsFlag(arg string) bool {
 	return err == nil && b
 }
 
-func containsVolumePoolsFlag(v any) bool {
+// mentionsFlag reports whether arg, a command-line argument, passes the flag
+// name with any value (-name, --name, -name=..., or --name=...).
+func mentionsFlag(arg, name string) bool {
+	if !strings.HasPrefix(arg, "-") {
+		return false
+	}
+	flag := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+	return flag == name || strings.HasPrefix(flag, name+"=")
+}
+
+// containsFlag reports whether a string anywhere in v, a decoded YAML value,
+// passes the flag name with any value.
+func containsFlag(v any, name string) bool {
 	switch x := v.(type) {
 	case string:
-		return isVolumePoolsFlag(x)
+		return mentionsFlag(x, name)
 	case []any:
 		for _, elem := range x {
-			if containsVolumePoolsFlag(elem) {
+			if containsFlag(elem, name) {
 				return true
 			}
 		}
 	case map[string]any:
 		for _, elem := range x {
-			if containsVolumePoolsFlag(elem) {
+			if containsFlag(elem, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// containsEnabledFlag reports whether a string anywhere in v, a decoded YAML
+// value, turns the boolean flag name on.
+func containsEnabledFlag(v any, name string) bool {
+	switch x := v.(type) {
+	case string:
+		return enablesFlag(x, name)
+	case []any:
+		for _, elem := range x {
+			if containsEnabledFlag(elem, name) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, elem := range x {
+			if containsEnabledFlag(elem, name) {
 				return true
 			}
 		}

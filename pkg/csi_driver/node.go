@@ -19,10 +19,13 @@ package driver
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"golang.org/x/net/context"
@@ -280,6 +283,9 @@ func (s *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolu
 
 	// Validate volume attributes
 	var source string
+	// checkStagingSource is whether a staging path that is mounted already must
+	// be mounted from source; see checkVolumePoolStagingSource.
+	checkStagingSource := false
 	attr := req.GetVolumeContext()
 	if isMultishareVolId(volumeID) {
 		if err := validateMultishareVolumeAttributes(attr); err != nil {
@@ -290,6 +296,13 @@ func (s *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolu
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		source = fmt.Sprintf("%s:/%s", attr[attrIP], shareName)
+	} else if isVolumePoolVolumeID(volumeID) {
+		ip, volume, fromPublishContext, err := volumePoolMountPoint(volumeID, attr, req.GetPublishContext())
+		if err != nil {
+			return nil, err
+		}
+		source = fmt.Sprintf("%s:/%s", ip, volume)
+		checkStagingSource = fromPublishContext
 	} else {
 		if err := validateVolumeAttributes(attr); err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -308,6 +321,11 @@ func (s *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolu
 	if err != nil {
 		if os.IsNotExist(err) {
 			needsCreateDir = true
+		} else if checkStagingSource && mount.IsCorruptedMnt(err) {
+			if checkErr := s.checkVolumePoolStagingSource(volumeID, stagingTargetPath, source); checkErr != nil {
+				return nil, checkErr
+			}
+			return nil, status.Errorf(codes.Internal, "staging path %q of Volume Pool volume %q is mounted from %q but corrupted: %v", stagingTargetPath, volumeID, source, err)
 		} else {
 			return nil, err
 		}
@@ -319,6 +337,15 @@ func (s *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolu
 	}
 
 	if mounted {
+		// A volume pool volume moves to another share when it is unfrozen, so
+		// its staging path can still be mounted from the share that it had.
+		// Only a mount point from the publish context can show that: a
+		// volume context never changes.
+		if checkStagingSource {
+			if err := s.checkVolumePoolStagingSource(volumeID, stagingTargetPath, source); err != nil {
+				return nil, err
+			}
+		}
 		if fileProtocol == v3FileProtocol && s.features.FeatureLockRelease.Enabled {
 			klog.V(4).Infof("NodeStageVolume mounted volume %v to staging target path %s, mount already exists on node %s. Proceed to lock info configmap updates", volumeID, stagingTargetPath, s.driver.config.NodeName)
 			if err := s.nodeStageVolumeUpdateLockInfo(ctx, req); err != nil {
@@ -663,4 +690,115 @@ func shouldApplyVolumePoolNFSv3DefaultMountOptions(volumeID string, attr map[str
 	}
 	protocol := attr[attrFileProtocol]
 	return protocol == "" || strings.EqualFold(protocol, v3FileProtocol)
+}
+
+// validateVolumePoolMountPoint checks that ip is a global-unicast IPv4 address
+// and volume is a clean share name without leading hyphen, path separators,
+// path traversal, whitespace, or control characters.
+func validateVolumePoolMountPoint(ip, volume string) error {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !addr.Is4() || !addr.IsGlobalUnicast() {
+		return fmt.Errorf("invalid Volume Pool IP address %q: want a global-unicast IPv4 address", ip)
+	}
+	if volume == "" || volume == "." || strings.HasPrefix(volume, "-") || strings.Contains(volume, "/") || strings.Contains(volume, "..") ||
+		strings.ContainsFunc(volume, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return fmt.Errorf("invalid Volume Pool share name %q", volume)
+	}
+	return nil
+}
+
+// volumePoolMountPoint returns the IP address and share name that
+// NodeStageVolume mounts the volume pool volume volumeID from: those in
+// publishContext, which ControllerPublishVolume returns, if it has both, and
+// otherwise those in volumeContext, which CreateVolume returned.
+// fromPublishContext reports which. The two differ once the volume has been
+// unfrozen onto another share, and a volume that CreateVolume returned WARM or
+// COLD has a mount point only in the publish context. The two values always
+// come from the same context: a publish context with only one of them gives
+// InvalidArgument, and so does a volume with no mount point in either context,
+// which must be published to the node first.
+func volumePoolMountPoint(volumeID string, volumeContext, publishContext map[string]string) (ip, volume string, fromPublishContext bool, err error) {
+	ip, volume = publishContext[attrIP], publishContext[attrVolume]
+	switch {
+	case ip != "" && volume != "":
+		fromPublishContext = true
+	case ip != "" || volume != "":
+		return "", "", false, status.Errorf(codes.InvalidArgument, "NodeStageVolume publish context of Volume Pool volume %q has %s=%q and %s=%q: it must have both or neither", volumeID, attrIP, ip, attrVolume, volume)
+	default:
+		ip, volume = volumeContext[attrIP], volumeContext[attrVolume]
+		if ip == "" || volume == "" {
+			return "", "", false, status.Errorf(codes.InvalidArgument, "NodeStageVolume Volume Pool volume %q has no mount point in its publish context or volume context: it must be published to this node first", volumeID)
+		}
+	}
+	if err := validateVolumePoolMountPoint(ip, volume); err != nil {
+		return "", "", false, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if fromPublishContext && (ip != volumeContext[attrIP] || volume != volumeContext[attrVolume]) {
+		if volumeContext[attrIP] == "" || volumeContext[attrVolume] == "" {
+			klog.Infof("NodeStageVolume mounts Volume Pool volume %q from %q:/%q, the mount point in its publish context, because its volume context has no mount point", volumeID, ip, volume)
+		} else {
+			klog.Infof("NodeStageVolume mounts Volume Pool volume %q from %q:/%q, the mount point in its publish context, instead of %q:/%q from its volume context", volumeID, ip, volume, volumeContext[attrIP], volumeContext[attrVolume])
+		}
+	}
+	return ip, volume, fromPublishContext, nil
+}
+
+// checkVolumePoolStagingSource returns nil if the staging path stagingPath of
+// the volume pool volume volumeID, which is a mount point, is mounted from
+// source, ip:/volume. A volume pool volume moves to another share when it is
+// unfrozen, so a staging path whose NodeUnstageVolume failed can still be
+// mounted from the share that the volume had before, and I/O there wouldn't
+// reach the volume. NodeStageVolume runs the check only when source comes from
+// the publish context: a source from the volume context is the one that the
+// path was mounted from, so a re-stage without a publish context, as
+// Kubernetes makes, is accepted without reading the mount table.
+//
+// The check reads the mount table, which lists the path with symbolic links in
+// its parent directories resolved (and may append "\040(deleted)" when a stale
+// mount target was removed). While isDirMounted / IsLikelyNotMountPoint already
+// stats the leaf with AT_STATX_DONT_SYNC, a Linux mountpoint cannot itself be a
+// symbolic link, and avoiding filepath.EvalSymlinks on the mounted NFS leaf
+// prevents a second stat or ESTALE/EACCES resolution failure on the mounted NFS
+// root (which would leave parent symlinks unresolved or a trailing slash
+// intact). Therefore, only the local parent directory is resolved and re-joined
+// with the cleaned leaf name. Every entry for the path must name source,
+// ignoring a trailing slash: a path that is mounted more than once, from source
+// and from another share, still reaches the other share. A mismatch gives
+// AlreadyExists, which the CSI spec defines for a volume staged at the path in
+// an incompatible way: the CO must unstage the volume first. A mount table that
+// can't be read, or that has no entry for the path, gives Internal.
+func (s *nodeServer) checkVolumePoolStagingSource(volumeID, stagingPath, source string) error {
+	mounts, err := s.mounter.List()
+	if err != nil {
+		return status.Errorf(codes.Internal, "failed to read the mount table to check the source of staging path %q of Volume Pool volume %q: %v", stagingPath, volumeID, err)
+	}
+	cleanPath := filepath.Clean(stagingPath)
+	mountPath := cleanPath
+	if parent := filepath.Dir(cleanPath); parent != cleanPath {
+		if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+			mountPath = filepath.Join(resolvedParent, filepath.Base(cleanPath))
+		} else {
+			klog.Warningf("Failed to resolve symlinks in parent directory %q of staging path %q for Volume Pool volume %q: %v", parent, stagingPath, volumeID, err)
+		}
+	}
+	var sources []string
+	for _, m := range mounts {
+		// Linux /proc/mounts appends literal `\040(deleted)` to removed stale
+		// mount targets (matching mount-utils isMountPointMatch); also trim an
+		// unescaped ` (deleted)` suffix if returned by another mount lister.
+		p := strings.TrimSuffix(m.Path, `\040(deleted)`)
+		p = strings.TrimSuffix(p, " (deleted)")
+		if p == mountPath {
+			sources = append(sources, m.Device)
+		}
+	}
+	if len(sources) == 0 {
+		return status.Errorf(codes.Internal, "staging path %q of Volume Pool volume %q is a mount point, but the mount table has no entry for it", stagingPath, volumeID)
+	}
+	for _, got := range sources {
+		if strings.TrimSuffix(got, "/") != strings.TrimSuffix(source, "/") {
+			return status.Errorf(codes.AlreadyExists, "Volume Pool volume %q is staged at %q from %q, but its mount point is now %q: unstage the volume, then stage it again", volumeID, stagingPath, got, source)
+		}
+	}
+	return nil
 }

@@ -17,16 +17,21 @@ limitations under the License.
 package driver
 
 import (
+	"errors"
 	"fmt"
 	"io/ioutil"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/go-cmp/cmp"
 	"golang.org/x/net/context"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apiError "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1602,4 +1607,544 @@ func gotExpectedError(testFunc string, wantErr bool, err error) error {
 		return fmt.Errorf("%s got nil, want error", testFunc)
 	}
 	return nil
+}
+
+// NodeStageVolume mounts a volume pool volume from the mount point in its
+// publish context, which ControllerPublishVolume returns, if it has both the
+// IP address and the share name: the volume may have moved to another share
+// since CreateVolume returned the mount point in its volume context, or it may
+// have had none then.
+func TestNodeStageVolume_VolumePoolPublishContext(t *testing.T) {
+	volumeContext := map[string]string{attrIP: "10.1.1.1", attrVolume: "vol1", attrFileProtocol: v3FileProtocol}
+	noMountPoint := map[string]string{attrFileProtocol: v3FileProtocol}
+	newMountPoint := map[string]string{attrIP: "10.1.2.3", attrVolume: "share_1"}
+
+	tests := []struct {
+		name           string
+		volumeID       string // a volume pool volume if empty
+		volumeContext  map[string]string
+		publishContext map[string]string
+		wantDevice     string
+		wantCode       codes.Code
+		wantMsg        string // a part of the error message, if set
+	}{
+		{
+			name:           "the publish context's mount point replaces the volume context's",
+			volumeContext:  volumeContext,
+			publishContext: newMountPoint,
+			wantDevice:     "10.1.2.3:/share_1",
+		},
+		{
+			name:           "the same mount point in both",
+			volumeContext:  volumeContext,
+			publishContext: map[string]string{attrIP: "10.1.1.1", attrVolume: "vol1"},
+			wantDevice:     "10.1.1.1:/vol1",
+		},
+		{
+			name:          "without a publish context, the volume context's mount point",
+			volumeContext: volumeContext,
+			wantDevice:    "10.1.1.1:/vol1",
+		},
+		{
+			name:           "a publish context with empty values counts as none",
+			volumeContext:  volumeContext,
+			publishContext: map[string]string{attrIP: "", attrVolume: ""},
+			wantDevice:     "10.1.1.1:/vol1",
+		},
+		{
+			name:           "a volume created without a mount point",
+			volumeContext:  noMountPoint,
+			publishContext: newMountPoint,
+			wantDevice:     "10.1.2.3:/share_1",
+		},
+		{
+			// The two values never come from different contexts.
+			name:           "a publish context without a share name",
+			volumeContext:  volumeContext,
+			publishContext: map[string]string{attrIP: "10.1.2.3"},
+			wantCode:       codes.InvalidArgument,
+			wantMsg:        "must have both or neither",
+		},
+		{
+			name:           "a publish context without an IP address",
+			volumeContext:  volumeContext,
+			publishContext: map[string]string{attrVolume: "share_1"},
+			wantCode:       codes.InvalidArgument,
+			wantMsg:        "must have both or neither",
+		},
+		{
+			name:          "no mount point anywhere",
+			volumeContext: noMountPoint,
+			wantCode:      codes.InvalidArgument,
+			wantMsg:       "must be published to this node first",
+		},
+		{
+			name:          "an IP address without a share name in the volume context",
+			volumeContext: map[string]string{attrIP: "10.1.1.1", attrFileProtocol: v3FileProtocol},
+			wantCode:      codes.InvalidArgument,
+			wantMsg:       "must be published to this node first",
+		},
+		{
+			name:          "a share name without an IP address in the volume context",
+			volumeContext: map[string]string{attrVolume: "vol1", attrFileProtocol: v3FileProtocol},
+			wantCode:      codes.InvalidArgument,
+			wantMsg:       "must be published to this node first",
+		},
+		{
+			name:           "invalid IP address in the publish context",
+			volumeContext:  volumeContext,
+			publishContext: map[string]string{attrIP: "not-an-ip", attrVolume: "share_1"},
+			wantCode:       codes.InvalidArgument,
+		},
+		{
+			name:          "loopback IP in the volume context",
+			volumeContext: map[string]string{attrIP: "127.0.0.1", attrVolume: "vol1", attrFileProtocol: v3FileProtocol},
+			wantCode:      codes.InvalidArgument,
+		},
+		{
+			name:          "link-local metadata IP in the volume context",
+			volumeContext: map[string]string{attrIP: "169.254.169.254", attrVolume: "vol1", attrFileProtocol: v3FileProtocol},
+			wantCode:      codes.InvalidArgument,
+		},
+		{
+			name:          "IPv6 loopback in the volume context",
+			volumeContext: map[string]string{attrIP: "::1", attrVolume: "vol1", attrFileProtocol: v3FileProtocol},
+			wantCode:      codes.InvalidArgument,
+		},
+		{
+			name:          "IPv4-mapped IPv6 in the volume context",
+			volumeContext: map[string]string{attrIP: "::ffff:10.0.0.1", attrVolume: "vol1", attrFileProtocol: v3FileProtocol},
+			wantCode:      codes.InvalidArgument,
+		},
+		{
+			name:           "share name equal to dot in the publish context",
+			volumeContext:  volumeContext,
+			publishContext: map[string]string{attrIP: "10.1.2.3", attrVolume: "."},
+			wantCode:       codes.InvalidArgument,
+		},
+		{
+			name:           "share name with slash in the publish context",
+			volumeContext:  volumeContext,
+			publishContext: map[string]string{attrIP: "10.1.2.3", attrVolume: "/share"},
+			wantCode:       codes.InvalidArgument,
+		},
+		{
+			name:           "share name with path traversal in the publish context",
+			volumeContext:  volumeContext,
+			publishContext: map[string]string{attrIP: "10.1.2.3", attrVolume: "../share"},
+			wantCode:       codes.InvalidArgument,
+		},
+		{
+			name:           "share name starting with hyphen in the publish context",
+			volumeContext:  volumeContext,
+			publishContext: map[string]string{attrIP: "10.1.2.3", attrVolume: "-share"},
+			wantCode:       codes.InvalidArgument,
+		},
+		{
+			name:           "share name with whitespace in the publish context",
+			volumeContext:  volumeContext,
+			publishContext: map[string]string{attrIP: "10.1.2.3", attrVolume: "share name"},
+			wantCode:       codes.InvalidArgument,
+		},
+		{
+			name:           "share name with control character in the publish context",
+			volumeContext:  volumeContext,
+			publishContext: map[string]string{attrIP: "10.1.2.3", attrVolume: "share\n"},
+			wantCode:       codes.InvalidArgument,
+		},
+		{
+			name:           "other volumes ignore the publish context",
+			volumeID:       testVolumeID,
+			volumeContext:  volumeContext,
+			publishContext: newMountPoint,
+			wantDevice:     "10.1.1.1:/vol1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			testEnv := initTestNodeServer(t)
+			ns := testEnv.ns.(*nodeServer)
+			ns.features.FeatureNFSv4Support = &FeatureNFSv4Support{Enabled: false}
+			volumeID := tc.volumeID
+			if volumeID == "" {
+				volumeID = testVolumePoolVolumeID
+			}
+			req := &csi.NodeStageVolumeRequest{
+				VolumeId:          volumeID,
+				StagingTargetPath: filepath.Join(t.TempDir(), "staging"),
+				VolumeCapability:  testVolumeCapability,
+				VolumeContext:     maps.Clone(tc.volumeContext),
+				PublishContext:    tc.publishContext,
+			}
+
+			_, err := testEnv.ns.NodeStageVolume(context.Background(), req)
+			if code := status.Code(err); code != tc.wantCode {
+				t.Fatalf("NodeStageVolume() error = %v (code %v), want code %v", err, code, tc.wantCode)
+			}
+			if !strings.Contains(status.Convert(err).Message(), tc.wantMsg) {
+				t.Errorf("error message %q does not contain %q", status.Convert(err).Message(), tc.wantMsg)
+			}
+			if diff := cmp.Diff(tc.volumeContext, req.GetVolumeContext()); diff != "" {
+				t.Errorf("NodeStageVolume() changed the request's volume context (-before +after):\n%s", diff)
+			}
+			if tc.wantCode != codes.OK {
+				if len(testEnv.fm.MountPoints) != 0 {
+					t.Errorf("got mounts %+v, want none", testEnv.fm.MountPoints)
+				}
+				return
+			}
+			if len(testEnv.fm.MountPoints) != 1 {
+				t.Fatalf("got mounts %+v, want one", testEnv.fm.MountPoints)
+			}
+			mnt := testEnv.fm.MountPoints[0]
+			if mnt.Device != tc.wantDevice {
+				t.Errorf("mounted %q, want %q", mnt.Device, tc.wantDevice)
+			}
+			// A volume pool volume still gets the NFSv3 default mount options.
+			wantOpts := []string{}
+			if volumeID == testVolumePoolVolumeID {
+				wantOpts = volumePoolNFSv3DefaultMountOptions()
+			}
+			if diff := cmp.Diff(wantOpts, mnt.Opts); diff != "" {
+				t.Errorf("mount options mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// listMounter is a fake mounter whose mount table, as List reports it, is what
+// list returns, while its mount points are the fake mounter's.
+type listMounter struct {
+	*mount.FakeMounter
+	list func() ([]mount.MountPoint, error)
+}
+
+func (m listMounter) List() ([]mount.MountPoint, error) { return m.list() }
+
+// TestNodeStageVolume_VolumePoolStagingSource checks NodeStageVolume of a volume
+// pool volume whose staging path is mounted already. With a mount point from
+// the publish context, it succeeds, without a new mount, only if every mount of
+// the path, which it finds through symbolic links as the mount table lists the
+// resolved path, is from that mount point, and otherwise it fails, never
+// reporting a stale mount as staged: a volume moves to another share when it is
+// unfrozen, so a staging path whose unstage failed can still be mounted from
+// the share that the volume had. With the volume context's mount point, which
+// never changes, the mounted path is staged without a look at the mount table,
+// as before, for example when Kubernetes stages the volume again.
+func TestNodeStageVolume_VolumePoolStagingSource(t *testing.T) {
+	const mountPoint, oldShare = "10.1.2.3:/share_1", "10.1.1.1:/vol1"
+	publishContext := map[string]string{attrIP: "10.1.2.3", attrVolume: "share_1"}
+	failingList := func() ([]mount.MountPoint, error) { return nil, errors.New("failed to read /proc/mounts") }
+	emptyList := func() ([]mount.MountPoint, error) { return nil, nil }
+	for _, tc := range []struct {
+		name string
+		// volumeID is a volume pool volume if empty.
+		volumeID string
+		// symlink is whether the staging path goes through a symbolic link.
+		symlink bool
+		// mountedFrom are the sources that the staging path is mounted from,
+		// in mount order.
+		mountedFrom    []string
+		publishContext map[string]string
+		// list, if set, is the mount table that the mounter lists instead
+		// of its mounts.
+		list     func() ([]mount.MountPoint, error)
+		wantCode codes.Code
+		wantMsg  string // a part of the error message, if set
+	}{
+		{name: "mounted from the publish context's mount point", mountedFrom: []string{mountPoint}, publishContext: publishContext},
+		{name: "mounted from the mount point with a trailing slash", mountedFrom: []string{mountPoint + "/"}, publishContext: publishContext},
+		{
+			name:           "mounted from the share that the volume had before its unfreeze",
+			mountedFrom:    []string{oldShare},
+			publishContext: publishContext,
+			wantCode:       codes.AlreadyExists,
+			wantMsg:        "staged at",
+		},
+		{
+			name:           "mounted from another share with the same IP address",
+			mountedFrom:    []string{"10.1.2.3:/share_0"},
+			publishContext: publishContext,
+			wantCode:       codes.AlreadyExists,
+			wantMsg:        fmt.Sprintf("from %q, but its mount point is now %q", "10.1.2.3:/share_0", mountPoint),
+		},
+		{name: "a symbolic link in the staging path, mounted from the mount point", symlink: true, mountedFrom: []string{mountPoint}, publishContext: publishContext},
+		{
+			name:           "a symbolic link in the staging path, mounted from another share",
+			symlink:        true,
+			mountedFrom:    []string{oldShare},
+			publishContext: publishContext,
+			wantCode:       codes.AlreadyExists,
+			wantMsg:        fmt.Sprintf("from %q, but its mount point is now %q", oldShare, mountPoint),
+		},
+		{name: "mounted twice from the mount point", mountedFrom: []string{mountPoint, mountPoint + "/"}, publishContext: publishContext},
+		{
+			name:           "mounted twice, the second time from another share",
+			mountedFrom:    []string{mountPoint, oldShare},
+			publishContext: publishContext,
+			wantCode:       codes.AlreadyExists,
+			wantMsg:        fmt.Sprintf("from %q, but its mount point is now %q", oldShare, mountPoint),
+		},
+		{
+			name:           "mounted twice, the first time from another share",
+			mountedFrom:    []string{oldShare, mountPoint},
+			publishContext: publishContext,
+			wantCode:       codes.AlreadyExists,
+			wantMsg:        fmt.Sprintf("from %q, but its mount point is now %q", oldShare, mountPoint),
+		},
+		{name: "the mount table can't be read", mountedFrom: []string{mountPoint}, publishContext: publishContext, list: failingList, wantCode: codes.Internal},
+		{name: "a mount point that the mount table doesn't list", mountedFrom: []string{mountPoint}, publishContext: publishContext, list: emptyList, wantCode: codes.Internal},
+		// Without a publish context, the source is the volume context's,
+		// which the staging path was mounted from: it isn't checked.
+		{name: "without a publish context, mounted from the volume context's mount point", mountedFrom: []string{oldShare}},
+		{name: "without a publish context, mounted from another share", mountedFrom: []string{mountPoint}},
+		{name: "without a publish context, a mount table that can't be read", mountedFrom: []string{oldShare}, list: failingList},
+		{
+			// Other volumes are unchanged: a mounted staging path is staged.
+			name:           "other volumes don't check the source",
+			volumeID:       testVolumeID,
+			mountedFrom:    []string{"10.9.9.9:/other"},
+			publishContext: publishContext,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testEnv := initTestNodeServer(t)
+			ns := testEnv.ns.(*nodeServer)
+			ns.features.FeatureNFSv4Support = &FeatureNFSv4Support{Enabled: false}
+			dir := t.TempDir()
+			mountPath := filepath.Join(dir, "real", "staging")
+			if err := os.MkdirAll(mountPath, 0750); err != nil {
+				t.Fatalf("failed to create the staging path: %v", err)
+			}
+			stagingTargetPath := mountPath
+			if tc.symlink {
+				if err := os.Symlink(filepath.Join(dir, "real"), filepath.Join(dir, "link")); err != nil {
+					t.Fatalf("failed to create a symbolic link: %v", err)
+				}
+				stagingTargetPath = filepath.Join(dir, "link", "staging")
+			}
+			// The mount table lists the path with every symbolic link resolved.
+			resolved, err := filepath.EvalSymlinks(mountPath)
+			if err != nil {
+				t.Fatalf("failed to resolve %s: %v", mountPath, err)
+			}
+			for _, source := range tc.mountedFrom {
+				testEnv.fm.MountPoints = append(testEnv.fm.MountPoints, mount.MountPoint{Device: source, Path: resolved, Type: "nfs"})
+			}
+			before := append([]mount.MountPoint(nil), testEnv.fm.MountPoints...)
+			if tc.list != nil {
+				ns.mounter = listMounter{FakeMounter: testEnv.fm, list: tc.list}
+			}
+			volumeID := tc.volumeID
+			if volumeID == "" {
+				volumeID = testVolumePoolVolumeID
+			}
+
+			_, err = testEnv.ns.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{
+				VolumeId:          volumeID,
+				StagingTargetPath: stagingTargetPath,
+				VolumeCapability:  testVolumeCapability,
+				VolumeContext:     map[string]string{attrIP: "10.1.1.1", attrVolume: "vol1", attrFileProtocol: v3FileProtocol},
+				PublishContext:    tc.publishContext,
+			})
+			if code := status.Code(err); code != tc.wantCode {
+				t.Fatalf("NodeStageVolume() error = %v (code %v), want code %v", err, code, tc.wantCode)
+			}
+			if msg := status.Convert(err).Message(); !strings.Contains(msg, tc.wantMsg) {
+				t.Errorf("error message %q does not contain %q", msg, tc.wantMsg)
+			}
+			// The mounts are left as they are: no new mount, no unmount.
+			if diff := cmp.Diff(before, testEnv.fm.MountPoints); diff != "" {
+				t.Errorf("mounts changed (-before +after):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestCheckVolumePoolStagingSource_ParentSymlinkAndTrailingSlashWithoutLeaf
+// verifies that checkVolumePoolStagingSource resolves symlinks ONLY on the
+// local parent directory and cleans trailing slashes, without calling
+// lstat/EvalSymlinks on the mounted NFS leaf (avoiding a second stat or
+// ESTALE/EACCES resolution failure on a stale NFS mount).
+func TestCheckVolumePoolStagingSource_ParentSymlinkAndTrailingSlashWithoutLeaf(t *testing.T) {
+	const currentSource, staleSource = "10.1.2.3:/share_1", "10.1.1.1:/vol1"
+	dir := t.TempDir()
+	realParent := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realParent, 0750); err != nil {
+		t.Fatalf("mkdir real parent: %v", err)
+	}
+	linkParent := filepath.Join(dir, "link")
+	if err := os.Symlink(realParent, linkParent); err != nil {
+		t.Fatalf("symlink parent: %v", err)
+	}
+	resolvedParent, err := filepath.EvalSymlinks(realParent)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(realParent): %v", err)
+	}
+	// Intentionally do NOT create the "staging" leaf directory on disk so that
+	// filepath.EvalSymlinks on the full leaf path would fail (as on ESTALE).
+	resolvedMountPath := filepath.Join(resolvedParent, "staging")
+	stagingPathWithTrailingSlash := filepath.Join(linkParent, "staging") + "/"
+
+	for _, tc := range []struct {
+		name          string
+		mounted       string
+		mountPathSuff string
+		wantCode      codes.Code
+	}{
+		{name: "matching mount source returns OK", mounted: currentSource, wantCode: codes.OK},
+		{name: "stale mount source returns AlreadyExists", mounted: staleSource, wantCode: codes.AlreadyExists},
+		{name: "deleted suffix (escaped) stale mount returns AlreadyExists", mounted: staleSource, mountPathSuff: `\040(deleted)`, wantCode: codes.AlreadyExists},
+		{name: "deleted suffix (unescaped) stale mount returns AlreadyExists", mounted: staleSource, mountPathSuff: " (deleted)", wantCode: codes.AlreadyExists},
+		{name: "deleted suffix (escaped) matching source returns OK", mounted: currentSource, mountPathSuff: `\040(deleted)`, wantCode: codes.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testEnv := initTestNodeServer(t)
+			ns := testEnv.ns.(*nodeServer)
+			testEnv.fm.MountPoints = []mount.MountPoint{{Device: tc.mounted, Path: resolvedMountPath + tc.mountPathSuff, Type: "nfs"}}
+
+			err := ns.checkVolumePoolStagingSource(testVolumePoolVolumeID, stagingPathWithTrailingSlash, currentSource)
+			if got := status.Code(err); got != tc.wantCode {
+				t.Fatalf("checkVolumePoolStagingSource() error = %v (code %v), want code %v", err, got, tc.wantCode)
+			}
+		})
+	}
+}
+
+// corruptedMounter simulates IsLikelyNotMountPoint returning a corrupted-mount
+// error (such as ESTALE or EACCES on a stale NFS mount) while still returning
+// the mount table from List().
+type corruptedMounter struct {
+	*mount.FakeMounter
+	statErr error
+	list    func() ([]mount.MountPoint, error)
+}
+
+func (m corruptedMounter) IsLikelyNotMountPoint(string) (bool, error) {
+	return true, m.statErr
+}
+
+func (m corruptedMounter) List() ([]mount.MountPoint, error) {
+	if m.list != nil {
+		return m.list()
+	}
+	return m.FakeMounter.List()
+}
+
+// TestNodeStageVolume_VolumePoolCorruptedStagingMount verifies that when
+// IsLikelyNotMountPoint fails with a corrupted-mount error (e.g. syscall.ESTALE)
+// during a Volume Pool publish-context stage, NodeStageVolume inspects the
+// mount table: a stale share mismatch returns AlreadyExists (telling the CO to
+// unstage first), while a corrupted mount from the same share fails closed with
+// Internal rather than returning OK.
+func TestNodeStageVolume_VolumePoolCorruptedStagingMount(t *testing.T) {
+	const currentSource, staleSource = "10.1.2.3:/share_1", "10.1.1.1:/vol1"
+	publishContext := map[string]string{attrIP: "10.1.2.3", attrVolume: "share_1"}
+
+	for _, tc := range []struct {
+		name          string
+		statErr       error
+		mountedFrom   string
+		mountPathSuff string
+		listErr       error
+		wantCode      codes.Code
+		wantMsg       string
+	}{
+		{
+			name:        "ESTALE with mismatched share returns AlreadyExists",
+			statErr:     syscall.ESTALE,
+			mountedFrom: staleSource,
+			wantCode:    codes.AlreadyExists,
+			wantMsg:     fmt.Sprintf("from %q, but its mount point is now %q", staleSource, currentSource),
+		},
+		{
+			name:          "PathError ESTALE with deleted suffix and mismatched share returns AlreadyExists",
+			statErr:       &os.PathError{Op: "stat", Path: "/staging", Err: syscall.ESTALE},
+			mountedFrom:   staleSource,
+			mountPathSuff: `\040(deleted)`,
+			wantCode:      codes.AlreadyExists,
+			wantMsg:       fmt.Sprintf("from %q, but its mount point is now %q", staleSource, currentSource),
+		},
+		{
+			name:        "ESTALE with matching share fails closed with Internal",
+			statErr:     syscall.ESTALE,
+			mountedFrom: currentSource,
+			wantCode:    codes.Internal,
+			wantMsg:     "corrupted",
+		},
+		{
+			name:     "ESTALE with unreadable mount table returns Internal",
+			statErr:  syscall.ESTALE,
+			listErr:  errors.New("failed to read /proc/mounts"),
+			wantCode: codes.Internal,
+			wantMsg:  "failed to read the mount table",
+		},
+		{
+			name:     "ESTALE with missing mount table entry returns Internal",
+			statErr:  syscall.ESTALE,
+			wantCode: codes.Internal,
+			wantMsg:  "mount table has no entry",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testEnv := initTestNodeServer(t)
+			ns := testEnv.ns.(*nodeServer)
+			ns.features.FeatureNFSv4Support = &FeatureNFSv4Support{Enabled: false}
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatalf("EvalSymlinks(TempDir): %v", err)
+			}
+			stagingPath := filepath.Join(dir, "staging")
+			if tc.mountedFrom != "" {
+				testEnv.fm.MountPoints = []mount.MountPoint{{
+					Device: tc.mountedFrom,
+					Path:   stagingPath + tc.mountPathSuff,
+					Type:   "nfs",
+				}}
+			}
+			cm := corruptedMounter{FakeMounter: testEnv.fm, statErr: tc.statErr}
+			if tc.listErr != nil {
+				cm.list = func() ([]mount.MountPoint, error) { return nil, tc.listErr }
+			}
+			ns.mounter = cm
+
+			_, err = ns.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{
+				VolumeId:          testVolumePoolVolumeID,
+				StagingTargetPath: stagingPath,
+				VolumeCapability:  testVolumeCapability,
+				VolumeContext:     map[string]string{attrIP: "10.1.1.1", attrVolume: "vol1", attrFileProtocol: v3FileProtocol},
+				PublishContext:    publishContext,
+			})
+			if got := status.Code(err); got != tc.wantCode {
+				t.Fatalf("NodeStageVolume() error = %v (code %v), want code %v", err, got, tc.wantCode)
+			}
+			if tc.wantMsg != "" && !strings.Contains(status.Convert(err).Message(), tc.wantMsg) {
+				t.Errorf("error message %q does not contain %q", status.Convert(err).Message(), tc.wantMsg)
+			}
+		})
+	}
+}
+
+// TestNodeStageVolume_VolumePoolLockReleaseIgnoresPublishContext is a
+// regression test: with lock release on, NodeStageVolume of a volume pool
+// volume over NFSv3, from a publish context that differs from its volume
+// context, writes no lock info ConfigMap, because a volume pool volume has no
+// supportLockRelease attribute.
+func TestNodeStageVolume_VolumePoolLockReleaseIgnoresPublishContext(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	ns := initTestNodeServerWithKubeClient(t, client)
+	_, err := ns.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{
+		VolumeId:          testVolumePoolVolumeID,
+		StagingTargetPath: filepath.Join(t.TempDir(), "staging"),
+		VolumeCapability:  testVolumeCapability,
+		VolumeContext:     map[string]string{attrIP: "10.1.1.1", attrVolume: "vol1", attrFileProtocol: v3FileProtocol},
+		PublishContext:    map[string]string{attrIP: "10.1.2.3", attrVolume: "share_1"},
+	})
+	if err != nil {
+		t.Fatalf("NodeStageVolume() error = %v", err)
+	}
+	if actions := client.Actions(); len(actions) != 0 {
+		t.Errorf("NodeStageVolume() made Kubernetes API calls %v, want none", actions)
+	}
 }

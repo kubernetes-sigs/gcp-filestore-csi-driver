@@ -51,7 +51,13 @@ type fakeServiceManager struct {
 	createdMultishares        map[string]*Share
 	multishareops             []*filev1beta1multishare.Operation
 	allocatedVolumes          map[string]*PoolVolume // key: volumeURI
-	volumePoolMu              sync.Mutex             // guards allocatedVolumes
+	volumePoolMu              sync.Mutex             // guards allocatedVolumes, volumePoolShares and busyVolumePoolVolumes
+	// volumePoolShares counts the shares that bindVolumePoolShare bound volumes
+	// to, when they were unfrozen or made HOT.
+	volumePoolShares int
+	// busyVolumePoolVolumes holds the names of the volumes that another
+	// operation holds; see FakeSetVolumePoolVolumeBusy.
+	busyVolumePoolVolumes map[string]bool
 }
 
 var _ Service = &fakeServiceManager{}
@@ -612,6 +618,9 @@ func (manager *fakeServiceManager) DeleteVolumePoolVolume(ctx context.Context, n
 	if _, ok := manager.allocatedVolumes[name]; !ok {
 		return FakeVolumePoolError(404, "NOT_FOUND", fmt.Sprintf("volume %q not found", name))
 	}
+	if manager.busyVolumePoolVolumes[name] {
+		return FakeVolumePoolError(400, "FAILED_PRECONDITION", fmt.Sprintf("volume %q cannot be deleted: another operation is in progress on it", name))
+	}
 	delete(manager.allocatedVolumes, name)
 	return nil
 }
@@ -710,14 +719,10 @@ func copyVolumePoolAcls(acls []VolumePoolNfsExportOptions) []VolumePoolNfsExport
 // and fails with the same HTTP errors:
 //   - a missing volume gives HTTP 404 NOT_FOUND;
 //   - only HOT volumes, and volumes with no reported state, can be updated:
-//     any other state gives HTTP 400 FAILED_PRECONDITION;
-//   - the rules must be valid, or the update gives HTTP 400 INVALID_ARGUMENT:
-//     every entry has IP ranges, which are IPv4, at most 64 in all and no two
-//     equal, and anon IDs come only with ROOT_SQUASH.
-//
-// Like the API, it compares IP ranges as networks, an address being a /32 one:
-// x and x/32 are equal, and so are 10.0.0.1/8 and 10.0.0.0/8, while ranges that
-// only overlap, such as 10.0.0.0/8 and 10.0.0.0/16, are allowed.
+//     any other state, or a volume that another operation holds (see
+//     FakeSetVolumePoolVolumeBusy), gives HTTP 400 FAILED_PRECONDITION;
+//   - invalid IP ACLs (empty ranges, non-IPv4, >64 or duplicate ranges, or
+//     anon IDs without ROOT_SQUASH) give HTTP 400 INVALID_ARGUMENT.
 func (manager *fakeServiceManager) UpdateVolumePoolVolumeIpAcls(ctx context.Context, name string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error) {
 	manager.volumePoolMu.Lock()
 	defer manager.volumePoolMu.Unlock()
@@ -730,36 +735,182 @@ func (manager *fakeServiceManager) UpdateVolumePoolVolumeIpAcls(ctx context.Cont
 	default:
 		return nil, FakeVolumePoolError(400, "FAILED_PRECONDITION", fmt.Sprintf("fake: volume %q is %s; only HOT volumes can have their IP ACLs updated", name, vol.State))
 	}
-
-	var networks []string
-	for _, acl := range acls {
-		if len(acl.IpRanges) == 0 {
-			return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", "fake: IP ranges must be set in NFS export options")
-		}
-		for _, r := range acl.IpRanges {
-			network, ok := ipv4Network(r)
-			if !ok {
-				return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", fmt.Sprintf("fake: %q is not an IPv4 address or range", r))
-			}
-			networks = append(networks, network)
-		}
-		if (acl.AnonUid != 0 || acl.AnonGid != 0) && acl.SquashMode != VolumePoolSquashModeRoot {
-			return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", "fake: anon IDs require ROOT_SQUASH")
-		}
+	if manager.busyVolumePoolVolumes[name] {
+		return nil, FakeVolumePoolError(400, "FAILED_PRECONDITION", fmt.Sprintf("volume %q has an active conflicting operation", name))
 	}
-	if len(networks) > MaxVolumePoolIpAclRanges {
-		return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", fmt.Sprintf("fake: %d IP ranges, at most %d are allowed", len(networks), MaxVolumePoolIpAclRanges))
-	}
-	seen := map[string]bool{}
-	for _, network := range networks {
-		if seen[network] {
-			return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", fmt.Sprintf("fake: IP range %s was used multiple times, only one use is allowed", network))
-		}
-		seen[network] = true
+	if err := checkFakeVolumePoolIpAcls(acls); err != nil {
+		return nil, err
 	}
 
 	vol.IpAcls = copyVolumePoolAcls(acls)
 	return copyPoolVolume(vol), nil
+}
+
+// checkFakeVolumePoolIpAcls checks IP ACLs like the API does, and returns its
+// HTTP 400 INVALID_ARGUMENT for invalid ones: every entry has IP ranges, which
+// are IPv4, at most 64 in all and no two equal, and anon IDs come only with
+// ROOT_SQUASH.
+//
+// Like the API, it compares IP ranges as networks, an address being a /32 one:
+// x and x/32 are equal, and so are 10.0.0.1/8 and 10.0.0.0/8, while ranges that
+// only overlap, such as 10.0.0.0/8 and 10.0.0.0/16, are allowed.
+func checkFakeVolumePoolIpAcls(acls []VolumePoolNfsExportOptions) error {
+	var networks []string
+	for _, acl := range acls {
+		if len(acl.IpRanges) == 0 {
+			return FakeVolumePoolError(400, "INVALID_ARGUMENT", "fake: IP ranges must be set in NFS export options")
+		}
+		for _, r := range acl.IpRanges {
+			network, ok := ipv4Network(r)
+			if !ok {
+				return FakeVolumePoolError(400, "INVALID_ARGUMENT", fmt.Sprintf("fake: %q is not an IPv4 address or range", r))
+			}
+			networks = append(networks, network)
+		}
+		if (acl.AnonUid != 0 || acl.AnonGid != 0) && acl.SquashMode != VolumePoolSquashModeRoot {
+			return FakeVolumePoolError(400, "INVALID_ARGUMENT", "fake: anon IDs require ROOT_SQUASH")
+		}
+	}
+	if len(networks) > MaxVolumePoolIpAclRanges {
+		return FakeVolumePoolError(400, "INVALID_ARGUMENT", fmt.Sprintf("fake: %d IP ranges, at most %d are allowed", len(networks), MaxVolumePoolIpAclRanges))
+	}
+	seen := map[string]bool{}
+	for _, network := range networks {
+		if seen[network] {
+			return FakeVolumePoolError(400, "INVALID_ARGUMENT", fmt.Sprintf("fake: IP range %s was used multiple times, only one use is allowed", network))
+		}
+		seen[network] = true
+	}
+	return nil
+}
+
+// UpdateVolumePoolVolumeState sets a volume's state and IP ACLs like the API
+// does, and fails with the same HTTP errors:
+//   - a missing volume gives HTTP 404 NOT_FOUND;
+//   - only HOT and WARM volumes, and volumes with no reported state, can
+//     change state: a COLD volume must be unfrozen, and any other state, or a
+//     volume that another operation holds (see FakeSetVolumePoolVolumeBusy),
+//     gives HTTP 400 FAILED_PRECONDITION;
+//   - HOT needs valid IP ACLs (or HTTP 400 INVALID_ARGUMENT), and makes the
+//     volume's share export to exactly them. A volume without a mount point,
+//     such as a WARM one, gets a mount point in the fake (the fake binds a new
+//     share, whereas the live API may keep the volume's existing share on
+//     WARM -> HOT; COLD -> HOT unfreeze moves to a new share).
+//   - WARM needs empty IP ACLs, or the update gives HTTP 400 INVALID_ARGUMENT,
+//     and clears the volume's mount point and IP ACLs so that the Volume Pool
+//     reconciler can auto-freeze it while idle. COLD is also supported by the
+//     fake (with empty IP ACLs) so tests can simulate reconciler auto-freeze;
+//     use FakeSetVolumePoolVolumeBusy to model the minutes that the API still
+//     holds a frozen volume.
+//   - any other state gives HTTP 400 INVALID_ARGUMENT.
+func (manager *fakeServiceManager) UpdateVolumePoolVolumeState(ctx context.Context, name, state string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error) {
+	manager.volumePoolMu.Lock()
+	defer manager.volumePoolMu.Unlock()
+	vol, ok := manager.allocatedVolumes[name]
+	if !ok {
+		return nil, FakeVolumePoolError(404, "NOT_FOUND", fmt.Sprintf("volume %q not found", name))
+	}
+	switch vol.State {
+	case "", VolumePoolVolumeStateUnspecified, VolumePoolVolumeStateHot, VolumePoolVolumeStateWarm:
+	case VolumePoolVolumeStateCold:
+		return nil, FakeVolumePoolError(400, "FAILED_PRECONDITION", fmt.Sprintf("fake: volume %q is COLD; use UnfreezeVolume to transition it out of COLD state", name))
+	default:
+		return nil, FakeVolumePoolError(400, "FAILED_PRECONDITION", fmt.Sprintf("fake: cannot update volume %q in %s state", name, vol.State))
+	}
+	if manager.busyVolumePoolVolumes[name] {
+		if state == VolumePoolVolumeStateCold {
+			return nil, FakeVolumePoolError(400, "FAILED_PRECONDITION", fmt.Sprintf("volume %q cannot be frozen: another operation is in progress on it", name))
+		}
+		return nil, FakeVolumePoolError(400, "FAILED_PRECONDITION", fmt.Sprintf("volume %q cannot be updated: another operation is in progress on it", name))
+	}
+	switch state {
+	case VolumePoolVolumeStateHot:
+		if err := checkFakeVolumePoolIpAcls(acls); err != nil {
+			return nil, err
+		}
+		if vol.IpAddress == "" || vol.MountName == "" {
+			manager.bindVolumePoolShare(vol)
+		}
+		vol.IpAcls = copyVolumePoolAcls(acls)
+	case VolumePoolVolumeStateWarm, VolumePoolVolumeStateCold:
+		if len(acls) > 0 {
+			return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", fmt.Sprintf("fake: ip_acls must be empty to move a volume to %s state", state))
+		}
+		vol.IpAddress, vol.MountName, vol.IpAcls = "", "", nil
+	default:
+		return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", fmt.Sprintf("fake: unsupported target volume state %q", state))
+	}
+	vol.State = state
+	return copyPoolVolume(vol), nil
+}
+
+// UnfreezeVolumePoolVolume unfreezes a COLD volume like the API does: the volume
+// is bound to a share that no volume had before, with a new IP address and
+// mount name, and becomes HOT with exactly the IP ACLs acls. Like the real
+// client, it refuses empty acls first with a gRPC InvalidArgument status error.
+// It fails with the API's HTTP errors: a missing volume gives HTTP 404
+// NOT_FOUND, a volume that another operation holds (see
+// FakeSetVolumePoolVolumeBusy) or that isn't COLD gives HTTP 400
+// FAILED_PRECONDITION, and invalid IP ACLs give HTTP 400 INVALID_ARGUMENT. The
+// fake's unfreeze ends at once, so it never fails as an operation.
+func (manager *fakeServiceManager) UnfreezeVolumePoolVolume(ctx context.Context, name string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error) {
+	if err := checkVolumePoolUnfreezeIpAcls(name, acls); err != nil {
+		return nil, err
+	}
+	manager.volumePoolMu.Lock()
+	defer manager.volumePoolMu.Unlock()
+	vol, ok := manager.allocatedVolumes[name]
+	if !ok {
+		return nil, FakeVolumePoolError(404, "NOT_FOUND", fmt.Sprintf("volume %q not found", name))
+	}
+	if manager.busyVolumePoolVolumes[name] {
+		return nil, FakeVolumePoolError(400, "FAILED_PRECONDITION", fmt.Sprintf("volume %q has an ongoing operation", name))
+	}
+	if vol.State != VolumePoolVolumeStateCold {
+		return nil, FakeVolumePoolError(400, "FAILED_PRECONDITION", fmt.Sprintf("fake: volume %q is not in COLD state (current state: %s)", name, vol.State))
+	}
+	if err := checkFakeVolumePoolIpAcls(acls); err != nil {
+		return nil, err
+	}
+
+	manager.bindVolumePoolShare(vol)
+	vol.State = VolumePoolVolumeStateHot
+	vol.IpAcls = copyVolumePoolAcls(acls)
+	return copyPoolVolume(vol), nil
+}
+
+// bindVolumePoolShare gives vol the mount point of a share that no volume has
+// had before: a mount name that no earlier bind gave, and an IP address that
+// no earlier bind gave either, for the first 64,515 binds. The first 253 binds
+// get 10.1.2.2 to 10.1.2.254. The caller holds volumePoolMu.
+func (manager *fakeServiceManager) bindVolumePoolShare(vol *PoolVolume) {
+	manager.volumePoolShares++
+	n := manager.volumePoolShares
+	vol.IpAddress = fmt.Sprintf("10.1.%d.%d", 2+n/254, 1+n%254)
+	vol.MountName = fmt.Sprintf("share_%d", n)
+}
+
+// FakeSetVolumePoolVolumeBusy marks the volume name in the fake file service svc
+// as held by another operation, such as the backup that the API still runs
+// after it reported a frozen volume COLD, or clears the mark. While the volume
+// is marked, the fake refuses to update, freeze, unfreeze or delete it, with
+// the API's HTTP 400 FAILED_PRECONDITION answers for a busy volume.
+func FakeSetVolumePoolVolumeBusy(svc Service, name string, busy bool) error {
+	manager, ok := svc.(*fakeServiceManager)
+	if !ok {
+		return fmt.Errorf("%T is not the fake file service", svc)
+	}
+	manager.volumePoolMu.Lock()
+	defer manager.volumePoolMu.Unlock()
+	if manager.busyVolumePoolVolumes == nil {
+		manager.busyVolumePoolVolumes = make(map[string]bool)
+	}
+	if busy {
+		manager.busyVolumePoolVolumes[name] = true
+	} else {
+		delete(manager.busyVolumePoolVolumes, name)
+	}
+	return nil
 }
 
 // ipv4Network returns the IPv4 address or range r as the network that the API

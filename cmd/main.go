@@ -70,6 +70,7 @@ var (
 	featureNFSExportOptionsOnCreate = flag.Bool("feature-nfs-export-options", false, "if set to true, the driver will accpet nfs-export-options-on-create parameter and configure IP Access rules")
 	featureVolumePools              = flag.Bool("feature-volume-pools", false, "if set to true, the driver will support Filestore Volume Pools provisioning")
 	featureVolumePoolQuota          = flag.Bool("feature-volume-pool-quota", false, "if set to true, Volume Pool volumes are created with the requested capacity instead of the pool's default volume quota. Only takes effect when feature-volume-pools is set to true.")
+	featureVolumePoolWarm           = flag.Bool("feature-volume-pool-warm", false, "if set to true, CreateVolume returns Volume Pool volumes that are WARM or COLD, without a mount point, and ControllerUnpublishVolume moves Volume Pool volumes to WARM when their last IP ACL entry is removed (or when their IP ACLs are already empty), so the Volume Pool reconciler can auto-freeze idle volumes. Only takes effect when feature-volume-pools is set to true. ControllerPublishVolume unfreezes COLD volumes, and makes WARM volumes HOT, whatever its value.")
 
 	// Feature stateful CSI driver specific parameters
 	featureStateful      = flag.Bool("feature-stateful-multishare", false, "if set to true, the controller will run stateful multishare controller, if set to true, enable-multishare must be set to true as well")
@@ -221,6 +222,7 @@ func main() {
 		FeatureVolumePools: &driver.FeatureVolumePools{
 			Enabled:      *featureVolumePools,
 			QuotaEnabled: *featureVolumePoolQuota,
+			WarmEnabled:  *featureVolumePoolWarm,
 		},
 	}
 	// Set the client only when it exists: a nil *kubernetes.Clientset stored in

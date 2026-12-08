@@ -41,7 +41,7 @@ This overlay enables the **GCP Filestore CSI Driver** to integrate natively with
 
 4. **IAM Permissions Requirement**: The user or automation executing the deployment script *must* have the permissions to create Service Accounts and assign IAM bindings in the target GCP Project (e.g. `roles/iam.serviceAccountAdmin` and `roles/resourcemanager.projectIamAdmin`, or broadly `roles/owner`).
 
-5. **Volume IP ACL Updates**: The driver publishes a volume to a node by updating the volume's IP ACLs (see [Publishing Volumes to Nodes](#-publishing-volumes-to-nodes)), so your GCP Project must also be allowlisted for volume IP ACL updates. Without it, publishing fails with `FailedPrecondition` and the message `Volume Freeze and Thaw APIs are not enabled`.
+5. **Volume IP ACL Updates**: The driver publishes a volume to a node by updating the volume's IP ACLs (see [Publishing Volumes to Nodes](#-publishing-volumes-to-nodes)), so your GCP Project must also be allowlisted for the Volume Freeze and Thaw APIs, which volume IP ACL updates need. Without it, publishing fails with `FailedPrecondition` and the message `Volume Freeze and Thaw APIs are not enabled`.
 
 This integration utilizes **GKE Workload Identity** to securely authenticate against Google Cloud Filestore APIs without storing static JSON credentials in Kubernetes secrets.
 
@@ -148,9 +148,9 @@ With `--feature-volume-pools=true`, the controller advertises the `PUBLISH_UNPUB
 
 - `ControllerPublishVolume` restricts the volume's IP ACLs to the node's internal IPv4 address. A new volume gets the IP ACLs of the share it is bound to, by default a rule that exports it to all private IP ranges, and keeps them until it is first published. Anything that mounts the volume without being published loses access when the volume is first published, for example a VM outside the cluster, or a Kubernetes pod: Kubernetes never publishes these volumes, since the CSIDriver has `attachRequired: false`.
 - Publishing gives the node's entry fixed options: `READ_WRITE` (or `READ_ONLY` for a read-only publish), `NO_ROOT_SQUASH`, the `AUTH_SYS` security flavor, and no anonymous UID, anonymous GID or network. A single-node publish replaces all of the volume's entries with the node's entry, and a multi-node publish moves the node's address into an entry with these options. This is by design: options set by hand on an entry for the node's address aren't kept.
-- `ControllerUnpublishVolume` removes the node's address. Once a volume has been published, unpublishing it from its last node exports it to no client, unless its IP ACLs also list addresses that it wasn't published to, such as an entry added by hand. A volume that was never published keeps the IP ACLs it was created with, so unpublishing it changes nothing; the controller logs a warning whenever IP ranges wider than one address remain after an unpublish. For a node that is gone, that GKE created again with another address, as when it repairs a node, or whose address changed, it also removes the address that the node had before the controller saw it deleted or saw its address change, in the last day, unless another node has that address now.
+- `ControllerUnpublishVolume` removes the node's address. Once a volume has been published, unpublishing it from its last node exports it to no client, unless its IP ACLs also list addresses that it wasn't published to, such as an entry added by hand. With `--feature-volume-pool-warm=true`, emptying a volume's IP ACLs also moves it to `WARM` so the VolumePool reconciler can auto-freeze it while idle (see [WARM Volumes and Unfreezing](#-warm-volumes-and-unfreezing)). A volume that was never published keeps the IP ACLs it was created with, so unpublishing it changes nothing; the controller logs a warning whenever IP ranges wider than one address remain after an unpublish. For a node that is gone, that GKE created again with another address, as when it repairs a node, or whose address changed, it also removes the address that the node had before the controller saw it deleted or saw its address change, in the last day, unless another node has that address now.
 - With a single-node access mode, such as `SINGLE_NODE_WRITER`, a volume is published to one node at a time. As the CSI spec requires, publishing a volume that is published to another node fails with `FAILED_PRECONDITION`, naming that node: unpublish the volume from it first, as Substrate does when it suspends an actor or reverts a crashed one. If that is the volume's only other node entry and no node in the controller's node cache has its address (for example, a node that is gone left it behind), it is replaced instead: the controller then logs a warning and increments the `filestorecsi_volume_pool_publish_eviction_count` metric. Because this check reads the controller's node cache (plus a short-lived fallback index of nodes recently fetched from the API server by this controller), a live node that neither the cache nor the fallback index has seen yet (for example if the informer watch lags on an externally modified ACL) can still lose its entry. A volume with entries for two or more node addresses (counting the requesting node) is always refused with `FAILED_PRECONDITION` and must first be unpublished from the other node(s) individually (or from every node with an empty node ID). The controller exports metrics only when it runs with both `--http-endpoint` (for example `--http-endpoint=:22024`, served at `--metrics-path`, `/metrics` by default) and the `GKE_FILESTORECSI_VERSION` environment variable set. This overlay sets neither, so the warnings in the controller's logs are the only sign of a replacement.
-- Publishing fails with `FAILED_PRECONDITION` if your project isn't allowlisted for volume IP ACL updates (prerequisite 5), and with `ABORTED`, which callers can retry, while another operation, such as a backup, holds the volume.
+- Publishing fails with `FAILED_PRECONDITION` if your project isn't allowlisted for the Volume Freeze and Thaw APIs (prerequisite 5), and with `ABORTED`, which callers can retry, while another operation, such as a backup, holds the volume.
 - The controller finds a node's address in the cache of a Node informer, and gets the node from the API server when the cache can't answer: before it has synced, for a node added since, or for a node that the cache has without an address yet. It uses the `get`, `list` and `watch` permissions on nodes that its ClusterRole already grants.
 - Because the controller advertises `PUBLISH_UNPUBLISH_VOLUME`, csi-provisioner watches VolumeAttachments, so that it doesn't delete a volume that is still attached. The base ClusterRole grants it `get`, `list` and `watch` on `volumeattachments`; without them, csi-provisioner never starts, and no PVC is provisioned.
 - The CSIDriver object keeps `attachRequired: false`, so Kubernetes itself never calls these RPCs.
@@ -176,12 +176,12 @@ kubectl -n gcp-filestore-csi-driver logs deployment/gcp-filestore-csi-controller
 
 ### Rolling back to a driver without publishing
 
-An older driver doesn't add nodes to a volume's IP ACLs, so after a rollback, a volume that this driver unpublished (exported to no client) or published to one node can't be mounted from any other node. Before you resume actors on the older driver, give the volume pool's volumes a read-write rule for your nodes. The script below gives them the IP ranges in `RANGES`. By default, these are the ranges of the API's default rule for a new volume, which lets every private IP address mount the volumes; set `RANGES` to your cluster's node subnet to let only your nodes mount them.
+An older driver doesn't add nodes to a volume's IP ACLs or make `WARM` volumes `HOT`, so after a rollback, a volume that this driver unpublished (exported to no client, or moved to `WARM` with `--feature-volume-pool-warm`) or published to one node can't be mounted from any other node (or at all while `WARM`). Once any volume has been created `WARM` or unfrozen, rolling back the node plugin past this change is unsupported (roll forward instead; never roll back the node plugin while rolling back the controller, see [Upgrade order and rolling back](#upgrade-order-and-rolling-back)). Before you resume actors on an older controller without publishing, unfreeze any `COLD` volumes first (an older driver without unfreeze support cannot mount or unfreeze them), then move `WARM` volumes back to `HOT` and give the volume pool's volumes a read-write rule for your nodes. The script below restores `WARM` volumes to `HOT` with `ipAcls` via `?updateMask=state,ipAcls`, restores `ipAcls` on `HOT` and unspecified-state volumes that have a complete `mountPoint` (`ipAddress` and `mountName`) via `?updateMask=ipAcls`, and skips (with a stderr warning) any non-`WARM` volume without a complete `mountPoint` or in another state such as `COLD` or `CREATING`. By default, `RANGES` are the ranges of the API's default rule for a new volume, which lets every private IP address mount the volumes; set `RANGES` to your cluster's node subnet to let only your nodes mount them.
 
 You don't need to restart `ate-api-server` after a rollback: when the older driver answers `ControllerPublishVolume` or `ControllerUnpublishVolume` with `UNIMPLEMENTED`, Substrate v1.0 and v1.1 log a warning, stop calling them and treat the call as done.
 
 > [!WARNING]
-> Run this command only when rolling back to a driver without publishing. It overwrites any custom or read-only IP ACLs on every mountable volume in the volume pool with read-write access for the IP ranges in `RANGES`, by default every private IP address.
+> Run this command only when rolling back the controller to a driver without publishing (never roll back the node plugin past this change if any volume was created `WARM` or unfrozen; roll forward instead). It moves `WARM` volumes back to `HOT` and overwrites any custom or read-only IP ACLs on every `WARM` volume and every mountable `HOT` or unspecified-state volume in the volume pool with read-write access for the IP ranges in `RANGES`, by default every private IP address. Volumes without a complete `mountPoint` (other than `WARM`) and `COLD` or `CREATING` volumes are skipped with a warning; unfreeze `COLD` volumes first before rolling back past a driver that supports unfreezing.
 
 ```bash
 (
@@ -189,28 +189,58 @@ You don't need to restart `ate-api-server` after a rollback: when the older driv
   RANGES=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16)
   API="https://file.googleapis.com/v1beta1"
   command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
-  BODY="$(jq -cn '{ipAcls: [{ipRanges: $ARGS.positional, accessMode: "READ_WRITE", squashMode: "NO_ROOT_SQUASH", securityFlavors: ["AUTH_SYS"]}]}' --args "${RANGES[@]}")" || exit 1
+  BODY_ACL="$(jq -cn '{ipAcls: [{ipRanges: $ARGS.positional, accessMode: "READ_WRITE", squashMode: "NO_ROOT_SQUASH", securityFlavors: ["AUTH_SYS"]}]}' --args "${RANGES[@]}")" || exit 1
+  BODY_HOT="$(jq -cn '{state: "HOT", ipAcls: [{ipRanges: $ARGS.positional, accessMode: "READ_WRITE", squashMode: "NO_ROOT_SQUASH", securityFlavors: ["AUTH_SYS"]}]}' --args "${RANGES[@]}")" || exit 1
   api_curl() { printf 'header = "Authorization: Bearer %s"\n' "${TOKEN}" | curl -K - -sSf "$@"; }
   PAGE_TOKEN=""
   FAILED=0
+  SKIPPED=0
   while :; do
     TOKEN="$(gcloud auth print-access-token)" || exit 1
     CURL_ARGS=(-G)
     [ -n "${PAGE_TOKEN}" ] && CURL_ARGS+=(--data-urlencode "pageToken=${PAGE_TOKEN}")
     RESP="$(api_curl "${CURL_ARGS[@]}" "${API}/${POOL}/volumes")" || exit 1
-    VOLS="$(printf '%s' "${RESP}" | jq -r '.volumes[]? | select((.state == "HOT" or .state == "STATE_UNSPECIFIED" or (.state == null)) and ((.mountPoint.ipAddress // "") != "")) | .name')" || exit 1
-    while IFS= read -r VOL; do
+    VOLS="$(printf '%s' "${RESP}" | jq -r '.volumes[]? | "\(.state // "")|\(.mountPoint.ipAddress // "")|\(.mountPoint.mountName // "")|\(.name)"')" || exit 1
+    while IFS='|' read -r STATE MOUNT_IP MOUNT_NAME VOL; do
       [ -z "${VOL}" ] && continue
-      if api_curl -X PATCH -H "Content-Type: application/json" "${API}/${VOL}?updateMask=ipAcls" -d "${BODY}" >/dev/null; then
-        echo "Restored the IP ACLs of ${VOL}"
-      else
-        echo "FAILED to restore the IP ACLs of ${VOL}" >&2
-        FAILED=1
-      fi
+      case "${STATE}" in
+        WARM)
+          if api_curl -X PATCH -H "Content-Type: application/json" "${API}/${VOL}?updateMask=state,ipAcls" -d "${BODY_HOT}" >/dev/null; then
+            echo "Restored state=HOT and IP ACLs of ${VOL}"
+          else
+            echo "FAILED to restore state=HOT and IP ACLs of ${VOL}" >&2
+            FAILED=1
+          fi
+          ;;
+        HOT|STATE_UNSPECIFIED|"")
+          if [ -n "${MOUNT_IP}" ] && [ -n "${MOUNT_NAME}" ]; then
+            if api_curl -X PATCH -H "Content-Type: application/json" "${API}/${VOL}?updateMask=ipAcls" -d "${BODY_ACL}" >/dev/null; then
+              echo "Restored the IP ACLs of ${VOL}"
+            else
+              echo "FAILED to restore the IP ACLs of ${VOL}" >&2
+              FAILED=1
+            fi
+          else
+            echo "WARNING: skipped ${VOL} (state=${STATE:-unset}) because it has no complete mountPoint" >&2
+            SKIPPED=$((SKIPPED + 1))
+          fi
+          ;;
+        COLD)
+          echo "WARNING: skipped ${VOL} in state COLD; unfreeze COLD volumes before rolling back past unfreeze support" >&2
+          SKIPPED=$((SKIPPED + 1))
+          ;;
+        *)
+          echo "WARNING: skipped ${VOL} in state ${STATE}" >&2
+          SKIPPED=$((SKIPPED + 1))
+          ;;
+      esac
     done <<< "${VOLS}"
     PAGE_TOKEN="$(printf '%s' "${RESP}" | jq -r '.nextPageToken // empty')" || exit 1
     [ -z "${PAGE_TOKEN}" ] && break
   done
+  if [ "${SKIPPED}" -gt 0 ]; then
+    echo "WARNING: skipped ${SKIPPED} volume(s); inspect warnings above before resuming actors on an older driver" >&2
+  fi
   exit "${FAILED}"
 )
 ```
@@ -228,6 +258,63 @@ An IP ACL entry doesn't record which node it belongs to, so an entry stays after
 Until the volume is published again, whatever machine has that address can mount the volume. If a node in the controller's node cache has it, a single-node publish to another node fails with `FAILED_PRECONDITION` naming that node; if it is the sole other node entry and no cached node has it, the publish replaces the entry (if two or more node entries exist, unpublish the other node(s) individually or unpublish from every node with an empty node ID first). When an unpublish can't find the node's address, or the node ID isn't a valid node name, the controller leaves the IP ACLs unchanged, logs a warning that names the node, and increments the `filestorecsi_volume_pool_unpublish_unknown_node_count` metric.
 
 The unpublish then returns `OK` although the entry stays, which deviates from the CSI spec: the spec has a plugin return `OK` for a node that it can't find when the volume can safely be regarded as unpublished from that node. The controller does so because it can't tell which entry belonged to the node, and failing the call would keep the orchestrator from finishing the unpublish of a node that no longer exists. The warning, the metric, and the replacement of a sole stale entry when the volume is next published mitigate this.
+
+---
+
+## 🧊 WARM Volumes and Unfreezing
+
+An idle `WARM` VolumePool volume can be automatically frozen by the VolumePool reconciler: it becomes `COLD`, its data moves to cold storage, and its share in the VolumePool is freed for other volumes. Publishing the volume again unfreezes it onto another share. The controller flag `--feature-volume-pool-warm=true`, which takes effect only with `--feature-volume-pools=true`, makes `ControllerUnpublishVolume` move idle volumes to `WARM` when their last IP ACL entry is removed (or when their IP ACLs are already empty) and lets `CreateVolume` return volumes without a mount point (`WARM` and `COLD` volumes, below). Publishing unfreezes a `COLD` volume, and makes a `WARM` one `HOT`, whatever the flag's value.
+
+`controller_patch.yaml` doesn't set `--feature-volume-pool-warm` yet: the driver image that this overlay pins predates the flag, and the driver exits at startup on a flag that it doesn't know. Turn the flag on only after a driver image that has it runs on every node, in a change of its own after the one that bumps the image, not in the same change (see [Upgrade order and rolling back](#upgrade-order-and-rolling-back)). Until then, to test `WARM` transitions and auto-freeze, add `--feature-volume-pool-warm=true` to the `gcp-filestore-driver` args in `controller_patch.yaml`, together with a driver image that has the flag, on a cluster whose nodes all run that image.
+
+- **Moving idle volumes to `WARM`:** with `--feature-volume-pool-warm=true`, when `ControllerUnpublishVolume` removes the last IP ACL entry of a serving-state (`HOT` or unspecified-state) VolumePool volume (or finds one whose IP ACLs are already empty), it updates the volume's state to `WARM` with empty IP ACLs instead of leaving it `HOT` with empty IP ACLs. Once `WARM`, the VolumePool reconciler can auto-freeze the volume after its idle period.
+  - Unpublishing a volume that is already `WARM` or `COLD` returns `OK` without issuing a PATCH to the Filestore API (only a GET to check state), so repeated unpublishes never reset an already-`WARM` volume's idle timer.
+  - If another node's IP ACL or a wider IP range (such as the default private-network rule on a volume that was never published) remains after unpublishing a specific node, the volume stays `HOT` (only its IP ACLs are updated if changed). Unpublishing a serving-state volume with an empty node ID removes every entry and moves the volume to `WARM`.
+  - A volume deleted out of band while moving to `WARM` counts as unpublished (`OK`); a volume held by another operation gives `ABORTED` so the caller retries. If the API permanently rejects moving a volume to `WARM` (non-busy, non-allowlist `FAILED_PRECONDITION` or `INVALID_ARGUMENT`, for example on an unspecified-state volume), an already-empty volume succeeds with a warning and a non-empty volume falls back to clearing its IP ACLs only.
+- **WARM and COLD volumes on create:** in a VolumePool whose shares allow no clients (deny-all shares), a new volume is `WARM` and has no mount point. With `--feature-volume-pool-warm=true`, `CreateVolume` returns such a volume, and an existing `WARM` or `COLD` volume, without a mount point: the volume ID ends in `?ip=`, and the volume context has no `ip` or `volume`. Without the flag, `CreateVolume` deletes a volume that it created `WARM` and fails with `ABORTED`, and fails with `FAILED_PRECONDITION` for an existing `WARM` or `COLD` volume.
+- **Unfreezing and making `WARM` volumes `HOT`:** whatever the value of `--feature-volume-pool-warm`, `ControllerPublishVolume` makes a `WARM` volume `HOT` and unfreezes a `COLD` volume, exported to the node only. Unfreezing is an asynchronous operation that can take tens of seconds; it waits for the unfreeze operation and restores the volume onto another share of its VolumePool, so its IP address and share name change.
+  - The Filestore API reports a frozen volume `COLD` at once, but goes on backing it up for some time, longer for larger volumes. Until that ends, it refuses to unfreeze or delete the volume, and the driver returns `ABORTED`: a resume soon after a freeze waits until the backup ends.
+  - If the caller's deadline passes (`DEADLINE_EXCEEDED`) or the caller cancels (`CANCELED`) while the unfreeze runs, the unfreeze goes on. Until the unfreeze request, the wait for it and the final read of the volume end, or until the driver stops waiting early (see the known limitations below), every call for the volume that takes its lock (create, publish, unpublish, delete) fails with `ABORTED`. A publish after that returns the new mount point. If the caller's context has already ended before the unfreeze starts, the driver returns `DEADLINE_EXCEEDED` or `CANCELED` immediately without starting an unfreeze.
+  - If the unfreeze operation fails with the reason `insufficient_pool_capacity` (the VolumePool has no free share), the call fails with `RESOURCE_EXHAUSTED`; a refusal of the unfreeze request itself keeps the API's code. This follows the error that the API is expected to return, and isn't verified yet.
+  - Moving a volume between `HOT` and `WARM`, and unfreezing a `COLD` volume, need the allowlisting of prerequisite 5; without it, they fail with `FAILED_PRECONDITION` and the message `Volume Freeze and Thaw APIs are not enabled`.
+- **Mount point:** every `ControllerPublishVolume` of a VolumePool volume returns the volume's current IP address and share name in the publish context, as `ip` and `volume`, and `NodeStageVolume` mounts them instead of the ones in the volume context, which a volume created `WARM` doesn't have, and which are stale for a volume that was unfrozen. A CSI orchestrator such as Substrate passes the publish context on to the node. A publish context with only one of the two keys fails with `INVALID_ARGUMENT`, and both `PublishContext` and `VolumeContext` now validate that `ip` is a global-unicast IPv4 address and `volume` is a clean share name (otherwise `INVALID_ARGUMENT`). If the staging path is still mounted from another source (including a corrupted stale mount reporting `ESTALE`/`EACCES`), as after an unstage that failed before an unfreeze moved the volume, `NodeStageVolume` fails with `ALREADY_EXISTS`: unstage the volume, then stage it again. If a corrupted staging mount still points at the same source, it fails closed with `INTERNAL`. `NodeStageVolume` skips the `/proc/mounts` source check when mounting from the volume context (as Kubernetes does); with a publish context, a mount table that can't be read, or that doesn't list the path, fails with `INTERNAL`.
+- **Deleting a busy volume:** while another operation, such as the backup after a freeze, holds a volume, `DeleteVolume` fails with `ABORTED`, with or without the flag: retry later.
+- **Kubernetes:** Kubernetes can't use `WARM` or `COLD` volumes. It never publishes VolumePool volumes, since the CSIDriver has `attachRequired: false`, so nothing makes them `HOT`, and a pod can't mount them. The `volumepool` overlay, which Kubernetes uses, doesn't set `--feature-volume-pool-warm`, so `CreateVolume` and `ControllerUnpublishVolume` behave there as without the flag. `--feature-volume-pool-warm` is for COs that publish volumes, such as Substrate.
+- **Turning `--feature-volume-pool-warm` off:** remove `--feature-volume-pool-warm`, or set it to `false`, without rolling the driver back. `CreateVolume` then behaves as without the flag, and `ControllerUnpublishVolume` leaves volumes `HOT` with empty IP ACLs instead of moving them to `WARM`. Publishing still unfreezes the volumes that are `COLD`, and makes `WARM` volumes `HOT`.
+
+### Upgrade order and rolling back
+
+A node plugin without this change ignores the publish context and mounts a VolumePool volume from its volume context. For a volume created `WARM`, that context has no mount point, and the mount fails. For a volume that was unfrozen at least once, it names the share that the volume had before: the mount fails if that share is free or its IP ACLs leave the node out, but it succeeds, and reaches another volume's data, if the VolumePool has since put another volume on that share whose IP ACLs let the node in, such as a new volume, which by default is exported to all private IP ranges until it is first published. This happens whenever a controller with this change publishes to a node that runs an older node plugin: during an upgrade, before every node runs the new node plugin, and after a rollback of the node plugin alone. The controller unfreezes `COLD` volumes whatever the value of `--feature-volume-pool-warm`. So:
+
+- When you upgrade from a driver without this change, update the node plugin on every node before the controller. This overlay's `images` entry sets the image of both, and `deploy.sh` and `kubectl apply -k` apply them together, so split the upgrade:
+  1. Set the new image on the node DaemonSet's two driver containers only, and wait until its rollout has finished on every node:
+
+     ```bash
+     IMAGE=gcr.io/gke-release/gcp-filestore-csi-driver@sha256:<NEW_DIGEST>
+     kubectl -n gcp-filestore-csi-driver set image daemonset/gcp-filestore-csi-node \
+         gcp-filestore-driver="${IMAGE}" nfs-services="${IMAGE}"
+     kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node
+     ```
+
+  2. Set the new digest in `kustomization.yaml`, and apply the overlay the way you deployed it, with `deploy.sh` or `kubectl apply -k deploy/kubernetes/overlays/substrate/`. That updates the controller; the DaemonSet already has the new image.
+
+  A joint upgrade is safe only while no VolumePool volume is `COLD` or was created `WARM`, as on the first upgrade to this version with `--feature-volume-pool-warm` off and no volume frozen outside the driver. Once every node runs a node plugin with this change, later upgrades can update both together. Never roll the node plugin back past this change while the controller keeps it.
+- Turn `--feature-volume-pool-warm` on only after a driver image with this change runs on every node, in a change of its own after the image bump.
+- If any volume created `WARM` or unfrozen exists, rolling back the node plugin past this change is unsupported: roll forward instead (never roll back the node plugin while rolling back the controller). To find such volumes, look for a volume ID that ends in `?ip=`, and for a volume context whose `ip` and `volume` differ from the volume's current `mountPoint` in the Filestore API.
+
+### Known limitations
+
+- **The lock that holds other calls off during an unfreeze can go early:** the controller holds that lock in its process, and it goes while the Filestore API still unfreezes the volume when:
+  - the controller restarts;
+  - the wait for the unfreeze times out after 5 minutes (each individual poll HTTP request is also bounded to 30 seconds and retried), also if polls of the unfreeze operation keep failing until then in a way that the driver polls through, which is any way but the HTTP `4xx` answers of the next two items: for example an HTTP `5xx`, `408`, `429` or `409 ABORTED` answer, a per-poll timeout, a request that fails in transport, including a failure to fetch a token, or an answer that is cut short or can't be read;
+  - a poll doesn't find the operation (HTTP `404`);
+  - a poll gets an HTTP `4xx` answer other than `404`, `408`, `429` and `409 ABORTED`, such as `400`, `401` or `403`;
+  - the driver's bound on the unfreeze ends: 6 minutes from before the unfreeze request (the 5-minute wait plus a minute for the requests around it), so if the unfreeze request takes more than a minute, this comes before the wait has run 5 minutes;
+  - the answer to the unfreeze request is lost in transport, can't be read, names no operation, or is an HTTP `5xx` error, such as a `504` after the backend accepted the request;
+  - a panic occurs inside the unfreeze goroutine (the goroutine recovers the panic, logs the stack trace, releases the lock, and returns `INTERNAL`).
+
+  In that window, the API is expected to refuse a second unfreeze while one runs, so a publish gets `ABORTED` until the unfreeze ends, but an unpublish, which is expected to see the volume `COLD`, returns success without a change. When the unfreeze ends, the volume is `HOT` and exported to the node that it was being published to. To clear that export, unpublish the volume again (or unpublish it with an empty node ID).
+- A volume that is being unfrozen reads `COLD` in the Filestore API until near completion (switched to `HOT` shortly before the operation finished in pre-production API testing).
 
 ---
 

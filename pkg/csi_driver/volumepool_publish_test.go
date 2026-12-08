@@ -22,8 +22,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -148,10 +150,12 @@ func (unavailableNodeIPs) NodeWithIP(string) (string, error) {
 }
 
 // publishTestService wraps volumePoolTestService to count, and optionally
-// override, IP ACL updates.
+// override, IP ACL updates, state changes and unfreezes.
 type publishTestService struct {
 	*volumePoolTestService
 	updateIpAcls func(ctx context.Context, name string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error)
+	updateState  func(ctx context.Context, name, state string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error)
+	unfreeze     func(ctx context.Context, name string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error)
 }
 
 func (s *publishTestService) UpdateVolumePoolVolumeIpAcls(ctx context.Context, name string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
@@ -160,6 +164,59 @@ func (s *publishTestService) UpdateVolumePoolVolumeIpAcls(ctx context.Context, n
 		return s.updateIpAcls(ctx, name, acls)
 	}
 	return s.volumePoolTestService.UpdateVolumePoolVolumeIpAcls(ctx, name, acls)
+}
+
+func (s *publishTestService) UpdateVolumePoolVolumeState(ctx context.Context, name, state string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+	s.count("UpdateVolumePoolVolumeState")
+	if s.updateState != nil {
+		return s.updateState(ctx, name, state, acls)
+	}
+	return s.volumePoolTestService.UpdateVolumePoolVolumeState(ctx, name, state, acls)
+}
+
+func (s *publishTestService) UnfreezeVolumePoolVolume(ctx context.Context, name string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+	s.count("UnfreezeVolumePoolVolume")
+	if s.unfreeze != nil {
+		return s.unfreeze(ctx, name, acls)
+	}
+	return s.volumePoolTestService.UnfreezeVolumePoolVolume(ctx, name, acls)
+}
+
+// callCount returns how often the file service was called with call, under
+// the lock, for tests in which other goroutines call it.
+func (s *volumePoolTestService) callCount(call string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[call]
+}
+
+// newWarmTestController returns newPublishTestController's controller, with
+// --feature-volume-pool-warm.
+func newWarmTestController(t *testing.T) (*controllerServer, *publishTestService) {
+	t.Helper()
+	cs, fs := newPublishTestController(t)
+	cs.config.features.FeatureVolumePools.WarmEnabled = true
+	return cs, fs
+}
+
+// setTestVolumeState puts testPublishVolumeName in state in the fake: COLD and
+// WARM clear its mount point and IP ACLs.
+func setTestVolumeState(t *testing.T, fs *publishTestService, state string) {
+	t.Helper()
+	if _, err := fs.Service.UpdateVolumePoolVolumeState(context.Background(), testPublishVolumeName, state, nil); err != nil {
+		t.Fatalf("failed to make the test volume %s: %v", state, err)
+	}
+}
+
+// testVolumeMountPoint returns the mount point of testPublishVolumeName in the
+// fake, as a publish context.
+func testVolumeMountPoint(t *testing.T, fs *publishTestService) map[string]string {
+	t.Helper()
+	vol, err := fs.Service.GetVolumePoolVolume(context.Background(), testPublishVolumeName)
+	if err != nil {
+		t.Fatalf("failed to get volume: %v", err)
+	}
+	return map[string]string{attrIP: vol.IpAddress, attrVolume: vol.MountName}
 }
 
 // volumeWithIpAcls returns a getVolume override that reports every volume in
@@ -312,13 +369,19 @@ func TestControllerPublishVolume_VolumePool(t *testing.T) {
 		// initialAcls replaces the IP ACLs of the new volume, which allow all
 		// private IPv4 ranges, if it is set.
 		initialAcls []file.VolumePoolNfsExportOptions
-		setup       func(cs *controllerServer, fs *publishTestService)
-		req         *csi.ControllerPublishVolumeRequest
-		wantCode    codes.Code
+		// state, if set, is the state that the volume is put in, after its
+		// IP ACLs.
+		state    string
+		setup    func(cs *controllerServer, fs *publishTestService)
+		req      *csi.ControllerPublishVolumeRequest
+		wantCode codes.Code
 		// For requests that reach the volume: its IP ACLs afterwards, and how
-		// many times they were updated.
-		wantAcls    []file.VolumePoolNfsExportOptions
-		wantUpdates int
+		// many times they were updated, the volume's state changed, and the
+		// volume was unfrozen.
+		wantAcls         []file.VolumePoolNfsExportOptions
+		wantUpdates      int
+		wantStateChanges int
+		wantUnfreezes    int
 	}{
 		{
 			name:        "exports a new volume to the node only",
@@ -586,12 +649,49 @@ func TestControllerPublishVolume_VolumePool(t *testing.T) {
 			wantCode: codes.NotFound,
 		},
 		{
-			name: "COLD volume",
+			// Behavior change: a COLD volume used to give FailedPrecondition.
+			name:          "unfreezes a COLD volume for the node only",
+			state:         file.VolumePoolVolumeStateCold,
+			req:           publishRequest("node-a", snw),
+			wantAcls:      []file.VolumePoolNfsExportOptions{rw(ipA)},
+			wantUnfreezes: 1,
+		},
+		{
+			name:  "unfreezes a COLD volume read-only",
+			state: file.VolumePoolVolumeStateCold,
+			req: func() *csi.ControllerPublishVolumeRequest {
+				req := publishRequest("node-a", snw)
+				req.Readonly = true
+				return req
+			}(),
+			wantAcls:      []file.VolumePoolNfsExportOptions{ro(ipA)},
+			wantUnfreezes: 1,
+		},
+		{
+			// For example, the API still backs up the volume after the
+			// freeze that reported it COLD.
+			name:  "COLD volume held by another operation",
+			state: file.VolumePoolVolumeStateCold,
 			setup: func(_ *controllerServer, fs *publishTestService) {
-				fs.getVolume = volumeInState(file.VolumePoolVolumeStateCold)
+				fs.unfreeze = func(context.Context, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", `volume "src-vol" has an ongoing operation`)
+				}
 			},
-			req:      publishRequest("node-a", snw),
-			wantCode: codes.FailedPrecondition,
+			req:           publishRequest("node-a", snw),
+			wantCode:      codes.Aborted,
+			wantUnfreezes: 1,
+		},
+		{
+			// Retrying doesn't help until the project is allowed to use the
+			// freeze and thaw calls.
+			name:  "unfreezing not enabled for the project",
+			state: file.VolumePoolVolumeStateCold,
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.unfreeze = ipAclUpdatesDisabled
+			},
+			req:           publishRequest("node-a", snw),
+			wantCode:      codes.FailedPrecondition,
+			wantUnfreezes: 1,
 		},
 		{
 			name: "volume still being created",
@@ -602,12 +702,49 @@ func TestControllerPublishVolume_VolumePool(t *testing.T) {
 			wantCode: codes.Aborted,
 		},
 		{
-			name: "WARM volume",
+			// Behavior change: a WARM volume used to give FailedPrecondition.
+			name:             "makes a WARM volume HOT for the node only",
+			state:            file.VolumePoolVolumeStateWarm,
+			req:              publishRequest("node-a", snw),
+			wantAcls:         []file.VolumePoolNfsExportOptions{rw(ipA)},
+			wantStateChanges: 1,
+		},
+		{
+			name:  "WARM volume held by another operation",
+			state: file.VolumePoolVolumeStateWarm,
 			setup: func(_ *controllerServer, fs *publishTestService) {
-				fs.getVolume = volumeInState(file.VolumePoolVolumeStateWarm)
+				fs.updateState = func(context.Context, string, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", `volume "src-vol" cannot be updated: another operation is in progress on it`)
+				}
 			},
-			req:      publishRequest("node-a", snw),
-			wantCode: codes.FailedPrecondition,
+			req:              publishRequest("node-a", snw),
+			wantCode:         codes.Aborted,
+			wantStateChanges: 1,
+		},
+		{
+			name:  "making a WARM volume HOT not enabled for the project",
+			state: file.VolumePoolVolumeStateWarm,
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = func(ctx context.Context, name, _ string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return ipAclUpdatesDisabled(ctx, name, acls)
+				}
+			},
+			req:              publishRequest("node-a", snw),
+			wantCode:         codes.FailedPrecondition,
+			wantStateChanges: 1,
+		},
+		{
+			// The node's entry is the plan for a WARM volume too, so a
+			// read-only publish makes it HOT read-only.
+			name:  "makes a WARM volume HOT read-only",
+			state: file.VolumePoolVolumeStateWarm,
+			req: func() *csi.ControllerPublishVolumeRequest {
+				req := publishRequest("node-a", mnmw)
+				req.Readonly = true
+				return req
+			}(),
+			wantAcls:         []file.VolumePoolNfsExportOptions{ro(ipA)},
+			wantStateChanges: 1,
 		},
 		{
 			name: "HOT volume without a mount point",
@@ -726,6 +863,9 @@ func TestControllerPublishVolume_VolumePool(t *testing.T) {
 			if tc.initialAcls != nil {
 				setTestVolumeIpAcls(t, fs, tc.initialAcls)
 			}
+			if tc.state != "" {
+				setTestVolumeState(t, fs, tc.state)
+			}
 			if tc.setup != nil {
 				tc.setup(cs, fs)
 			}
@@ -733,11 +873,21 @@ func TestControllerPublishVolume_VolumePool(t *testing.T) {
 
 			resp, err := cs.ControllerPublishVolume(ctx, tc.req)
 			expectCode(t, err, tc.wantCode)
-			if err == nil && len(resp.GetPublishContext()) != 0 {
-				t.Errorf("PublishContext = %v, want none", resp.GetPublishContext())
+			// Every publish returns the volume's current mount point, which
+			// changes when the volume is unfrozen or made HOT.
+			if err == nil {
+				if diff := cmp.Diff(testVolumeMountPoint(t, fs), resp.GetPublishContext()); diff != "" {
+					t.Errorf("PublishContext mismatch (-want +got):\n%s", diff)
+				}
 			}
 			if got := fs.calls["UpdateVolumePoolVolumeIpAcls"]; got != tc.wantUpdates {
 				t.Errorf("IP ACLs updated %d times, want %d", got, tc.wantUpdates)
+			}
+			if got := fs.calls["UpdateVolumePoolVolumeState"]; got != tc.wantStateChanges {
+				t.Errorf("state changed %d times, want %d", got, tc.wantStateChanges)
+			}
+			if got := fs.calls["UnfreezeVolumePoolVolume"]; got != tc.wantUnfreezes {
+				t.Errorf("volume unfrozen %d times, want %d", got, tc.wantUnfreezes)
 			}
 			after := testVolumeIpAcls(t, fs)
 			if err != nil {
@@ -808,6 +958,13 @@ func TestControllerUnpublishVolume_VolumePool(t *testing.T) {
 			nodeID:      "node-a",
 			wantAcls:    nil,
 			wantUpdates: 1,
+		},
+		{
+			name:        "already empty HOT volume stays HOT with warm flag off",
+			initialAcls: []file.VolumePoolNfsExportOptions{},
+			nodeID:      "node-a",
+			wantAcls:    []file.VolumePoolNfsExportOptions{},
+			wantUpdates: 0,
 		},
 		{
 			name:        "keeps the other nodes",
@@ -1033,6 +1190,9 @@ func TestControllerUnpublishVolume_VolumePool(t *testing.T) {
 			expectCode(t, err, tc.wantCode)
 			if got := fs.calls["UpdateVolumePoolVolumeIpAcls"]; got != tc.wantUpdates {
 				t.Errorf("IP ACLs updated %d times, want %d", got, tc.wantUpdates)
+			}
+			if got := fs.calls["UpdateVolumePoolVolumeState"]; got != 0 {
+				t.Errorf("state changed %d times with warm flag off, want 0", got)
 			}
 			after := testVolumeIpAcls(t, fs)
 			switch {
@@ -1442,9 +1602,10 @@ func TestIsVolumePoolVolumeBusy(t *testing.T) {
 	}
 }
 
-// TestIsVolumePoolIpAclUpdateDisabled checks that only the API's answer for a
-// project that may not update IP ACLs gets the allowlisting hint.
-func TestIsVolumePoolIpAclUpdateDisabled(t *testing.T) {
+// TestIsVolumePoolFreezeThawDisabled checks that only the API's answer for a
+// project that may not use the freeze and thaw calls, which IP ACL updates
+// also need, gets the allowlisting hint.
+func TestIsVolumePoolFreezeThawDisabled(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -1458,8 +1619,8 @@ func TestIsVolumePoolIpAclUpdateDisabled(t *testing.T) {
 		{name: "no error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := isVolumePoolIpAclUpdateDisabled(tc.err); got != tc.want {
-				t.Errorf("isVolumePoolIpAclUpdateDisabled(%v) = %v, want %v", tc.err, got, tc.want)
+			if got := isVolumePoolFreezeThawDisabled(tc.err); got != tc.want {
+				t.Errorf("isVolumePoolFreezeThawDisabled(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
@@ -1977,6 +2138,451 @@ func TestControllerUnpublishVolume_WarnsAboutWideRanges(t *testing.T) {
 	}
 }
 
+// TestControllerPublishVolume_PublishContext checks that a publish of a volume
+// pool volume returns, as its publish context, exactly the keys ip and volume,
+// with the volume's current mount point: on the HOT path with and without an
+// IP ACL update, after a WARM volume is made HOT, and after a COLD volume is
+// unfrozen onto another share.
+func TestControllerPublishVolume_PublishContext(t *testing.T) {
+	ctx := context.Background()
+	snw := csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
+	// created is the mount point that CreateVolume returned for the volume.
+	created := map[string]string{attrIP: "10.1.1.1", attrVolume: "vol_src-vol"}
+	moved := map[string]string{attrIP: "10.1.1.7", attrVolume: "vol_moved"}
+	for _, tc := range []struct {
+		name        string
+		initialAcls []file.VolumePoolNfsExportOptions
+		state       string
+		setup       func(fs *publishTestService)
+		// want is the publish context; nil: the volume's mount point in the
+		// fake after the publish, which differs from created.
+		want             map[string]string
+		wantUpdates      int
+		wantStateChanges int
+		wantUnfreezes    int
+	}{
+		{name: "HOT volume already published to the node", initialAcls: []file.VolumePoolNfsExportOptions{rw(ipA)}, want: created},
+		{name: "HOT volume whose IP ACLs are updated", want: created, wantUpdates: 1},
+		{
+			// The mount point comes from the volume's current state, the
+			// update's response, never from the request.
+			name: "HOT volume whose update returns another mount point",
+			setup: func(fs *publishTestService) {
+				fs.updateIpAcls = func(ctx context.Context, name string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					vol, err := fs.volumePoolTestService.UpdateVolumePoolVolumeIpAcls(ctx, name, acls)
+					if err != nil {
+						return nil, err
+					}
+					vol.IpAddress, vol.MountName = moved[attrIP], moved[attrVolume]
+					return vol, nil
+				}
+			},
+			want:        moved,
+			wantUpdates: 1,
+		},
+		{
+			// An IP ACL update doesn't move the volume, so the GET's mount
+			// point still applies.
+			name: "HOT volume whose update returns no mount point",
+			setup: func(fs *publishTestService) {
+				fs.updateIpAcls = func(ctx context.Context, name string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					vol, err := fs.volumePoolTestService.UpdateVolumePoolVolumeIpAcls(ctx, name, acls)
+					if err != nil {
+						return nil, err
+					}
+					vol.IpAddress, vol.MountName = "", ""
+					return vol, nil
+				}
+			},
+			want:        created,
+			wantUpdates: 1,
+		},
+		{name: "WARM volume made HOT", state: file.VolumePoolVolumeStateWarm, wantStateChanges: 1},
+		{name: "COLD volume unfrozen", state: file.VolumePoolVolumeStateCold, wantUnfreezes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs, fs := newPublishTestController(t)
+			if tc.initialAcls != nil {
+				setTestVolumeIpAcls(t, fs, tc.initialAcls)
+			}
+			if tc.state != "" {
+				setTestVolumeState(t, fs, tc.state)
+			}
+			if tc.setup != nil {
+				tc.setup(fs)
+			}
+
+			resp, err := cs.ControllerPublishVolume(ctx, publishRequest("node-a", snw))
+			if err != nil {
+				t.Fatalf("ControllerPublishVolume() error = %v", err)
+			}
+			want := tc.want
+			if want == nil {
+				want = testVolumeMountPoint(t, fs)
+				if maps.Equal(want, created) {
+					t.Errorf("the volume's mount point is still %v, want a new one", want)
+				}
+			}
+			if diff := cmp.Diff(want, resp.GetPublishContext()); diff != "" {
+				t.Errorf("PublishContext mismatch (-want +got):\n%s", diff)
+			}
+			for call, want := range map[string]int{
+				"UpdateVolumePoolVolumeIpAcls": tc.wantUpdates,
+				"UpdateVolumePoolVolumeState":  tc.wantStateChanges,
+				"UnfreezeVolumePoolVolume":     tc.wantUnfreezes,
+			} {
+				if got := fs.calls[call]; got != want {
+					t.Errorf("%s called %d times, want %d", call, got, want)
+				}
+			}
+		})
+	}
+
+	// A publish after an unfreeze, as when the CO retries, returns the new
+	// mount point without another call that changes the volume.
+	t.Run("publishing again after an unfreeze", func(t *testing.T) {
+		cs, fs := newPublishTestController(t)
+		setTestVolumeState(t, fs, file.VolumePoolVolumeStateCold)
+		first, err := cs.ControllerPublishVolume(ctx, publishRequest("node-a", snw))
+		if err != nil {
+			t.Fatalf("ControllerPublishVolume() error = %v", err)
+		}
+		second, err := cs.ControllerPublishVolume(ctx, publishRequest("node-a", snw))
+		if err != nil {
+			t.Fatalf("repeated ControllerPublishVolume() error = %v", err)
+		}
+		if diff := cmp.Diff(first.GetPublishContext(), second.GetPublishContext()); diff != "" {
+			t.Errorf("repeated publish's PublishContext mismatch (-first +repeated):\n%s", diff)
+		}
+		if n := fs.calls["UnfreezeVolumePoolVolume"] + fs.calls["UpdateVolumePoolVolumeState"] + fs.calls["UpdateVolumePoolVolumeIpAcls"]; n != 1 {
+			t.Errorf("the publishes changed the volume %d times, want 1", n)
+		}
+	})
+}
+
+// TestControllerPublishVolume_StateChangeResponse checks that a publish that
+// makes a WARM volume HOT, or unfreezes a COLD one, fails with Internal unless
+// the API's response is the volume, HOT, with the requested IP ACLs: the node
+// must not get a mount point that the API didn't confirm. Such a response
+// without a mount point gives Aborted, so that the CO retries, and the retry
+// reads the mount point.
+func TestControllerPublishVolume_StateChangeResponse(t *testing.T) {
+	ctx := context.Background()
+	hot := func(name string) *file.PoolVolume {
+		return &file.PoolVolume{Name: name, IpAddress: "10.1.2.9", MountName: "share_9", State: file.VolumePoolVolumeStateHot, IpAcls: []file.VolumePoolNfsExportOptions{rw(ipA)}}
+	}
+	for _, tc := range []struct {
+		name     string
+		response func(name string) *file.PoolVolume
+		wantCode codes.Code
+	}{
+		{name: "HOT with the node's entry and a mount point", response: hot, wantCode: codes.OK},
+		{name: "project number in the name", response: func(string) *file.PoolVolume {
+			return hot("projects/123456789/locations/us-central1/volumePools/my-pool/volumes/src-vol")
+		}, wantCode: codes.OK},
+		{name: "no volume", response: func(string) *file.PoolVolume { return nil }, wantCode: codes.Internal},
+		{name: "another volume", response: func(string) *file.PoolVolume { return hot(testPublishPool + "/volumes/other-vol") }, wantCode: codes.Internal},
+		{name: "no mount point", response: func(name string) *file.PoolVolume {
+			vol := hot(name)
+			vol.IpAddress, vol.MountName = "", ""
+			return vol
+		}, wantCode: codes.Aborted},
+		{name: "an IP address without a mount name", response: func(name string) *file.PoolVolume {
+			vol := hot(name)
+			vol.MountName = ""
+			return vol
+		}, wantCode: codes.Aborted},
+		{name: "a mount name without an IP address", response: func(name string) *file.PoolVolume {
+			vol := hot(name)
+			vol.IpAddress = ""
+			return vol
+		}, wantCode: codes.Aborted},
+		{name: "no mount point and the default IP ACLs", response: func(name string) *file.PoolVolume {
+			vol := hot(name)
+			vol.IpAddress, vol.MountName, vol.IpAcls = "", "", newVolumeIpAcls()
+			return vol
+		}, wantCode: codes.Internal},
+		{name: "no mount point and still WARM", response: func(name string) *file.PoolVolume {
+			vol := hot(name)
+			vol.IpAddress, vol.MountName, vol.State = "", "", file.VolumePoolVolumeStateWarm
+			return vol
+		}, wantCode: codes.Internal},
+		{name: "still WARM", response: func(name string) *file.PoolVolume {
+			vol := hot(name)
+			vol.State = file.VolumePoolVolumeStateWarm
+			return vol
+		}, wantCode: codes.Internal},
+		{name: "unspecified state", response: func(name string) *file.PoolVolume {
+			vol := hot(name)
+			vol.State = file.VolumePoolVolumeStateUnspecified
+			return vol
+		}, wantCode: codes.Internal},
+		{name: "the default IP ACLs instead of the node's entry", response: func(name string) *file.PoolVolume {
+			vol := hot(name)
+			vol.IpAcls = newVolumeIpAcls()
+			return vol
+		}, wantCode: codes.Internal},
+	} {
+		for _, from := range []string{file.VolumePoolVolumeStateWarm, file.VolumePoolVolumeStateCold} {
+			t.Run(from+"/"+tc.name, func(t *testing.T) {
+				cs, fs := newPublishTestController(t)
+				setTestVolumeState(t, fs, from)
+				fs.updateState = func(_ context.Context, name, _ string, _ []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return tc.response(name), nil
+				}
+				fs.unfreeze = func(_ context.Context, name string, _ []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return tc.response(name), nil
+				}
+				resp, err := cs.ControllerPublishVolume(ctx, publishRequest("node-a", csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER))
+				expectCode(t, err, tc.wantCode)
+				if err == nil {
+					if diff := cmp.Diff(map[string]string{attrIP: "10.1.2.9", attrVolume: "share_9"}, resp.GetPublishContext()); diff != "" {
+						t.Errorf("PublishContext mismatch (-want +got):\n%s", diff)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestControllerPublishVolume_IpAclUpdateResponseState checks the states that
+// the response of the IP ACL update of a HOT volume may report: HOT,
+// unspecified or no state publish the volume, with its mount point, while a
+// state without a mount point, such as WARM or COLD, gives Internal, since the
+// node must not get a mount point that the API doesn't serve.
+func TestControllerPublishVolume_IpAclUpdateResponseState(t *testing.T) {
+	for _, tc := range []struct {
+		state    string
+		wantCode codes.Code
+	}{
+		{state: file.VolumePoolVolumeStateHot, wantCode: codes.OK},
+		{state: file.VolumePoolVolumeStateUnspecified, wantCode: codes.OK},
+		{state: "", wantCode: codes.OK},
+		{state: file.VolumePoolVolumeStateWarm, wantCode: codes.Internal},
+		{state: file.VolumePoolVolumeStateCold, wantCode: codes.Internal},
+		{state: file.VolumePoolVolumeStateCreating, wantCode: codes.Internal},
+	} {
+		t.Run(fmt.Sprintf("response state %q", tc.state), func(t *testing.T) {
+			cs, fs := newPublishTestController(t)
+			fs.updateIpAcls = func(ctx context.Context, name string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+				vol, err := fs.volumePoolTestService.UpdateVolumePoolVolumeIpAcls(ctx, name, acls)
+				if err != nil {
+					return nil, err
+				}
+				vol.State = tc.state
+				return vol, nil
+			}
+			resp, err := cs.ControllerPublishVolume(context.Background(), publishRequest("node-a", csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER))
+			expectCode(t, err, tc.wantCode)
+			if got := fs.calls["UpdateVolumePoolVolumeIpAcls"]; got != 1 {
+				t.Errorf("IP ACLs updated %d times, want 1", got)
+			}
+			if err == nil {
+				if diff := cmp.Diff(testVolumeMountPoint(t, fs), resp.GetPublishContext()); diff != "" {
+					t.Errorf("PublishContext mismatch (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+
+	// If an eviction update returns a non-serving state, return Internal
+	// without recording an eviction metric.
+	t.Run("non-serving response state does not increment eviction metric", func(t *testing.T) {
+		cs, fs := newPublishTestController(t)
+		mm := metrics.NewMetricsManager()
+		mm.RegisterVolumePoolPublishEvictionCountMetric()
+		cs.config.metricsManager = mm
+		startEvictions := counterValue(t, mm, "filestorecsi_volume_pool_publish_eviction_count")
+		setTestVolumeIpAcls(t, fs, []file.VolumePoolNfsExportOptions{rw(ipD)})
+		fs.updateIpAcls = func(ctx context.Context, name string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+			vol, err := fs.volumePoolTestService.UpdateVolumePoolVolumeIpAcls(ctx, name, acls)
+			if err != nil {
+				return nil, err
+			}
+			vol.State = file.VolumePoolVolumeStateWarm
+			return vol, nil
+		}
+		_, err := cs.ControllerPublishVolume(context.Background(), publishRequest("node-a", csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER))
+		expectCode(t, err, codes.Internal)
+		if got := counterValue(t, mm, "filestorecsi_volume_pool_publish_eviction_count") - startEvictions; got != 0 {
+			t.Errorf("eviction metric incremented by %v on Internal response, want 0", got)
+		}
+	})
+}
+
+// TestControllerPublishVolume_WarmColdUnexpectedIpAcls verifies that WARM and
+// COLD volumes bypass planVolumePoolPublish even if the API unexpectedly
+// returns non-empty ipAcls on them: publishing replaces those entries with the
+// requesting node's rule alone instead of deadlocking on FailedPrecondition /
+// AlreadyExists or leaking stale IPs into a multi-node publish.
+func TestControllerPublishVolume_WarmColdUnexpectedIpAcls(t *testing.T) {
+	ctx := context.Background()
+	for _, state := range []string{file.VolumePoolVolumeStateWarm, file.VolumePoolVolumeStateCold} {
+		for _, tc := range []struct {
+			name       string
+			mode       csi.VolumeCapability_AccessMode_Mode
+			unexpected []file.VolumePoolNfsExportOptions
+			wantAcls   []file.VolumePoolNfsExportOptions
+		}{
+			{
+				name:       "SINGLE_NODE_WRITER with live other node ACL",
+				mode:       csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+				unexpected: []file.VolumePoolNfsExportOptions{rw(ipB)},
+				wantAcls:   []file.VolumePoolNfsExportOptions{rw(ipA)},
+			},
+			{
+				name:       "SINGLE_NODE_WRITER with same node RO ACL",
+				mode:       csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+				unexpected: []file.VolumePoolNfsExportOptions{ro(ipA)},
+				wantAcls:   []file.VolumePoolNfsExportOptions{rw(ipA)},
+			},
+			{
+				name:       "MULTI_NODE_MULTI_WRITER with live other node ACL",
+				mode:       csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+				unexpected: []file.VolumePoolNfsExportOptions{rw(ipB)},
+				wantAcls:   []file.VolumePoolNfsExportOptions{rw(ipA)},
+			},
+		} {
+			t.Run(state+"/"+tc.name, func(t *testing.T) {
+				cs, fs := newPublishTestController(t)
+				setTestVolumeState(t, fs, state)
+				fs.getVolume = volumeWithIpAcls(state, tc.unexpected...)
+				var sentAcls []file.VolumePoolNfsExportOptions
+				fs.updateState = func(ctx context.Context, name, targetState string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					sentAcls = acls
+					return fs.volumePoolTestService.UpdateVolumePoolVolumeState(ctx, name, targetState, acls)
+				}
+				fs.unfreeze = func(ctx context.Context, name string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					sentAcls = acls
+					return fs.volumePoolTestService.UnfreezeVolumePoolVolume(ctx, name, acls)
+				}
+
+				resp, err := cs.ControllerPublishVolume(ctx, publishRequest("node-a", tc.mode))
+				expectCode(t, err, codes.OK)
+				if diff := cmp.Diff(tc.wantAcls, sentAcls); diff != "" {
+					t.Errorf("requested IP ACLs mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(testVolumeMountPoint(t, fs), resp.GetPublishContext()); diff != "" {
+					t.Errorf("PublishContext mismatch (-want +got):\n%s", diff)
+				}
+				if got := fs.calls["UpdateVolumePoolVolumeIpAcls"]; got != 0 {
+					t.Errorf("UpdateVolumePoolVolumeIpAcls called %d times, want 0", got)
+				}
+			})
+		}
+	}
+}
+
+// TestVolumePoolFreezeThawAllowlistHint checks that the API's answer for a
+// project that may not use the freeze and thaw calls gives FailedPrecondition
+// with the same allowlisting hint, whichever call gets it: the IP ACL update
+// of a publish or an unpublish, making a WARM volume HOT, moving a volume to
+// WARM on unpublish, and an unfreeze, whether the API refuses the request or
+// the operation fails so.
+func TestVolumePoolFreezeThawAllowlistHint(t *testing.T) {
+	const (
+		answer   = "Volume Freeze and Thaw APIs are not enabled"
+		wantHint = "the project must be allowlisted for the Volume Freeze and Thaw APIs"
+	)
+	refused := file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", answer)
+	publish := func(cs *controllerServer) error {
+		_, err := cs.ControllerPublishVolume(context.Background(), publishRequest("node-a", csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER))
+		return err
+	}
+	for _, tc := range []struct {
+		name        string
+		state       string // the volume's state, if not HOT
+		initialAcls []file.VolumePoolNfsExportOptions
+		setup       func(fs *publishTestService)
+		call        func(cs *controllerServer) error
+	}{
+		{
+			name: "the IP ACL update of a publish",
+			setup: func(fs *publishTestService) {
+				fs.updateIpAcls = func(context.Context, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, refused
+				}
+			},
+			call: publish,
+		},
+		{
+			name:        "the IP ACL update of an unpublish",
+			initialAcls: []file.VolumePoolNfsExportOptions{rw(ipA), rw(ipB)},
+			setup: func(fs *publishTestService) {
+				fs.updateIpAcls = func(context.Context, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, refused
+				}
+			},
+			call: func(cs *controllerServer) error {
+				_, err := cs.ControllerUnpublishVolume(context.Background(), &csi.ControllerUnpublishVolumeRequest{VolumeId: testPublishVolumeID, NodeId: "node-a"})
+				return err
+			},
+		},
+		{
+			name:  "making a WARM volume HOT",
+			state: file.VolumePoolVolumeStateWarm,
+			setup: func(fs *publishTestService) {
+				fs.updateState = func(context.Context, string, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, refused
+				}
+			},
+			call: publish,
+		},
+		{
+			name:        "moving a volume to WARM on unpublish",
+			initialAcls: []file.VolumePoolNfsExportOptions{rw(ipA)},
+			setup: func(fs *publishTestService) {
+				fs.updateState = func(context.Context, string, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, refused
+				}
+			},
+			call: func(cs *controllerServer) error {
+				_, err := cs.ControllerUnpublishVolume(context.Background(), &csi.ControllerUnpublishVolumeRequest{VolumeId: testPublishVolumeID, NodeId: "node-a"})
+				return err
+			},
+		},
+		{
+			name:  "an unfreeze that the API refuses",
+			state: file.VolumePoolVolumeStateCold,
+			setup: func(fs *publishTestService) {
+				fs.unfreeze = func(context.Context, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, refused
+				}
+			},
+			call: publish,
+		},
+		{
+			name:  "an unfreeze operation that fails so",
+			state: file.VolumePoolVolumeStateCold,
+			setup: func(fs *publishTestService) {
+				fs.unfreeze = func(context.Context, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, status.Error(codes.FailedPrecondition, "operation op-1 failed: "+answer)
+				}
+			},
+			call: publish,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs, fs := newWarmTestController(t)
+			if tc.initialAcls != nil {
+				setTestVolumeIpAcls(t, fs, tc.initialAcls)
+			}
+			if tc.state != "" {
+				setTestVolumeState(t, fs, tc.state)
+			}
+			tc.setup(fs)
+			err := tc.call(cs)
+			expectCode(t, err, codes.FailedPrecondition)
+			if msg := status.Convert(err).Message(); !strings.Contains(msg, wantHint) || !strings.Contains(msg, answer) {
+				t.Errorf("error message = %q, want the API's answer and the hint %q", msg, wantHint)
+			}
+			if strings.Count(err.Error(), "rpc error:") != 1 {
+				t.Errorf("error = %q, want one rpc error prefix", err)
+			}
+		})
+	}
+}
+
 // TestControllerPublishUnpublish_MixedCaseVolumePoolID checks that a volume ID
 // whose volumepool:// prefix isn't all lowercase is refused with
 // InvalidArgument by Publish and Unpublish, without any API call, rather than
@@ -2018,6 +2624,1020 @@ func TestControllerPublishUnpublish_MixedCaseVolumePoolID(t *testing.T) {
 			}
 			if diff := cmp.Diff(newVolumeIpAcls(), testVolumeIpAcls(t, fs)); diff != "" {
 				t.Errorf("IP ACLs changed (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestControllerPublishVolume_WarmResponseWithoutMountPoint checks that a
+// publish whose WARM to HOT update returns no mount point fails with Aborted,
+// and that the retry finds the volume HOT and returns its mount point without
+// changing its state again.
+func TestControllerPublishVolume_WarmResponseWithoutMountPoint(t *testing.T) {
+	ctx := context.Background()
+	snw := csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
+	cs, fs := newPublishTestController(t)
+	setTestVolumeState(t, fs, file.VolumePoolVolumeStateWarm)
+	fs.updateState = func(ctx context.Context, name, state string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+		vol, err := fs.volumePoolTestService.UpdateVolumePoolVolumeState(ctx, name, state, acls)
+		if err != nil {
+			return nil, err
+		}
+		vol.IpAddress, vol.MountName = "", ""
+		return vol, nil
+	}
+
+	_, err := cs.ControllerPublishVolume(ctx, publishRequest("node-a", snw))
+	expectCode(t, err, codes.Aborted)
+	resp, err := cs.ControllerPublishVolume(ctx, publishRequest("node-a", snw))
+	expectCode(t, err, codes.OK)
+	if diff := cmp.Diff(testVolumeMountPoint(t, fs), resp.GetPublishContext()); diff != "" {
+		t.Errorf("PublishContext mismatch (-want +got):\n%s", diff)
+	}
+	if got := fs.calls["UpdateVolumePoolVolumeState"]; got != 1 {
+		t.Errorf("state changed %d times, want 1: the retry takes the HOT path", got)
+	}
+	if got := fs.calls["UpdateVolumePoolVolumeIpAcls"]; got != 0 {
+		t.Errorf("IP ACLs updated %d times, want 0", got)
+	}
+}
+
+// TestControllerPublishVolume_UnfreezeErrors checks the code that a publish of
+// a COLD volume returns for each error of the unfreeze, in the shapes that the
+// file service returns: googleapi errors for the API's answers to requests,
+// including the polls of the operation, and gRPC status errors for a failed
+// operation or a wait that timed out. A failed unfreeze leaves the volume COLD.
+func TestControllerPublishVolume_UnfreezeErrors(t *testing.T) {
+	ctx := context.Background()
+	failedPrecondition := func(msg string) error {
+		return file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", msg)
+	}
+	noFreeShareDetails := `[{"@type":"type.googleapis.com/google.rpc.PreconditionFailure","violations":[{"type":"insufficient_pool_capacity","subject":"volume-pool","description":"no free share"}]}]`
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode codes.Code
+		// wantHint is whether the message asks for the project to be
+		// allowlisted.
+		wantHint bool
+	}{
+		{name: "the API refuses: has an ongoing operation", err: failedPrecondition(`volume "src-vol" has an ongoing operation`), wantCode: codes.Aborted},
+		{name: "the API refuses: in use by another operation", err: failedPrecondition("Volume is in use by another operation"), wantCode: codes.Aborted},
+		{name: "the API refuses: freeze and thaw not enabled", err: failedPrecondition("Volume Freeze and Thaw APIs are not enabled"), wantCode: codes.FailedPrecondition, wantHint: true},
+		{name: "the API refuses: volume pools not enabled in the location", err: failedPrecondition("Volume Pools are not enabled in location us-central1"), wantCode: codes.FailedPrecondition},
+		{name: "the API refuses: not COLD", err: failedPrecondition(`volume "src-vol" is not in COLD state (current state: HOT)`), wantCode: codes.FailedPrecondition},
+		{name: "the API refuses: volume not found", err: file.FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", "volume not found"), wantCode: codes.NotFound},
+		{name: "the API refuses: invalid IP ACLs", err: file.FakeVolumePoolError(http.StatusBadRequest, "INVALID_ARGUMENT", "IP range 10.128.0.11/32 was used multiple times"), wantCode: codes.InvalidArgument},
+		{
+			name:     "unverified: the operation fails without a free share, with the violation type",
+			err:      status.Error(codes.FailedPrecondition, "operation op-1 failed: the volume pool has no available capacity; details: "+noFreeShareDetails),
+			wantCode: codes.ResourceExhausted,
+		},
+		{
+			name:     "unverified: the operation fails without a free share, in the message only",
+			err:      status.Error(codes.FailedPrecondition, "operation op-1 failed: insufficient_pool_capacity: no free share in the volume pool"),
+			wantCode: codes.ResourceExhausted,
+		},
+		{
+			name:     "unverified: the operation fails without a free share, in upper case",
+			err:      status.Error(codes.FailedPrecondition, "operation op-1 failed: INSUFFICIENT_POOL_CAPACITY: no free share in the volume pool"),
+			wantCode: codes.ResourceExhausted,
+		},
+		{name: "the operation fails: freeze and thaw not enabled", err: status.Error(codes.FailedPrecondition, "operation op-1 failed: Volume Freeze and Thaw APIs are not enabled"), wantCode: codes.FailedPrecondition, wantHint: true},
+		{name: "the operation fails: conflicting operation", err: status.Error(codes.FailedPrecondition, "operation op-1 failed: volume has a conflicting operation"), wantCode: codes.Aborted},
+		{name: "the operation fails with another precondition", err: status.Error(codes.FailedPrecondition, "operation op-1 failed: the volume's backup is missing"), wantCode: codes.FailedPrecondition},
+		{name: "the operation fails with another code", err: status.Error(codes.Internal, "operation op-1 failed: backend error"), wantCode: codes.Internal},
+		// The file service polls the operation again after such answers to
+		// a poll, so these come from the API's answer to the unfreeze.
+		{name: "the API answers 409 ABORTED", err: file.FakeVolumePoolError(http.StatusConflict, "ABORTED", "concurrency contention, please retry"), wantCode: codes.Aborted},
+		// Upstream's error model maps 5xx other than 504 to Internal.
+		{name: "the API answers 503", err: file.FakeVolumePoolError(http.StatusServiceUnavailable, "UNAVAILABLE", "The service is currently unavailable"), wantCode: codes.Internal},
+		{name: "the wait for the operation times out", err: status.Error(codes.DeadlineExceeded, "timed out after 5m0s waiting for operation op-1: context deadline exceeded"), wantCode: codes.DeadlineExceeded},
+		{name: "the unfreeze's own deadline passes", err: fmt.Errorf("get volume: %w", context.DeadlineExceeded), wantCode: codes.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs, fs := newPublishTestController(t)
+			setTestVolumeState(t, fs, file.VolumePoolVolumeStateCold)
+			fs.unfreeze = func(context.Context, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+				return nil, tc.err
+			}
+			_, err := cs.ControllerPublishVolume(ctx, publishRequest("node-a", csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER))
+			expectCode(t, err, tc.wantCode)
+			if hint := strings.Contains(status.Convert(err).Message(), "allowlisted"); hint != tc.wantHint {
+				t.Errorf("error = %v; allowlisting hint present = %v, want %v", err, hint, tc.wantHint)
+			}
+			if strings.Count(err.Error(), "rpc error:") != 1 {
+				t.Errorf("error = %q, want one rpc error prefix", err)
+			}
+			if vol, getErr := fs.Service.GetVolumePoolVolume(ctx, testPublishVolumeName); getErr != nil || vol.State != file.VolumePoolVolumeStateCold {
+				t.Errorf("volume after the failed unfreeze = %+v, %v; want it COLD", vol, getErr)
+			}
+			// The unfreeze released the volume's lock.
+			if !cs.config.volumeLocks.TryAcquire(testPublishVolumeName) {
+				t.Errorf("the volume's lock is still held")
+			}
+		})
+	}
+}
+
+// TestControllerPublishVolume_VolumeIDWithoutIP checks that a volume ID with an
+// empty ip, as CreateVolume returns for a WARM or COLD volume, publishes the
+// volume.
+func TestControllerPublishVolume_VolumeIDWithoutIP(t *testing.T) {
+	cs, fs := newPublishTestController(t)
+	setTestVolumeState(t, fs, file.VolumePoolVolumeStateWarm)
+	req := publishRequest("node-a", csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)
+	req.VolumeId = buildVolumePoolVolumeID(testPublishPool, "src-vol", "")
+	if !strings.HasSuffix(req.VolumeId, "?ip=") {
+		t.Fatalf("volume ID = %q, want an empty ip", req.VolumeId)
+	}
+	resp, err := cs.ControllerPublishVolume(context.Background(), req)
+	expectCode(t, err, codes.OK)
+	if diff := cmp.Diff(testVolumeMountPoint(t, fs), resp.GetPublishContext()); diff != "" {
+		t.Errorf("PublishContext mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestControllerUnpublishVolume_WarmEnabled checks ControllerUnpublishVolume
+// with --feature-volume-pool-warm enabled (and compares with it disabled):
+// emptying the IP ACLs of a serving-state volume (or finding one whose IP ACLs
+// are already empty) moves the volume to WARM via UpdateVolumePoolVolumeState;
+// non-empty results stay HOT via UpdateVolumePoolVolumeIpAcls; already-WARM,
+// already-COLD, and non-serving empty volumes are no-ops; and errors and
+// malformed responses are mapped and validated.
+func TestControllerUnpublishVolume_WarmEnabled(t *testing.T) {
+	ctx := context.Background()
+	failedPrecondition := func(msg string) func(context.Context, string, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+		return func(context.Context, string, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+			return nil, file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", msg)
+		}
+	}
+	for _, tc := range []struct {
+		name             string
+		warmDisabled     bool
+		initialAcls      []file.VolumePoolNfsExportOptions
+		state            string
+		setup            func(cs *controllerServer, fs *publishTestService)
+		nodeID           string
+		wantCode         codes.Code
+		wantMsg          string
+		wantState        string
+		wantAcls         []file.VolumePoolNfsExportOptions
+		wantIpAclUpdates int
+		wantStateChanges int
+		wantUnknownNode  float64
+		wantLog          string
+	}{
+		{
+			name:             "last node removed moves HOT volume to WARM",
+			initialAcls:      []file.VolumePoolNfsExportOptions{rw(ipA)},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+			wantLog:          "and moved it to WARM",
+		},
+		{
+			name:        "deleted node last address removed moves HOT volume to WARM",
+			initialAcls: []file.VolumePoolNfsExportOptions{rw(ipD)},
+			setup: func(cs *controllerServer, _ *publishTestService) {
+				cs.config.volumePoolNodes = &volumePoolNodes{ips: fakeNodeIPsWithDeleted{
+					fakeNodeIPs: fakeNodeIPs{"node-a": ipA},
+					deleted:     map[string]string{"node-gone": ipD},
+				}}
+			},
+			nodeID:           "node-gone",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+			wantLog:          "and moved it to WARM",
+		},
+		{
+			name:             "empty node ID moves HOT volume with nodes to WARM",
+			initialAcls:      []file.VolumePoolNfsExportOptions{rw(ipA), rw(ipB)},
+			nodeID:           "",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+			wantLog:          "from every node and moved it to WARM",
+		},
+		{
+			name:             "empty node ID moves HOT volume with wide ranges to WARM",
+			initialAcls:      newVolumeIpAcls(),
+			nodeID:           "",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+			wantLog:          "from every node and moved it to WARM",
+		},
+		{
+			name:        "already-empty HOT volume moves to WARM without node lookup",
+			initialAcls: []file.VolumePoolNfsExportOptions{},
+			setup: func(cs *controllerServer, _ *publishTestService) {
+				// Node lookup fails if called, proving empty-ACL HOT volumes
+				// move to WARM without touching node lookup.
+				cs.config.volumePoolNodes = &volumePoolNodes{ips: unavailableNodeIPs{}}
+			},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+			wantLog:          "its IP ACLs were already empty",
+		},
+		{
+			name:             "already-empty HOT volume with unknown node moves to WARM without unknown-node metric",
+			initialAcls:      []file.VolumePoolNfsExportOptions{},
+			nodeID:           "node-missing",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+			wantUnknownNode:  0,
+		},
+		{
+			name:             "already-empty HOT volume with invalid node ID moves to WARM without unknown-node metric",
+			initialAcls:      []file.VolumePoolNfsExportOptions{},
+			nodeID:           "INVALID..NODE",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+			wantUnknownNode:  0,
+		},
+		{
+			name:             "already-empty HOT volume with empty node ID moves to WARM",
+			initialAcls:      []file.VolumePoolNfsExportOptions{},
+			nodeID:           "",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+		},
+		{
+			name: "already-empty STATE_UNSPECIFIED volume moves to WARM",
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.getVolume = volumeWithIpAcls(file.VolumePoolVolumeStateUnspecified)
+			},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+		},
+		{
+			name: "already-empty volume with no reported state moves to WARM",
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.getVolume = volumeWithIpAcls("")
+			},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+		},
+		{
+			name: "emptying non-empty IP ACLs on STATE_UNSPECIFIED moves to WARM",
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.getVolume = volumeWithIpAcls(file.VolumePoolVolumeStateUnspecified, rw(ipA))
+			},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+		},
+		{
+			name: "emptying non-empty IP ACLs on unset state moves to WARM",
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.getVolume = volumeWithIpAcls("", rw(ipA))
+			},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateWarm,
+			wantStateChanges: 1,
+		},
+		{
+			name: "CREATING volume with non-empty IP ACLs does not move to WARM",
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.getVolume = volumeWithIpAcls(file.VolumePoolVolumeStateCreating, rw(ipA))
+			},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantIpAclUpdates: 1,
+		},
+		{
+			name: "unknown-state volume with non-empty IP ACLs does not move to WARM",
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.getVolume = volumeWithIpAcls("DELETING", rw(ipA))
+			},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantIpAclUpdates: 1,
+		},
+		{
+			name: "already-empty CREATING volume is a no-op",
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.getVolume = volumeInState(file.VolumePoolVolumeStateCreating)
+			},
+			nodeID:    "node-a",
+			wantState: file.VolumePoolVolumeStateHot, // fake unchanged
+		},
+		{
+			name: "already-empty unknown-state volume is a no-op",
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.getVolume = volumeInState("DELETING")
+			},
+			nodeID:    "node-a",
+			wantState: file.VolumePoolVolumeStateHot, // fake unchanged
+		},
+		{
+			name:             "multi-node unpublish leaving another node stays HOT",
+			initialAcls:      []file.VolumePoolNfsExportOptions{rw(ipA), rw(ipB)},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         []file.VolumePoolNfsExportOptions{rw(ipB)},
+			wantIpAclUpdates: 1,
+		},
+		{
+			name:             "unpublish leaving wide CIDR stays HOT",
+			initialAcls:      []file.VolumePoolNfsExportOptions{rw(ipA), ro("192.168.10.0/24")},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         []file.VolumePoolNfsExportOptions{ro("192.168.10.0/24")},
+			wantIpAclUpdates: 1,
+		},
+		{
+			name:        "node not in ACLs is a no-op and stays HOT",
+			initialAcls: []file.VolumePoolNfsExportOptions{rw(ipB)},
+			nodeID:      "node-a",
+			wantState:   file.VolumePoolVolumeStateHot,
+			wantAcls:    []file.VolumePoolNfsExportOptions{rw(ipB)},
+		},
+		{
+			name:            "unknown node with non-empty ACLs leaves ACLs unchanged and increments metric",
+			initialAcls:     []file.VolumePoolNfsExportOptions{rw(ipA)},
+			nodeID:          "node-missing",
+			wantState:       file.VolumePoolVolumeStateHot,
+			wantAcls:        []file.VolumePoolNfsExportOptions{rw(ipA)},
+			wantUnknownNode: 1,
+		},
+		{
+			name:      "already WARM volume is a no-op with zero PATCHes",
+			state:     file.VolumePoolVolumeStateWarm,
+			nodeID:    "node-a",
+			wantState: file.VolumePoolVolumeStateWarm,
+		},
+		{
+			name:      "already COLD volume is a no-op with zero PATCHes",
+			state:     file.VolumePoolVolumeStateCold,
+			nodeID:    "node-a",
+			wantState: file.VolumePoolVolumeStateCold,
+		},
+		{
+			name:        "NotFound during HOT to WARM after emptying ACLs returns OK",
+			initialAcls: []file.VolumePoolNfsExportOptions{rw(ipA)},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = func(context.Context, string, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, file.FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", "volume not found")
+				}
+			},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         []file.VolumePoolNfsExportOptions{rw(ipA)},
+			wantStateChanges: 1,
+		},
+		{
+			name:        "NotFound during HOT to WARM for already-empty volume returns OK",
+			initialAcls: []file.VolumePoolNfsExportOptions{},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = func(context.Context, string, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, file.FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", "volume not found")
+				}
+			},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         []file.VolumePoolNfsExportOptions{},
+			wantStateChanges: 1,
+		},
+		{
+			name:        "busy FAILED_PRECONDITION during HOT to WARM returns Aborted",
+			initialAcls: []file.VolumePoolNfsExportOptions{rw(ipA)},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = failedPrecondition("another operation is in progress")
+			},
+			nodeID:           "node-a",
+			wantCode:         codes.Aborted,
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         []file.VolumePoolNfsExportOptions{rw(ipA)},
+			wantStateChanges: 1,
+		},
+		{
+			name:        "allowlist FAILED_PRECONDITION during HOT to WARM returns FailedPrecondition with hint",
+			initialAcls: []file.VolumePoolNfsExportOptions{rw(ipA)},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = failedPrecondition("Volume Freeze and Thaw APIs are not enabled")
+			},
+			nodeID:           "node-a",
+			wantCode:         codes.FailedPrecondition,
+			wantMsg:          volumePoolFreezeThawAllowlistHint,
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         []file.VolumePoolNfsExportOptions{rw(ipA)},
+			wantStateChanges: 1,
+		},
+		{
+			name:        "non-allowlist FAILED_PRECONDITION during HOT to WARM falls back to clearing IP ACLs",
+			initialAcls: []file.VolumePoolNfsExportOptions{rw(ipA)},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = failedPrecondition("volume cannot transition right now")
+			},
+			nodeID:           "node-a",
+			wantCode:         codes.OK,
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         nil,
+			wantStateChanges: 1,
+			wantIpAclUpdates: 1,
+			wantLog:          "falling back to clearing its IP ACLs only",
+		},
+		{
+			name:        "INVALID_ARGUMENT during HOT to WARM falls back to clearing IP ACLs",
+			initialAcls: []file.VolumePoolNfsExportOptions{rw(ipA)},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = func(context.Context, string, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, file.FakeVolumePoolError(http.StatusBadRequest, "INVALID_ARGUMENT", "unsupported target state WARM")
+				}
+			},
+			nodeID:           "node-a",
+			wantCode:         codes.OK,
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         nil,
+			wantStateChanges: 1,
+			wantIpAclUpdates: 1,
+			wantLog:          "falling back to clearing its IP ACLs only",
+		},
+		{
+			name:        "non-allowlist FAILED_PRECONDITION for already-empty volume warns and returns OK",
+			initialAcls: []file.VolumePoolNfsExportOptions{},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.getVolume = volumeInState(file.VolumePoolVolumeStateUnspecified)
+				fs.updateState = failedPrecondition("cannot transition STATE_UNSPECIFIED to WARM")
+			},
+			nodeID:           "node-a",
+			wantCode:         codes.OK,
+			wantState:        file.VolumePoolVolumeStateHot, // fake unchanged
+			wantAcls:         []file.VolumePoolNfsExportOptions{},
+			wantStateChanges: 1,
+			wantIpAclUpdates: 0,
+			wantLog:          "leaving it as is",
+		},
+		{
+			name:        "INVALID_ARGUMENT for already-empty volume warns and returns OK",
+			initialAcls: []file.VolumePoolNfsExportOptions{},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = func(context.Context, string, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, file.FakeVolumePoolError(http.StatusBadRequest, "INVALID_ARGUMENT", "unsupported target state WARM")
+				}
+			},
+			nodeID:           "node-a",
+			wantCode:         codes.OK,
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         []file.VolumePoolNfsExportOptions{},
+			wantStateChanges: 1,
+			wantIpAclUpdates: 0,
+			wantLog:          "leaving it as is",
+		},
+		{
+			name:        "allowlist FAILED_PRECONDITION for already-empty volume still propagates",
+			initialAcls: []file.VolumePoolNfsExportOptions{},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = failedPrecondition("Volume Freeze and Thaw APIs are not enabled")
+			},
+			nodeID:           "node-a",
+			wantCode:         codes.FailedPrecondition,
+			wantMsg:          volumePoolFreezeThawAllowlistHint,
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         []file.VolumePoolNfsExportOptions{},
+			wantStateChanges: 1,
+		},
+		{
+			name:        "busy FAILED_PRECONDITION for already-empty volume still returns Aborted",
+			initialAcls: []file.VolumePoolNfsExportOptions{},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = failedPrecondition("another operation is in progress")
+			},
+			nodeID:           "node-a",
+			wantCode:         codes.Aborted,
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         []file.VolumePoolNfsExportOptions{},
+			wantStateChanges: 1,
+		},
+		{
+			name:        "fallback IP ACL update error propagates",
+			initialAcls: []file.VolumePoolNfsExportOptions{rw(ipA)},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = failedPrecondition("cannot transition STATE_UNSPECIFIED to WARM")
+				fs.updateIpAcls = func(context.Context, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, file.FakeVolumePoolError(http.StatusInternalServerError, "INTERNAL", "backend unavailable")
+				}
+			},
+			nodeID:           "node-a",
+			wantCode:         codes.Internal,
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         []file.VolumePoolNfsExportOptions{rw(ipA)},
+			wantStateChanges: 1,
+			wantIpAclUpdates: 1,
+		},
+		{
+			name:        "fallback IP ACL update NotFound returns OK",
+			initialAcls: []file.VolumePoolNfsExportOptions{rw(ipA)},
+			setup: func(_ *controllerServer, fs *publishTestService) {
+				fs.updateState = failedPrecondition("cannot transition STATE_UNSPECIFIED to WARM")
+				fs.updateIpAcls = func(context.Context, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+					return nil, file.FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", "volume not found")
+				}
+			},
+			nodeID:           "node-a",
+			wantCode:         codes.OK,
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantAcls:         []file.VolumePoolNfsExportOptions{rw(ipA)},
+			wantStateChanges: 1,
+			wantIpAclUpdates: 1,
+		},
+		{
+			name:             "WarmEnabled false: last node removed stays HOT via IP ACL update",
+			warmDisabled:     true,
+			initialAcls:      []file.VolumePoolNfsExportOptions{rw(ipA)},
+			nodeID:           "node-a",
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantIpAclUpdates: 1,
+		},
+		{
+			name:             "WarmEnabled false: empty node ID stays HOT via IP ACL update",
+			warmDisabled:     true,
+			initialAcls:      []file.VolumePoolNfsExportOptions{rw(ipA), rw(ipB)},
+			nodeID:           "",
+			wantState:        file.VolumePoolVolumeStateHot,
+			wantIpAclUpdates: 1,
+		},
+		{
+			name:         "WarmEnabled false: already-empty HOT volume is a no-op",
+			warmDisabled: true,
+			initialAcls:  []file.VolumePoolNfsExportOptions{},
+			nodeID:       "node-a",
+			wantState:    file.VolumePoolVolumeStateHot,
+			wantAcls:     []file.VolumePoolNfsExportOptions{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureKlog(t)
+			cs, fs := newWarmTestController(t)
+			if tc.warmDisabled {
+				cs.config.features.FeatureVolumePools.WarmEnabled = false
+			}
+			mm := metrics.NewMetricsManager()
+			mm.RegisterVolumePoolUnpublishUnknownNodeCountMetric()
+			cs.config.metricsManager = mm
+			startUnknown := counterValue(t, mm, "filestorecsi_volume_pool_unpublish_unknown_node_count")
+
+			if tc.initialAcls != nil {
+				setTestVolumeIpAcls(t, fs, tc.initialAcls)
+			}
+			if tc.state != "" {
+				setTestVolumeState(t, fs, tc.state)
+			}
+			var gotState string
+			var gotAcls []file.VolumePoolNfsExportOptions
+			if tc.setup != nil {
+				tc.setup(cs, fs)
+			}
+			origUpdateState := fs.updateState
+			fs.updateState = func(ctx context.Context, name, state string, acls []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+				gotState = state
+				gotAcls = acls
+				if origUpdateState != nil {
+					return origUpdateState(ctx, name, state, acls)
+				}
+				return fs.volumePoolTestService.UpdateVolumePoolVolumeState(ctx, name, state, acls)
+			}
+
+			_, err := cs.ControllerUnpublishVolume(ctx, &csi.ControllerUnpublishVolumeRequest{VolumeId: testPublishVolumeID, NodeId: tc.nodeID})
+			expectCode(t, err, tc.wantCode)
+			if tc.wantMsg != "" && !strings.Contains(status.Convert(err).Message(), tc.wantMsg) {
+				t.Errorf("error message = %q, want it to contain %q", status.Convert(err).Message(), tc.wantMsg)
+			}
+			if got := fs.calls["UpdateVolumePoolVolumeIpAcls"]; got != tc.wantIpAclUpdates {
+				t.Errorf("UpdateVolumePoolVolumeIpAcls called %d times, want %d", got, tc.wantIpAclUpdates)
+			}
+			if got := fs.calls["UpdateVolumePoolVolumeState"]; got != tc.wantStateChanges {
+				t.Errorf("UpdateVolumePoolVolumeState called %d times, want %d", got, tc.wantStateChanges)
+			}
+			if tc.wantStateChanges > 0 && (gotState != file.VolumePoolVolumeStateWarm || len(gotAcls) != 0) {
+				t.Errorf("UpdateVolumePoolVolumeState(%q, %v), want (%q, nil)", gotState, gotAcls, file.VolumePoolVolumeStateWarm)
+			}
+			if got := counterValue(t, mm, "filestorecsi_volume_pool_unpublish_unknown_node_count") - startUnknown; got != tc.wantUnknownNode {
+				t.Errorf("unknown-node metric delta = %v, want %v", got, tc.wantUnknownNode)
+			}
+			if tc.wantUnknownNode == 0 && strings.Contains(logs(), "is unknown") {
+				t.Errorf("unexpected unknown-node warning in logs:\n%s", logs())
+			}
+			if tc.wantLog != "" && !strings.Contains(logs(), tc.wantLog) {
+				t.Errorf("logs do not contain %q:\n%s", tc.wantLog, logs())
+			}
+			vol, getErr := fs.Service.GetVolumePoolVolume(ctx, testPublishVolumeName)
+			if getErr != nil {
+				t.Fatalf("GetVolumePoolVolume() error = %v", getErr)
+			}
+			if tc.wantState != "" && vol.State != tc.wantState {
+				t.Errorf("volume state = %q, want %q", vol.State, tc.wantState)
+			}
+			if tc.initialAcls != nil {
+				if diff := cmp.Diff(tc.wantAcls, vol.IpAcls); diff != "" {
+					t.Errorf("IP ACLs mismatch (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+// TestControllerUnpublishVolume_WarmResponseValidation checks that moving a
+// volume to WARM during ControllerUnpublishVolume fails with Internal unless
+// the API confirms the same volume, WARM, with empty IP ACLs.
+func TestControllerUnpublishVolume_WarmResponseValidation(t *testing.T) {
+	ctx := context.Background()
+	warm := func(name string) *file.PoolVolume {
+		return &file.PoolVolume{Name: name, State: file.VolumePoolVolumeStateWarm}
+	}
+	for _, tc := range []struct {
+		name     string
+		response func(name string) *file.PoolVolume
+		wantCode codes.Code
+	}{
+		{name: "WARM with empty IP ACLs", response: warm, wantCode: codes.OK},
+		{
+			name: "project number in the name",
+			response: func(string) *file.PoolVolume {
+				return warm("projects/123456789/locations/us-central1/volumePools/my-pool/volumes/src-vol")
+			},
+			wantCode: codes.OK,
+		},
+		{name: "nil volume", response: func(string) *file.PoolVolume { return nil }, wantCode: codes.Internal},
+		{
+			name: "another volume",
+			response: func(string) *file.PoolVolume {
+				return warm(testPublishPool + "/volumes/other-vol")
+			},
+			wantCode: codes.Internal,
+		},
+		{
+			name: "state still HOT",
+			response: func(name string) *file.PoolVolume {
+				return &file.PoolVolume{Name: name, State: file.VolumePoolVolumeStateHot}
+			},
+			wantCode: codes.Internal,
+		},
+		{
+			name: "state COLD",
+			response: func(name string) *file.PoolVolume {
+				return &file.PoolVolume{Name: name, State: file.VolumePoolVolumeStateCold}
+			},
+			wantCode: codes.Internal,
+		},
+		{
+			name: "empty state",
+			response: func(name string) *file.PoolVolume {
+				return &file.PoolVolume{Name: name, State: ""}
+			},
+			wantCode: codes.Internal,
+		},
+		{
+			name: "unspecified state",
+			response: func(name string) *file.PoolVolume {
+				return &file.PoolVolume{Name: name, State: file.VolumePoolVolumeStateUnspecified}
+			},
+			wantCode: codes.Internal,
+		},
+		{
+			name: "non-empty IP ACLs",
+			response: func(name string) *file.PoolVolume {
+				return &file.PoolVolume{Name: name, State: file.VolumePoolVolumeStateWarm, IpAcls: []file.VolumePoolNfsExportOptions{rw(ipA)}}
+			},
+			wantCode: codes.Internal,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs, fs := newWarmTestController(t)
+			setTestVolumeIpAcls(t, fs, []file.VolumePoolNfsExportOptions{rw(ipA)})
+			fs.updateState = func(_ context.Context, name, _ string, _ []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+				return tc.response(name), nil
+			}
+			_, err := cs.ControllerUnpublishVolume(ctx, &csi.ControllerUnpublishVolumeRequest{VolumeId: testPublishVolumeID, NodeId: "node-a"})
+			expectCode(t, err, tc.wantCode)
+			if got := fs.calls["UpdateVolumePoolVolumeState"]; got != 1 {
+				t.Errorf("UpdateVolumePoolVolumeState called %d times, want 1", got)
+			}
+		})
+	}
+}
+
+// TestControllerModifyVolume_VolumePoolUnsupported checks that
+// ControllerModifyVolume unconditionally rejects VolumePool volumes with
+// InvalidArgument without any API call, even when --feature-volume-pool-warm
+// is enabled, while non-VolumePool volumes behave as before.
+func TestControllerModifyVolume_VolumePoolUnsupported(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		features *FeatureVolumePools
+	}{
+		{name: "no Volume Pools options"},
+		{name: "Volume Pools on, warm flag off", features: &FeatureVolumePools{Enabled: true}},
+		{name: "Volume Pools on, warm flag on", features: &FeatureVolumePools{Enabled: true, WarmEnabled: true}},
+		{name: "Volume Pools off, warm flag on", features: &FeatureVolumePools{WarmEnabled: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs, fs := newPublishTestController(t)
+			cs.config.features.FeatureVolumePools = tc.features
+			for _, params := range []map[string]string{{"state": file.VolumePoolVolumeStateCold}, nil} {
+				_, err := cs.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{VolumeId: testPublishVolumeID, MutableParameters: params})
+				if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "ControllerModifyVolume is not supported for volumepool volumes") {
+					t.Errorf("ControllerModifyVolume(%v) error = %v, want InvalidArgument: not supported for volumepool volumes", params, err)
+				}
+			}
+			if len(fs.calls) != 0 {
+				t.Errorf("file service called %v, want no calls", fs.calls)
+			}
+		})
+	}
+
+	t.Run("instance volume with warm flag on", func(t *testing.T) {
+		cs, _ := newWarmTestController(t)
+		if _, err := cs.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{VolumeId: "modeInstance/us-central1-c/myinstance/myshare"}); err != nil {
+			t.Errorf("ControllerModifyVolume() of an instance volume error = %v, want nil", err)
+		}
+	})
+}
+
+// TestVolumePool_WarmAndAutoFreezeLifecycle replays the full life of a volume
+// in a VolumePool with deny-all shares and --feature-volume-pool-warm enabled:
+// CreateVolume returns it WARM -> Publish(node-a) makes it HOT and returns
+// PublishContext -> NodeStageVolume mounts it -> Unpublish(node-a) moves it
+// back to WARM -> Publish(node-b) makes it HOT -> Unpublish(node-b) moves it
+// to WARM -> simulated reconciler auto-freeze moves it to COLD (with busy
+// DeleteVolume returning Aborted) -> Publish(node-a) unfreezes it onto a new
+// share -> stale staging mount on node-a fails NodeStageVolume with
+// AlreadyExists while a fresh staging path mounts the new share ->
+// Unpublish(node-a) moves it to WARM -> DeleteVolume removes it.
+func TestVolumePool_WarmAndAutoFreezeLifecycle(t *testing.T) {
+	ctx := context.Background()
+	snw := csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
+	cs, fs := newWarmTestController(t)
+	const volName = "actor-vol"
+	volumePath := testPublishPool + "/volumes/" + volName
+
+	// The pool's shares allow no clients, so a new volume is WARM.
+	fs.createVolume = func(ctx context.Context, parent, id string, quotaMib int64) (*file.PoolVolume, error) {
+		if _, err := fs.Service.CreateVolumePoolVolume(ctx, parent, id, quotaMib); err != nil {
+			return nil, err
+		}
+		return fs.Service.UpdateVolumePoolVolumeState(ctx, parent+"/volumes/"+id, file.VolumePoolVolumeStateWarm, nil)
+	}
+	created, err := cs.CreateVolume(ctx, newVolumePoolCreateRequest(volName, testPublishPool))
+	expectCode(t, err, codes.OK)
+	volumeID := created.GetVolume().GetVolumeId()
+	if want := buildVolumePoolVolumeID(testPublishPool, volName, ""); volumeID != want {
+		t.Fatalf("volume ID = %q, want %q", volumeID, want)
+	}
+	if _, ok := created.GetVolume().GetVolumeContext()[attrIP]; ok {
+		t.Errorf("WARM volume context unexpectedly has %q", attrIP)
+	}
+
+	publish := func(nodeID string) map[string]string {
+		t.Helper()
+		resp, err := cs.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{
+			VolumeId:         volumeID,
+			NodeId:           nodeID,
+			VolumeCapability: &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}, AccessMode: &csi.VolumeCapability_AccessMode{Mode: snw}},
+			VolumeContext:    created.GetVolume().GetVolumeContext(),
+		})
+		expectCode(t, err, codes.OK)
+		return resp.GetPublishContext()
+	}
+	stageReq := func(stagingPath string, publishContext map[string]string) *csi.NodeStageVolumeRequest {
+		return &csi.NodeStageVolumeRequest{
+			VolumeId:          volumeID,
+			StagingTargetPath: stagingPath,
+			VolumeCapability:  &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}, AccessMode: &csi.VolumeCapability_AccessMode{Mode: snw}},
+			VolumeContext:     created.GetVolume().GetVolumeContext(),
+			PublishContext:    publishContext,
+		}
+	}
+	unpublish := func(nodeID string) {
+		t.Helper()
+		_, err := cs.ControllerUnpublishVolume(ctx, &csi.ControllerUnpublishVolumeRequest{VolumeId: volumeID, NodeId: nodeID})
+		expectCode(t, err, codes.OK)
+	}
+	volume := func() *file.PoolVolume {
+		t.Helper()
+		vol, err := fs.Service.GetVolumePoolVolume(ctx, volumePath)
+		if err != nil {
+			t.Fatalf("GetVolumePoolVolume() error = %v", err)
+		}
+		return vol
+	}
+	newNodeEnv := func() *nodeServerTestEnv {
+		env := initTestNodeServer(t)
+		env.ns.(*nodeServer).features.FeatureNFSv4Support = &FeatureNFSv4Support{Enabled: false}
+		return env
+	}
+
+	baseDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+
+	// 1. Publish(node-a): WARM -> HOT, stage on node-a.
+	first := publish("node-a")
+	nodeA := newNodeEnv()
+	stagingA := filepath.Join(baseDir, "staging-a")
+	_, err = nodeA.ns.NodeStageVolume(ctx, stageReq(stagingA, first))
+	expectCode(t, err, codes.OK)
+	if len(nodeA.fm.MountPoints) != 1 || nodeA.fm.MountPoints[0].Device != first[attrIP]+":/"+first[attrVolume] {
+		t.Fatalf("node-a mounts = %+v, want [%s:/%s]", nodeA.fm.MountPoints, first[attrIP], first[attrVolume])
+	}
+	if vol := volume(); vol.State != file.VolumePoolVolumeStateHot || !cmp.Equal([]file.VolumePoolNfsExportOptions{rw(ipA)}, vol.IpAcls) {
+		t.Fatalf("volume after publish(node-a) = %+v, want HOT with node-a ACL", vol)
+	}
+
+	// 2. Unpublish(node-a): HOT -> WARM.
+	unpublish("node-a")
+	if vol := volume(); vol.State != file.VolumePoolVolumeStateWarm || len(vol.IpAcls) != 0 {
+		t.Fatalf("volume after unpublish(node-a) = %+v, want WARM with empty ACLs", vol)
+	}
+
+	// 3. Publish(node-b): WARM -> HOT, stage on node-b, then Unpublish(node-b) -> WARM.
+	second := publish("node-b")
+	nodeB := newNodeEnv()
+	stagingB := filepath.Join(baseDir, "staging-b")
+	_, err = nodeB.ns.NodeStageVolume(ctx, stageReq(stagingB, second))
+	expectCode(t, err, codes.OK)
+	if len(nodeB.fm.MountPoints) != 1 || nodeB.fm.MountPoints[0].Device != second[attrIP]+":/"+second[attrVolume] {
+		t.Fatalf("node-b mounts = %+v, want [%s:/%s]", nodeB.fm.MountPoints, second[attrIP], second[attrVolume])
+	}
+	if vol := volume(); vol.State != file.VolumePoolVolumeStateHot || !cmp.Equal([]file.VolumePoolNfsExportOptions{rw(ipB)}, vol.IpAcls) {
+		t.Fatalf("volume after publish(node-b) = %+v, want HOT with node-b ACL", vol)
+	}
+	unpublish("node-b")
+	if vol := volume(); vol.State != file.VolumePoolVolumeStateWarm || len(vol.IpAcls) != 0 {
+		t.Fatalf("volume after unpublish(node-b) = %+v, want WARM with empty ACLs", vol)
+	}
+
+	// 4. Simulate VolumePool reconciler auto-freezing the idle WARM volume to COLD.
+	if _, err := fs.Service.UpdateVolumePoolVolumeState(ctx, volumePath, file.VolumePoolVolumeStateCold, nil); err != nil {
+		t.Fatalf("simulated reconciler auto-freeze error = %v", err)
+	}
+	if got := volume().State; got != file.VolumePoolVolumeStateCold {
+		t.Fatalf("volume state after auto-freeze = %s, want COLD", got)
+	}
+	// While the API backs up the frozen volume, DeleteVolume returns Aborted.
+	if err := file.FakeSetVolumePoolVolumeBusy(fs.Service, volumePath, true); err != nil {
+		t.Fatalf("FakeSetVolumePoolVolumeBusy(true) error = %v", err)
+	}
+	_, err = cs.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: volumeID})
+	expectCode(t, err, codes.Aborted)
+	if err := file.FakeSetVolumePoolVolumeBusy(fs.Service, volumePath, false); err != nil {
+		t.Fatalf("FakeSetVolumePoolVolumeBusy(false) error = %v", err)
+	}
+
+	// 5. Publish(node-a): unfreezes COLD -> HOT onto a new share.
+	third := publish("node-a")
+	if cmp.Equal(first, third) || cmp.Equal(second, third) {
+		t.Errorf("PublishContext after unfreeze = %v, want a new share distinct from %v and %v", third, first, second)
+	}
+	if vol := volume(); vol.State != file.VolumePoolVolumeStateHot || !cmp.Equal([]file.VolumePoolNfsExportOptions{rw(ipA)}, vol.IpAcls) {
+		t.Fatalf("volume after unfreeze = %+v, want HOT with node-a ACL", vol)
+	}
+
+	// 6. Stale staging mount from before auto-freeze on node-a fails with AlreadyExists;
+	// a fresh staging path mounts the new share cleanly.
+	_, err = nodeA.ns.NodeStageVolume(ctx, stageReq(stagingA, third))
+	expectCode(t, err, codes.AlreadyExists)
+	stagingAFresh := filepath.Join(baseDir, "staging-a-fresh")
+	_, err = nodeA.ns.NodeStageVolume(ctx, stageReq(stagingAFresh, third))
+	expectCode(t, err, codes.OK)
+	wantNewDevice := third[attrIP] + ":/" + third[attrVolume]
+	if got := nodeA.fm.MountPoints[len(nodeA.fm.MountPoints)-1].Device; got != wantNewDevice {
+		t.Errorf("fresh staging mounted %q, want %q", got, wantNewDevice)
+	}
+
+	// 7. Unpublish(node-a) -> WARM, then DeleteVolume -> OK.
+	unpublish("node-a")
+	if vol := volume(); vol.State != file.VolumePoolVolumeStateWarm || len(vol.IpAcls) != 0 {
+		t.Fatalf("volume after final unpublish = %+v, want WARM with empty ACLs", vol)
+	}
+	_, err = cs.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: volumeID})
+	expectCode(t, err, codes.OK)
+	if got := fs.calls["DeleteVolumePoolVolume"]; got != 2 {
+		t.Errorf("DeleteVolumePoolVolume called %d times, want 2: the busy one and the final one", got)
+	}
+}
+
+// TestControllerPublishVolume_WarmConcurrentStateChange verifies that when
+// making a WARM volume HOT fails with a non-busy, non-allowlist
+// FAILED_PRECONDITION, the controller re-reads the volume: if it moved out of
+// WARM concurrently (for example, auto-frozen to COLD), it returns Aborted so
+// the CO retries; if it is still WARM or the error is an allowlist error, it
+// keeps FailedPrecondition.
+func TestControllerPublishVolume_WarmConcurrentStateChange(t *testing.T) {
+	ctx := context.Background()
+	snw := csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
+
+	for _, tc := range []struct {
+		name      string
+		patchErr  error
+		rereadVol *file.PoolVolume
+		rereadErr error
+		wantCode  codes.Code
+		wantMsg   string
+		wantGets  int
+	}{
+		{
+			name:      "WARM concurrently auto-frozen to COLD returns Aborted",
+			patchErr:  file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", "volume is COLD; use UnfreezeVolume"),
+			rereadVol: &file.PoolVolume{Name: testPublishVolumeName, State: file.VolumePoolVolumeStateCold},
+			wantCode:  codes.Aborted,
+			wantMsg:   "changed state from WARM to COLD",
+			wantGets:  2,
+		},
+		{
+			name:      "WARM still WARM on re-read returns FailedPrecondition",
+			patchErr:  file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", "some other precondition failed"),
+			rereadVol: &file.PoolVolume{Name: testPublishVolumeName, State: file.VolumePoolVolumeStateWarm},
+			wantCode:  codes.FailedPrecondition,
+			wantGets:  2,
+		},
+		{
+			name:      "re-read error falls back to FailedPrecondition",
+			patchErr:  file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", "volume is COLD"),
+			rereadErr: file.FakeVolumePoolError(http.StatusInternalServerError, "INTERNAL", "temporary error"),
+			wantCode:  codes.FailedPrecondition,
+			wantGets:  2,
+		},
+		{
+			name:     "allowlist FAILED_PRECONDITION skips re-read and keeps hint",
+			patchErr: file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", "Volume Freeze and Thaw APIs are not enabled"),
+			wantCode: codes.FailedPrecondition,
+			wantMsg:  volumePoolFreezeThawAllowlistHint,
+			wantGets: 1,
+		},
+		{
+			name:     "busy FAILED_PRECONDITION skips re-read and returns Aborted",
+			patchErr: file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", "another operation is in progress"),
+			wantCode: codes.Aborted,
+			wantGets: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs, fs := newPublishTestController(t)
+			setTestVolumeState(t, fs, file.VolumePoolVolumeStateWarm)
+			getCount := 0
+			fs.getVolume = func(ctx context.Context, name string) (*file.PoolVolume, error) {
+				getCount++
+				if getCount == 1 {
+					return &file.PoolVolume{Name: name, State: file.VolumePoolVolumeStateWarm}, nil
+				}
+				return tc.rereadVol, tc.rereadErr
+			}
+			fs.updateState = func(context.Context, string, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
+				return nil, tc.patchErr
+			}
+
+			_, err := cs.ControllerPublishVolume(ctx, publishRequest("node-a", snw))
+			expectCode(t, err, tc.wantCode)
+			if tc.wantMsg != "" && !strings.Contains(status.Convert(err).Message(), tc.wantMsg) {
+				t.Errorf("error message = %q, want it to contain %q", status.Convert(err).Message(), tc.wantMsg)
+			}
+			if got := fs.calls["GetVolumePoolVolume"]; got != tc.wantGets {
+				t.Errorf("GetVolumePoolVolume called %d times, want %d", got, tc.wantGets)
+			}
+		})
+	}
+}
+
+// TestControllerPublishUnpublish_DefensiveNilAndWarmColdIpAcls checks that a
+// nil volume returned by GetVolumePoolVolume fails with Internal, and that
+// unpublishing a WARM or COLD volume with unexpected IP ACLs logs a warning
+// and returns OK without patching.
+func TestControllerPublishUnpublish_DefensiveNilAndWarmColdIpAcls(t *testing.T) {
+	ctx := context.Background()
+	snw := csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
+
+	t.Run("publish nil volume returns Internal", func(t *testing.T) {
+		cs, fs := newPublishTestController(t)
+		fs.getVolume = func(context.Context, string) (*file.PoolVolume, error) { return nil, nil }
+		_, err := cs.ControllerPublishVolume(ctx, publishRequest("node-a", snw))
+		expectCode(t, err, codes.Internal)
+	})
+
+	t.Run("unpublish nil volume returns Internal", func(t *testing.T) {
+		cs, fs := newPublishTestController(t)
+		fs.getVolume = func(context.Context, string) (*file.PoolVolume, error) { return nil, nil }
+		_, err := cs.ControllerUnpublishVolume(ctx, &csi.ControllerUnpublishVolumeRequest{VolumeId: testPublishVolumeID, NodeId: "node-a"})
+		expectCode(t, err, codes.Internal)
+	})
+
+	for _, state := range []string{file.VolumePoolVolumeStateWarm, file.VolumePoolVolumeStateCold} {
+		t.Run("unpublish "+state+" with unexpected IP ACLs warns and does not patch", func(t *testing.T) {
+			logs := captureKlog(t)
+			cs, fs := newWarmTestController(t)
+			fs.getVolume = volumeWithIpAcls(state, rw(ipA))
+			_, err := cs.ControllerUnpublishVolume(ctx, &csi.ControllerUnpublishVolumeRequest{VolumeId: testPublishVolumeID, NodeId: "node-a"})
+			expectCode(t, err, codes.OK)
+			if got := fs.calls["UpdateVolumePoolVolumeIpAcls"] + fs.calls["UpdateVolumePoolVolumeState"]; got != 0 {
+				t.Errorf("PATCH called %d times, want 0", got)
+			}
+			if !strings.Contains(logs(), "unexpectedly has IP ACLs") {
+				t.Errorf("expected warning about unexpected IP ACLs in logs:\n%s", logs())
 			}
 		})
 	}

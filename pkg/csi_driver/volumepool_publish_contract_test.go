@@ -21,11 +21,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -245,7 +247,7 @@ func TestControllerPublishUnpublish_RealClientPatchErrors(t *testing.T) {
 		wantPublish   codes.Code
 		wantUnpublish codes.Code
 		// wantHint is whether the message asks for the project to be
-		// allowlisted for IP ACL updates.
+		// allowlisted for the Volume Freeze and Thaw APIs.
 		wantHint bool
 	}
 	rows := []row{
@@ -402,8 +404,9 @@ func TestControllerPublishUnpublish_RealClientSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ControllerPublishVolume() error = %v", err)
 	}
-	if len(resp.GetPublishContext()) != 0 {
-		t.Errorf("PublishContext = %v, want none", resp.GetPublishContext())
+	// The publish context has the mount point of the API's response.
+	if diff := cmp.Diff(map[string]string{attrIP: "10.1.1.9", attrVolume: "vol_src"}, resp.GetPublishContext()); diff != "" {
+		t.Errorf("PublishContext mismatch (-want +got):\n%s", diff)
 	}
 	if diff := cmp.Diff([]file.VolumePoolNfsExportOptions{rw(ipA)}, srv.volumeIpAcls()); diff != "" {
 		t.Errorf("IP ACLs after the publish mismatch (-want +got):\n%s", diff)
@@ -628,6 +631,234 @@ func TestControllerPublishUnpublish_RealClientTimeouts(t *testing.T) {
 	}
 }
 
+// testUnfreezeOpName is the operation of the unfreezes that
+// volumePoolUnfreezeAPIServer answers.
+const testUnfreezeOpName = "projects/test-project/locations/us-central1/operations/op-unfreeze"
+
+// volumePoolUnfreezeAPIServer answers, for one COLD volume, the GETs of the
+// volume, its unfreeze and the polls of the unfreeze operation, so that an
+// unfreeze can run through the driver and the file service's real client.
+type volumePoolUnfreezeAPIServer struct {
+	*httptest.Server
+	t    *testing.T
+	name string
+	// opReply, if set, answers the polls of the operation, or the first
+	// opReplyPolls of them if that is set; otherwise, and after those, the
+	// first poll reports the operation done, and the volume is HOT, with a
+	// new mount point and the unfreeze's IP ACLs.
+	opReply *apiReply
+
+	mu           sync.Mutex
+	opReplyPolls int
+	// dropPolls is how many polls, from the first, get no answer: the server
+	// closes the connection, as a network failure does.
+	dropPolls int
+	// lockHeld, if set, reports whether the driver holds the volume's lock;
+	// unlocked lists the requests that came while it didn't.
+	lockHeld func() bool
+	unlocked []string
+	polls    int
+	state    string
+	ipAcls   []file.VolumePoolNfsExportOptions
+	requests []string
+}
+
+func newVolumePoolUnfreezeAPIServer(t *testing.T, name string, opReply *apiReply) *volumePoolUnfreezeAPIServer {
+	t.Helper()
+	s := &volumePoolUnfreezeAPIServer{t: t, name: name, opReply: opReply, state: file.VolumePoolVolumeStateCold}
+	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *volumePoolUnfreezeAPIServer) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := strings.TrimPrefix(r.URL.Path, "/v1beta1/")
+	s.requests = append(s.requests, r.Method+" "+path)
+	if s.lockHeld != nil && !s.lockHeld() {
+		s.unlocked = append(s.unlocked, r.Method+" "+path)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case r.Method == http.MethodGet && path == s.name:
+		vol := map[string]any{"name": s.name, "state": s.state, "quotaMib": "1024", "ipAcls": s.ipAcls}
+		if s.state == file.VolumePoolVolumeStateHot {
+			vol["mountPoint"] = map[string]string{"ipAddress": "10.1.2.7", "mountName": "share_7"}
+		}
+		json.NewEncoder(w).Encode(vol)
+	case r.Method == http.MethodPost && path == s.name+":unfreeze":
+		var body struct {
+			IpAcls []file.VolumePoolNfsExportOptions `json:"ipAcls"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			s.t.Errorf("unfreeze body: %v", err)
+		}
+		s.ipAcls = body.IpAcls
+		fmt.Fprintf(w, `{"name": %q, "done": false}`, testUnfreezeOpName)
+	case r.Method == http.MethodGet && path == testUnfreezeOpName:
+		s.polls++
+		if s.polls <= s.dropPolls {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				s.t.Errorf("failed to take over the connection: %v", err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		if s.opReply != nil && (s.opReplyPolls == 0 || s.polls <= s.opReplyPolls) {
+			w.Header().Set("Content-Type", s.opReply.contentType)
+			w.WriteHeader(s.opReply.code)
+			io.WriteString(w, s.opReply.body)
+			return
+		}
+		s.state = file.VolumePoolVolumeStateHot
+		fmt.Fprintf(w, `{"name": %q, "done": true}`, testUnfreezeOpName)
+	default:
+		s.t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// dialTimeoutError is the error of a dial that times out, as the net package
+// makes it: a timeout that matches context.DeadlineExceeded.
+type dialTimeoutError struct{}
+
+func (dialTimeoutError) Error() string   { return "i/o timeout" }
+func (dialTimeoutError) Timeout() bool   { return true }
+func (dialTimeoutError) Temporary() bool { return true }
+func (dialTimeoutError) Is(target error) bool {
+	return target == context.DeadlineExceeded
+}
+
+// TestControllerPublishVolume_RealClientUnfreeze checks a publish of a COLD
+// volume through the file service's real client: the unfreeze, the wait for its
+// operation and the GET that follow give the volume's new mount point, also
+// after a poll of the operation that gets HTTP 503, that fails in transport, or
+// that times out at dial, and a poll of the operation that gets HTTP 404 gives
+// Aborted, not NotFound, since the volume exists and the unfreeze's outcome is
+// unknown. The driver holds the volume's lock during every request of the
+// publish, and releases it when the publish ends.
+func TestControllerPublishVolume_RealClientUnfreeze(t *testing.T) {
+	unfreezeRequests := []string{"GET " + testPublishVolumeName, "POST " + testPublishVolumeName + ":unfreeze", "GET " + testUnfreezeOpName}
+	for _, tc := range []struct {
+		name         string
+		opReply      *apiReply
+		opReplyPolls int
+		dropPolls    int
+		// failDial, if set, is the dial of the publish, counting from 1,
+		// that times out. Every request dials once: the volume's GET, the
+		// unfreeze, then the polls.
+		failDial         int32
+		wantDialFailures int32
+		wantCode         codes.Code
+		wantMsg          string // a part of the error message, if set
+		wantLog          string // a part of klog's output, if set
+		wantRequests     []string
+	}{
+		{name: "the operation ends", wantCode: codes.OK, wantRequests: append(unfreezeRequests, "GET "+testPublishVolumeName)},
+		{
+			// The API still unfreezes the volume: the wait, and the lock,
+			// go on, so that no unpublish or freeze acts on the volume
+			// meanwhile.
+			name:         "a poll gets HTTP 503, and the next one finds the operation done",
+			opReply:      apiErrorReply(http.StatusServiceUnavailable, "UNAVAILABLE", "The service is currently unavailable"),
+			opReplyPolls: 1,
+			wantCode:     codes.OK,
+			wantRequests: append(unfreezeRequests, "GET "+testUnfreezeOpName, "GET "+testPublishVolumeName),
+		},
+		{
+			name:         "a poll fails in transport, and the next one finds the operation done",
+			dropPolls:    1,
+			wantCode:     codes.OK,
+			wantRequests: append(unfreezeRequests, "GET "+testUnfreezeOpName, "GET "+testPublishVolumeName),
+		},
+		{
+			// The timed-out poll never reaches the API. The warning shows
+			// the dial's error alone: the wait hasn't timed out.
+			name:             "a poll times out at dial, and the next one finds the operation done",
+			failDial:         3,
+			wantDialFailures: 1,
+			wantCode:         codes.OK,
+			wantLog:          "failed, polling it again: Get \"",
+			wantRequests:     append(unfreezeRequests, "GET "+testPublishVolumeName),
+		},
+		{
+			name:         "a poll doesn't find the operation",
+			opReply:      apiErrorReply(http.StatusNotFound, "NOT_FOUND", "Operation not found"),
+			wantCode:     codes.Aborted,
+			wantMsg:      "was not found while waiting",
+			wantRequests: unfreezeRequests,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureKlog(t)
+			srv := newVolumePoolUnfreezeAPIServer(t, testPublishVolumeName, tc.opReply)
+			cs, _ := newVolumePoolTestController(t)
+			srv.mu.Lock()
+			srv.opReplyPolls, srv.dropPolls = tc.opReplyPolls, tc.dropPolls
+			srv.lockHeld = func() bool {
+				if cs.config.volumeLocks.TryAcquire(testPublishVolumeName) {
+					cs.config.volumeLocks.Release(testPublishVolumeName)
+					return false
+				}
+				return true
+			}
+			srv.mu.Unlock()
+			// A new connection for every request: Go's HTTP client sends a GET
+			// again by itself if a reused connection closes without an answer,
+			// which would hide a dropped poll from the file service.
+			var dials, dialFailures atomic.Int32
+			dialer := &net.Dialer{}
+			client := &http.Client{Transport: &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if dials.Add(1) == tc.failDial {
+						dialFailures.Add(1)
+						return nil, &net.OpError{Op: "dial", Net: network, Err: dialTimeoutError{}}
+					}
+					return dialer.DialContext(ctx, network, addr)
+				},
+			}}
+			svc, err := file.NewGCFSService("test", client, srv.URL+"/", "", file.WithVolumePoolPollOpts(file.PollOpts{Interval: time.Millisecond, Timeout: time.Second}))
+			if err != nil {
+				t.Fatalf("NewGCFSService() error = %v", err)
+			}
+			cs.config.fileService = svc
+			cs.config.volumePoolNodes = &volumePoolNodes{ips: fakeNodeIPs{"node-a": ipA}}
+
+			resp, err := cs.ControllerPublishVolume(context.Background(), publishRequest("node-a", csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER))
+			expectCode(t, err, tc.wantCode)
+			if err != nil {
+				if !strings.Contains(err.Error(), tc.wantMsg) || strings.Count(err.Error(), "rpc error:") != 1 {
+					t.Errorf("error = %q, want one rpc error that contains %q", err, tc.wantMsg)
+				}
+			} else if diff := cmp.Diff(map[string]string{attrIP: "10.1.2.7", attrVolume: "share_7"}, resp.GetPublishContext()); diff != "" {
+				t.Errorf("PublishContext mismatch (-want +got):\n%s", diff)
+			}
+			srv.mu.Lock()
+			requests, unlocked := srv.requests, srv.unlocked
+			srv.mu.Unlock()
+			if diff := cmp.Diff(tc.wantRequests, requests); diff != "" {
+				t.Errorf("API requests mismatch (-want +got):\n%s", diff)
+			}
+			if len(unlocked) != 0 {
+				t.Errorf("the volume's lock wasn't held during the requests %v", unlocked)
+			}
+			if got := dialFailures.Load(); got != tc.wantDialFailures {
+				t.Errorf("%d dials timed out, want %d", got, tc.wantDialFailures)
+			}
+			if got := logs(); !strings.Contains(got, tc.wantLog) {
+				t.Errorf("klog output doesn't contain %q:\n%s", tc.wantLog, got)
+			}
+			if !cs.config.volumeLocks.TryAcquire(testPublishVolumeName) {
+				t.Errorf("the volume's lock is still held")
+			}
+		})
+	}
+}
+
 // volumePoolErrorClassification is how the file package's predicates, and the
 // driver, classify an error of a Volume Pool API call.
 type volumePoolErrorClassification struct {
@@ -639,7 +870,7 @@ type volumePoolErrorClassification struct {
 	IsHTTPTooManyRequestsErr   bool
 	VolumePoolNotFound         bool
 	VolumePoolVolumeBusy       bool
-	VolumePoolIpAclUpdateOff   bool
+	VolumePoolFreezeThawOff    bool
 	VolumePoolStatusErrorCode  codes.Code
 	UpdateVolumePoolIpAclsCode codes.Code
 }
@@ -650,6 +881,7 @@ func classifyVolumePoolError(t *testing.T, err error) volumePoolErrorClassificat
 	fs.updateIpAcls = func(context.Context, string, []file.VolumePoolNfsExportOptions) (*file.PoolVolume, error) {
 		return nil, err
 	}
+	_, updateErr := cs.updateVolumePoolIpAcls(context.Background(), testPublishVolumeName, nil)
 	return volumePoolErrorClassification{
 		IsNotFoundErr:              file.IsNotFoundErr(err),
 		IsHTTPNotFoundErr:          file.IsHTTPNotFoundErr(err),
@@ -659,9 +891,9 @@ func classifyVolumePoolError(t *testing.T, err error) volumePoolErrorClassificat
 		IsHTTPTooManyRequestsErr:   file.IsHTTPTooManyRequestsErr(err),
 		VolumePoolNotFound:         isVolumePoolNotFound(err),
 		VolumePoolVolumeBusy:       isVolumePoolVolumeBusy(err),
-		VolumePoolIpAclUpdateOff:   isVolumePoolIpAclUpdateDisabled(err),
+		VolumePoolFreezeThawOff:    isVolumePoolFreezeThawDisabled(err),
 		VolumePoolStatusErrorCode:  status.Code(volumePoolStatusError(err)),
-		UpdateVolumePoolIpAclsCode: status.Code(cs.updateVolumePoolIpAcls(context.Background(), testPublishVolumeName, nil)),
+		UpdateVolumePoolIpAclsCode: status.Code(updateErr),
 	}
 }
 
@@ -886,27 +1118,30 @@ func TestControllerPublishVolume_SubstrateRequests(t *testing.T) {
 	}
 
 	for _, step := range []struct {
-		name        string
-		call        func() (*csi.ControllerPublishVolumeResponse, error)
+		name string
+		call func() (*csi.ControllerPublishVolumeResponse, error)
+		// publish is whether the step publishes the volume, which returns
+		// its mount point as the publish context.
+		publish     bool
 		wantCode    codes.Code
 		wantMsg     string
 		wantAcls    []file.VolumePoolNfsExportOptions
 		wantUpdates int // in total so far
 	}{
-		{name: "resume on node A", call: func() (*csi.ControllerPublishVolumeResponse, error) {
+		{name: "resume on node A", publish: true, call: func() (*csi.ControllerPublishVolumeResponse, error) {
 			return cs.ControllerPublishVolume(ctx, substratePublish("node-a"))
 		}, wantAcls: []file.VolumePoolNfsExportOptions{rw(ipA)}, wantUpdates: 1},
-		{name: "resume on node A again", call: func() (*csi.ControllerPublishVolumeResponse, error) {
+		{name: "resume on node A again", publish: true, call: func() (*csi.ControllerPublishVolumeResponse, error) {
 			return cs.ControllerPublishVolume(ctx, substratePublish("node-a"))
 		}, wantAcls: []file.VolumePoolNfsExportOptions{rw(ipA)}, wantUpdates: 1},
-		{name: "resume on node B while published to node A", call: func() (*csi.ControllerPublishVolumeResponse, error) {
+		{name: "resume on node B while published to node A", publish: true, call: func() (*csi.ControllerPublishVolumeResponse, error) {
 			return cs.ControllerPublishVolume(ctx, substratePublish("node-b"))
 		}, wantCode: codes.FailedPrecondition, wantMsg: `published to node "node-a"`, wantAcls: []file.VolumePoolNfsExportOptions{rw(ipA)}, wantUpdates: 1},
 		{name: "suspend on node A", call: func() (*csi.ControllerPublishVolumeResponse, error) {
 			_, err := cs.ControllerUnpublishVolume(ctx, &csi.ControllerUnpublishVolumeRequest{VolumeId: volumeID, NodeId: "node-a"})
 			return &csi.ControllerPublishVolumeResponse{}, err
 		}, wantAcls: []file.VolumePoolNfsExportOptions{}, wantUpdates: 2},
-		{name: "resume on node B", call: func() (*csi.ControllerPublishVolumeResponse, error) {
+		{name: "resume on node B", publish: true, call: func() (*csi.ControllerPublishVolumeResponse, error) {
 			return cs.ControllerPublishVolume(ctx, substratePublish("node-b"))
 		}, wantAcls: []file.VolumePoolNfsExportOptions{rw(ipB)}, wantUpdates: 3},
 	} {
@@ -914,8 +1149,16 @@ func TestControllerPublishVolume_SubstrateRequests(t *testing.T) {
 		if code := status.Code(err); code != step.wantCode {
 			t.Fatalf("%s: got error %v (code %v), want code %v", step.name, err, code, step.wantCode)
 		}
-		if err == nil && (resp == nil || len(resp.GetPublishContext()) != 0) {
-			t.Errorf("%s: response = %v, want one without a PublishContext", step.name, resp)
+		// A publish returns the mount point that CreateVolume returned, which
+		// a HOT volume keeps; an unpublish returns no publish context.
+		wantContext := map[string]string{}
+		if step.publish {
+			wantContext = map[string]string{attrIP: created.GetVolume().GetVolumeContext()[attrIP], attrVolume: created.GetVolume().GetVolumeContext()[attrVolume]}
+		}
+		if err == nil {
+			if diff := cmp.Diff(wantContext, resp.GetPublishContext(), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("%s: PublishContext mismatch (-want +got):\n%s", step.name, diff)
+			}
 		}
 		if msg := status.Convert(err).Message(); !strings.Contains(msg, step.wantMsg) {
 			t.Errorf("%s: error message = %q, want it to contain %q", step.name, msg, step.wantMsg)
@@ -1331,6 +1574,212 @@ func TestControllerPublishVolume_SingleNodeRefusesSharedVolume(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.initial, testVolumeIpAcls(t, fs)); diff != "" {
 				t.Errorf("IP ACLs changed (-before +after):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestControllerUnpublishVolume_RealClientWarm exercises ControllerUnpublishVolume
+// with --feature-volume-pool-warm enabled through the real Filestore HTTP client,
+// verifying the exact PATCH query parameter (updateMask=state,ipAcls vs
+// updateMask=ipAcls), JSON request body (state=WARM and explicit empty ipAcls=[]),
+// and HTTP error mapping (404 -> OK, busy 400 -> Aborted, allowlist 400 ->
+// FailedPrecondition with hint).
+func TestControllerUnpublishVolume_RealClientWarm(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name           string
+		initialState   string
+		initialAcls    []file.VolumePoolNfsExportOptions
+		nodeID         string
+		patchReply     *apiReply
+		wantCode       codes.Code
+		wantMsg        string
+		wantMask       string
+		wantPatchState string
+		wantPatchAcls  string
+		wantFinalState string
+	}{
+		{
+			name:           "last node removed patches state=WARM and ipAcls=[]",
+			initialState:   file.VolumePoolVolumeStateHot,
+			initialAcls:    []file.VolumePoolNfsExportOptions{rw(ipA)},
+			nodeID:         "node-a",
+			wantMask:       "state,ipAcls",
+			wantPatchState: file.VolumePoolVolumeStateWarm,
+			wantPatchAcls:  "[]",
+			wantFinalState: file.VolumePoolVolumeStateWarm,
+		},
+		{
+			name:           "already-empty HOT volume patches state=WARM and ipAcls=[]",
+			initialState:   file.VolumePoolVolumeStateHot,
+			initialAcls:    nil,
+			nodeID:         "node-a",
+			wantMask:       "state,ipAcls",
+			wantPatchState: file.VolumePoolVolumeStateWarm,
+			wantPatchAcls:  "[]",
+			wantFinalState: file.VolumePoolVolumeStateWarm,
+		},
+		{
+			name:           "multi-node unpublish leaving another node patches ipAcls only",
+			initialState:   file.VolumePoolVolumeStateHot,
+			initialAcls:    []file.VolumePoolNfsExportOptions{rw(ipA), rw(ipB)},
+			nodeID:         "node-a",
+			wantMask:       "ipAcls",
+			wantFinalState: file.VolumePoolVolumeStateHot,
+		},
+		{
+			name:           "HTTP 404 on HOT to WARM PATCH returns OK",
+			initialState:   file.VolumePoolVolumeStateHot,
+			initialAcls:    []file.VolumePoolNfsExportOptions{rw(ipA)},
+			nodeID:         "node-a",
+			patchReply:     apiErrorReply(http.StatusNotFound, "NOT_FOUND", "volume not found"),
+			wantCode:       codes.OK,
+			wantMask:       "state,ipAcls",
+			wantPatchState: file.VolumePoolVolumeStateWarm,
+			wantPatchAcls:  "[]",
+			wantFinalState: file.VolumePoolVolumeStateHot,
+		},
+		{
+			name:           "busy HTTP 400 on HOT to WARM PATCH returns Aborted",
+			initialState:   file.VolumePoolVolumeStateHot,
+			initialAcls:    []file.VolumePoolNfsExportOptions{rw(ipA)},
+			nodeID:         "node-a",
+			patchReply:     apiErrorReply(http.StatusBadRequest, "FAILED_PRECONDITION", "another operation is in progress"),
+			wantCode:       codes.Aborted,
+			wantMask:       "state,ipAcls",
+			wantPatchState: file.VolumePoolVolumeStateWarm,
+			wantPatchAcls:  "[]",
+			wantFinalState: file.VolumePoolVolumeStateHot,
+		},
+		{
+			name:           "allowlist HTTP 400 on HOT to WARM PATCH returns FailedPrecondition with hint",
+			initialState:   file.VolumePoolVolumeStateHot,
+			initialAcls:    []file.VolumePoolNfsExportOptions{rw(ipA)},
+			nodeID:         "node-a",
+			patchReply:     apiErrorReply(http.StatusBadRequest, "FAILED_PRECONDITION", "Volume Freeze and Thaw APIs are not enabled"),
+			wantCode:       codes.FailedPrecondition,
+			wantMsg:        volumePoolFreezeThawAllowlistHint,
+			wantMask:       "state,ipAcls",
+			wantPatchState: file.VolumePoolVolumeStateWarm,
+			wantPatchAcls:  "[]",
+			wantFinalState: file.VolumePoolVolumeStateHot,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu             sync.Mutex
+				state          = tc.initialState
+				ipAcls         = tc.initialAcls
+				gotMask        string
+				gotRawBody     map[string]json.RawMessage
+				patchCount     int
+				unexpectedReqs []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.URL.Path != "/v1beta1/"+testPublishVolumeName {
+					unexpectedReqs = append(unexpectedReqs, r.Method+" "+r.URL.String())
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				switch r.Method {
+				case http.MethodGet:
+					vol := map[string]any{
+						"name":     testPublishVolumeName,
+						"state":    state,
+						"quotaMib": "1024",
+						"ipAcls":   ipAcls,
+					}
+					if state == file.VolumePoolVolumeStateHot {
+						vol["mountPoint"] = map[string]string{"ipAddress": "10.1.1.9", "mountName": "vol_src"}
+					}
+					w.Header().Set("Content-Type", "application/json")
+					json.NewEncoder(w).Encode(vol)
+				case http.MethodPatch:
+					patchCount++
+					gotMask = r.URL.Query().Get("updateMask")
+					raw, err := io.ReadAll(r.Body)
+					if err != nil {
+						unexpectedReqs = append(unexpectedReqs, "read PATCH body: "+err.Error())
+					}
+					if err := json.Unmarshal(raw, &gotRawBody); err != nil {
+						unexpectedReqs = append(unexpectedReqs, "decode PATCH raw body: "+err.Error())
+					}
+					if tc.patchReply != nil {
+						w.Header().Set("Content-Type", tc.patchReply.contentType)
+						w.WriteHeader(tc.patchReply.code)
+						io.WriteString(w, tc.patchReply.body)
+						return
+					}
+					var body struct {
+						State  string                            `json:"state"`
+						IpAcls []file.VolumePoolNfsExportOptions `json:"ipAcls"`
+					}
+					if err := json.Unmarshal(raw, &body); err != nil {
+						unexpectedReqs = append(unexpectedReqs, "decode PATCH body: "+err.Error())
+					}
+					if body.State != "" {
+						state = body.State
+					}
+					ipAcls = body.IpAcls
+					vol := map[string]any{
+						"name":     testPublishVolumeName,
+						"state":    state,
+						"quotaMib": "1024",
+						"ipAcls":   ipAcls,
+					}
+					if state == file.VolumePoolVolumeStateHot {
+						vol["mountPoint"] = map[string]string{"ipAddress": "10.1.1.9", "mountName": "vol_src"}
+					}
+					w.Header().Set("Content-Type", "application/json")
+					json.NewEncoder(w).Encode(vol)
+				default:
+					unexpectedReqs = append(unexpectedReqs, r.Method+" "+r.URL.String())
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer srv.Close()
+
+			cs, _ := newVolumePoolTestController(t)
+			svc, err := file.NewGCFSService("test", srv.Client(), srv.URL+"/", "")
+			if err != nil {
+				t.Fatalf("NewGCFSService() error = %v", err)
+			}
+			cs.config.fileService = svc
+			cs.config.features.FeatureVolumePools.WarmEnabled = true
+			cs.config.volumePoolNodes = &volumePoolNodes{ips: fakeNodeIPs{"node-a": ipA, "node-b": ipB}}
+
+			_, err = cs.ControllerUnpublishVolume(ctx, &csi.ControllerUnpublishVolumeRequest{VolumeId: testPublishVolumeID, NodeId: tc.nodeID})
+			expectCode(t, err, tc.wantCode)
+			if tc.wantMsg != "" && !strings.Contains(status.Convert(err).Message(), tc.wantMsg) {
+				t.Errorf("error message = %q, want it to contain %q", status.Convert(err).Message(), tc.wantMsg)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(unexpectedReqs) != 0 {
+				t.Errorf("unexpected API requests: %v", unexpectedReqs)
+			}
+			if patchCount != 1 {
+				t.Fatalf("PATCH count = %d, want 1", patchCount)
+			}
+			if gotMask != tc.wantMask {
+				t.Errorf("updateMask = %q, want %q", gotMask, tc.wantMask)
+			}
+			if tc.wantPatchState != "" {
+				if got, want := string(gotRawBody["state"]), fmt.Sprintf("%q", tc.wantPatchState); got != want {
+					t.Errorf("PATCH state = %s, want %s", got, want)
+				}
+			}
+			if tc.wantPatchAcls != "" {
+				if got := string(gotRawBody["ipAcls"]); got != tc.wantPatchAcls {
+					t.Errorf("PATCH ipAcls = %s, want %s", got, tc.wantPatchAcls)
+				}
+			}
+			if state != tc.wantFinalState {
+				t.Errorf("final volume state = %q, want %q", state, tc.wantFinalState)
 			}
 		})
 	}

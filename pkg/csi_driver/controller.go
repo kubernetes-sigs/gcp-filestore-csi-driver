@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
@@ -154,6 +155,9 @@ type capacityRangeForTier struct {
 type controllerServer struct {
 	csi.UnimplementedControllerServer
 	config *controllerServerConfig
+	// unfreezeWg tracks detached unfreeze goroutines so unit tests can wait
+	// deterministically for them to exit after RPC calls finish.
+	unfreezeWg sync.WaitGroup
 }
 
 type controllerServerConfig struct {
