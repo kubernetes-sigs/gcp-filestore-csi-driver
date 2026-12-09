@@ -98,6 +98,34 @@ func TestCsiDriverConfigMatchesCsiDriver(t *testing.T) {
 	}
 }
 
+func TestDeployScriptConstantsMatchCsiDriver(t *testing.T) {
+	driver := readYAML(t, csiDriverFile)
+	b, err := os.ReadFile("deploy.sh")
+	if err != nil {
+		t.Fatalf("reading deploy.sh: %v", err)
+	}
+	script := string(b)
+
+	want := map[string]string{
+		"CSI_DRIVER_NAME":     getString(t, driver, "metadata", "name"),
+		"CSI_DRIVER_ID":       getString(t, driver, "driverName"),
+		"CSI_CONTROLLER_HOST": getString(t, driver, "controllerEndpoint", "host"),
+		"CSI_CONTROLLER_PORT": fmt.Sprintf("%v", get(t, driver, "controllerEndpoint", "port")),
+		"CSI_TLS_SERVER_NAME": getString(t, driver, "tls", "serverName"),
+	}
+	for k, wantVal := range want {
+		re := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(k) + `="?([^"\n]+)"?$`)
+		m := re.FindStringSubmatch(script)
+		if m == nil {
+			t.Errorf("deploy.sh does not define %s", k)
+			continue
+		}
+		if m[1] != wantVal {
+			t.Errorf("deploy.sh %s = %q, want %q (from %s)", k, m[1], wantVal, csiDriverFile)
+		}
+	}
+}
+
 func TestKustomizationExcludesSubstrateAPIResources(t *testing.T) {
 	k := readYAML(t, kustomizationFile)
 	for _, forbidden := range []string{csiDriverConfigFile, csiDriverFile} {
@@ -238,6 +266,22 @@ echo "kubectl $*"
 			forbidOutput: []string{"create csi-driver"},
 		},
 		{
+			name: "v1.0.x cluster with v1.0.x kubectl-ate that exits 1 with unknown subcommand uses CSIDriverConfig and warns",
+			args: []string{"--project-id", "p1"},
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 0
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo 'Error: unknown subcommand "csi-drivers" for "kubectl-ate get"' >&2
+  exit 1
+fi
+echo "kubectl $*"
+`,
+			wantOutput:   []string{"does not support 'csi-drivers'", "Applying Substrate CSIDriverConfig CRD"},
+			forbidOutput: []string{"create csi-driver"},
+		},
+		{
 			name: "v1.0.x cluster with old kubectl-ate that prints help on exit 0 uses CSIDriverConfig and warns",
 			args: []string{"--project-id", "p1"},
 			kubectlBody: `
@@ -301,8 +345,9 @@ if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
   exit 1
 fi
 `,
-			wantErr:    true,
-			wantOutput: []string{"Neither the Substrate v1.1+ CsiDriver API nor the v1.0.x csidriverconfigs.ate.dev CRD is available"},
+			wantErr:      true,
+			wantOutput:   []string{"Neither the Substrate v1.1+ CsiDriver API nor the v1.0.x csidriverconfigs.ate.dev CRD is available"},
+			forbidOutput: []string{"Configuring Service Account", "Applying Substrate Filestore CSI Driver Overlay"},
 		},
 		{
 			name: "fails loudly on PermissionDenied during CsiDriver API probe instead of falling back",
@@ -332,8 +377,9 @@ if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
   exit 0
 fi
 `,
-			wantErr:    true,
-			wantOutput: []string{"--storageclass-name / STORAGECLASS_NAME is only for Substrate v1.0.x"},
+			wantErr:      true,
+			wantOutput:   []string{"--storageclass-name / STORAGECLASS_NAME is only for Substrate v1.0.x"},
+			forbidOutput: []string{"Configuring Service Account", "Applying Substrate Filestore CSI Driver Overlay"},
 		},
 		{
 			name:         "rejects --external-volume-class on Substrate v1.0.x cluster",
@@ -344,8 +390,9 @@ if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
   exit 0
 fi
 `,
-			wantErr:    true,
-			wantOutput: []string{"--external-volume-class / EXTERNAL_VOLUME_CLASS requires Substrate v1.1+"},
+			wantErr:      true,
+			wantOutput:   []string{"--external-volume-class / EXTERNAL_VOLUME_CLASS requires Substrate v1.1+"},
+			forbidOutput: []string{"Configuring Service Account", "Applying Substrate Filestore CSI Driver Overlay"},
 		},
 		{
 			name: "fails with guidance when ExternalVolumes preview gate is disabled",

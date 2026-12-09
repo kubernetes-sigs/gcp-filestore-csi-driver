@@ -132,7 +132,89 @@ echo "   - GCP Service Account  : ${GCP_SERVICE_ACCOUNT}"
 [[ -n "$STORAGECLASS_NAME" ]] && echo "   - StorageClass Name    : ${STORAGECLASS_NAME}"
 echo "================================================================="
 
-# 2. Configure Service Account & IAM Bindings
+# 2. Detect Substrate CSI Registration API (read-only, before mutating IAM or the cluster)
+HAS_CRD=false
+if kubectl get crd csidriverconfigs.ate.dev >/dev/null 2>&1; then
+  HAS_CRD=true
+fi
+
+HAS_ATE_API=false
+MISSING_KUBECTL_ATE=false
+OLD_KUBECTL_ATE=false
+
+if command -v kubectl-ate >/dev/null 2>&1; then
+  probe_err_file="$(mktemp)"
+  probe_rc=0
+  probe_out="$(kubectl ate get csi-drivers -o json 2>"${probe_err_file}")" || probe_rc=$?
+  probe_err="$(cat "${probe_err_file}")"
+  rm -f "${probe_err_file}"
+
+  if [[ "${probe_rc}" -eq 0 ]]; then
+    trimmed_out="${probe_out#"${probe_out%%[![:space:]]*}"}"
+    if [[ "${trimmed_out}" == "{"* ]]; then
+      HAS_ATE_API=true
+    else
+      # Older kubectl-ate binaries without requireSubcommand print help with exit 0.
+      OLD_KUBECTL_ATE=true
+    fi
+  elif [[ "${probe_err}" == *"unknown subcommand"* ]]; then
+    # Substrate v1.0.x kubectl-ate rejects unknown subcommands with exit 1.
+    OLD_KUBECTL_ATE=true
+  elif [[ "${probe_err}" == *"code = Unimplemented"* ]]; then
+    # Substrate v1.0.x ate-api-server does not implement ListCsiDrivers.
+    HAS_ATE_API=false
+  else
+    echo "" >&2
+    echo "❌ [ERROR] Failed to probe Substrate CsiDriver API via 'kubectl ate get csi-drivers -o json':" >&2
+    printf '%s\n' "${probe_err}" >&2
+    exit 1
+  fi
+else
+  MISSING_KUBECTL_ATE=true
+fi
+
+if [[ "${HAS_ATE_API}" == "true" ]]; then
+  SUBSTRATE_MODE="v1.1"
+  if [[ "${HAS_CRD}" == "true" ]]; then
+    echo "ℹ️  Detected Substrate v1.1+ CsiDriver API (ignoring leftover csidriverconfigs.ate.dev CRD)."
+  fi
+elif [[ "${HAS_CRD}" == "true" ]]; then
+  SUBSTRATE_MODE="v1.0"
+  if [[ "${OLD_KUBECTL_ATE}" == "true" ]]; then
+    echo "⚠️  Warning: kubectl-ate does not support 'csi-drivers'. Using CSIDriverConfig CRD (Substrate v1.0.x)." >&2
+    echo "   If this cluster was upgraded to Substrate v1.1+, upgrade kubectl-ate and re-run this script." >&2
+  elif [[ "${MISSING_KUBECTL_ATE}" == "true" ]]; then
+    echo "ℹ️  kubectl-ate not found; using CSIDriverConfig CRD (Substrate v1.0.x)."
+    echo "   If this cluster was upgraded to Substrate v1.1+, install kubectl-ate and re-run this script."
+  fi
+else
+  echo "" >&2
+  echo "❌ [ERROR] Neither the Substrate v1.1+ CsiDriver API nor the v1.0.x csidriverconfigs.ate.dev CRD is available." >&2
+  if [[ "${MISSING_KUBECTL_ATE}" == "true" ]]; then
+    echo "   Install kubectl-ate (v1.1+) from https://github.com/agent-substrate/substrate and ensure it is on your PATH," >&2
+    echo "   or verify that Substrate is deployed on this cluster." >&2
+  elif [[ "${OLD_KUBECTL_ATE}" == "true" ]]; then
+    echo "   Your kubectl-ate binary does not support 'csi-drivers'. Upgrade kubectl-ate to v1.1+ and re-run." >&2
+  else
+    echo "   Deploy Substrate on this cluster before running this script." >&2
+  fi
+  exit 1
+fi
+
+if [[ "${SUBSTRATE_MODE}" == "v1.1" && -n "${STORAGECLASS_NAME:-}" && -z "${EXTERNAL_VOLUME_CLASS:-}" ]]; then
+  echo "" >&2
+  echo "❌ [ERROR] --storageclass-name / STORAGECLASS_NAME is only for Substrate v1.0.x." >&2
+  echo "   This cluster serves Substrate v1.1+; use --external-volume-class / EXTERNAL_VOLUME_CLASS instead." >&2
+  exit 1
+fi
+if [[ "${SUBSTRATE_MODE}" == "v1.0" && -n "${EXTERNAL_VOLUME_CLASS:-}" && -z "${STORAGECLASS_NAME:-}" ]]; then
+  echo "" >&2
+  echo "❌ [ERROR] --external-volume-class / EXTERNAL_VOLUME_CLASS requires Substrate v1.1+." >&2
+  echo "   This cluster serves Substrate v1.0.x (CSIDriverConfig CRD); use --storageclass-name / STORAGECLASS_NAME instead." >&2
+  exit 1
+fi
+
+# 3. Configure Service Account & IAM Bindings
 echo "🔐 Configuring Service Account & IAM Bindings..."
 
 if [[ "${CUSTOM_GSA_PROVIDED}" == "false" ]]; then
@@ -175,90 +257,17 @@ gcloud iam service-accounts add-iam-policy-binding "${GCP_SERVICE_ACCOUNT}" \
     --member="serviceAccount:${PROJECT_ID}.svc.id.goog[gcp-filestore-csi-driver/gcp-filestore-csi-controller-sa]" \
     --condition=None >/dev/null 2>&1 || true
 
-# 3. Render serviceaccount_patch.yaml from template
+# 4. Render serviceaccount_patch.yaml from template
 echo "⚙️  Generating serviceaccount_patch.yaml with service account '${GCP_SERVICE_ACCOUNT}'..."
 sed -e "s|\${GCP_SERVICE_ACCOUNT}|${GCP_SERVICE_ACCOUNT}|g" \
     "${SCRIPT_DIR}/serviceaccount_patch.yaml.tmpl" > "${SCRIPT_DIR}/serviceaccount_patch.yaml"
 
-# 4. Apply Kustomize Overlay
+# 5. Apply Kustomize Overlay
 echo "📦 Applying Substrate Filestore CSI Driver Overlay via Kustomize..."
 kubectl apply -k "${SCRIPT_DIR}"
 
-# 5. Detect Substrate CSI Registration API (v1.1+ CsiDriver API vs v1.0.x CSIDriverConfig CRD)
-HAS_CRD=false
-if kubectl get crd csidriverconfigs.ate.dev >/dev/null 2>&1; then
-  HAS_CRD=true
-fi
-
-HAS_ATE_API=false
-MISSING_KUBECTL_ATE=false
-OLD_KUBECTL_ATE=false
-
-if command -v kubectl-ate >/dev/null 2>&1; then
-  probe_err_file="$(mktemp)"
-  probe_rc=0
-  probe_out="$(kubectl ate get csi-drivers -o json 2>"${probe_err_file}")" || probe_rc=$?
-  probe_err="$(cat "${probe_err_file}")"
-  rm -f "${probe_err_file}"
-
-  if [[ "${probe_rc}" -eq 0 ]]; then
-    trimmed_out="${probe_out#"${probe_out%%[![:space:]]*}"}"
-    if [[ "${trimmed_out}" == "{"* ]]; then
-      HAS_ATE_API=true
-    else
-      # Older kubectl-ate (v1.0.x) lacks the csi-drivers subcommand and prints help with exit 0.
-      OLD_KUBECTL_ATE=true
-    fi
-  elif [[ "${probe_err}" == *"code = Unimplemented"* ]]; then
-    # Substrate v1.0.x ate-api-server does not implement ListCsiDrivers.
-    HAS_ATE_API=false
-  else
-    echo "" >&2
-    echo "❌ [ERROR] Failed to probe Substrate CsiDriver API via 'kubectl ate get csi-drivers -o json':" >&2
-    printf '%s\n' "${probe_err}" >&2
-    exit 1
-  fi
-else
-  MISSING_KUBECTL_ATE=true
-fi
-
-if [[ "${HAS_ATE_API}" == "true" ]]; then
-  SUBSTRATE_MODE="v1.1"
-  if [[ "${HAS_CRD}" == "true" ]]; then
-    echo "ℹ️  Detected Substrate v1.1+ CsiDriver API (ignoring leftover csidriverconfigs.ate.dev CRD)."
-  fi
-elif [[ "${HAS_CRD}" == "true" ]]; then
-  SUBSTRATE_MODE="v1.0"
-  if [[ "${OLD_KUBECTL_ATE}" == "true" ]]; then
-    echo "⚠️  Warning: kubectl-ate does not support 'csi-drivers'. Using CSIDriverConfig CRD (Substrate v1.0.x)." >&2
-    echo "   If this cluster was upgraded to Substrate v1.1+, upgrade kubectl-ate and re-run this script." >&2
-  elif [[ "${MISSING_KUBECTL_ATE}" == "true" ]]; then
-    echo "ℹ️  kubectl-ate not found; using CSIDriverConfig CRD (Substrate v1.0.x)."
-    echo "   If this cluster was upgraded to Substrate v1.1+, install kubectl-ate and re-run this script."
-  fi
-else
-  echo "" >&2
-  echo "❌ [ERROR] Neither the Substrate v1.1+ CsiDriver API nor the v1.0.x csidriverconfigs.ate.dev CRD is available." >&2
-  if [[ "${MISSING_KUBECTL_ATE}" == "true" ]]; then
-    echo "   Install kubectl-ate (v1.1+) from https://github.com/agent-substrate/substrate and ensure it is on your PATH," >&2
-    echo "   or verify that Substrate is deployed on this cluster." >&2
-  elif [[ "${OLD_KUBECTL_ATE}" == "true" ]]; then
-    echo "   Your kubectl-ate binary does not support 'csi-drivers'. Upgrade kubectl-ate to v1.1+ and re-run." >&2
-  else
-    echo "   Deploy Substrate on this cluster before running this script." >&2
-  fi
-  exit 1
-fi
-
 # 6. Register CSI Driver and Optional VolumePool Class
 if [[ "${SUBSTRATE_MODE}" == "v1.1" ]]; then
-  if [[ -n "${STORAGECLASS_NAME:-}" && -z "${EXTERNAL_VOLUME_CLASS:-}" ]]; then
-    echo "" >&2
-    echo "❌ [ERROR] --storageclass-name / STORAGECLASS_NAME is only for Substrate v1.0.x." >&2
-    echo "   This cluster serves Substrate v1.1+; use --external-volume-class / EXTERNAL_VOLUME_CLASS instead." >&2
-    exit 1
-  fi
-
   echo "🔌 Registering Substrate CsiDriver '${CSI_DRIVER_NAME}'..."
   if create_out="$(kubectl ate --preview create csi-driver -f "${SCRIPT_DIR}/csi_driver.yaml" 2>&1)"; then
     printf '%s\n' "${create_out}"
@@ -365,13 +374,6 @@ if [[ "${SUBSTRATE_MODE}" == "v1.1" ]]; then
     fi
   fi
 else
-  if [[ -n "${EXTERNAL_VOLUME_CLASS:-}" && -z "${STORAGECLASS_NAME:-}" ]]; then
-    echo "" >&2
-    echo "❌ [ERROR] --external-volume-class / EXTERNAL_VOLUME_CLASS requires Substrate v1.1+." >&2
-    echo "   This cluster serves Substrate v1.0.x (CSIDriverConfig CRD); use --storageclass-name / STORAGECLASS_NAME instead." >&2
-    exit 1
-  fi
-
   echo "🔌 Applying Substrate CSIDriverConfig CRD (Substrate v1.0.x)..."
   kubectl apply -f "${SCRIPT_DIR}/csi_driver_config.yaml"
 
