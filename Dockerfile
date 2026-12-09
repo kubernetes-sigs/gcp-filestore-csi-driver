@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # Build driver go binary
-FROM --platform=$BUILDPLATFORM golang:1.27.4 as builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5 as builder
 
 ARG STAGINGVERSION
 ARG TARGETPLATFORM
