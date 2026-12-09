@@ -189,7 +189,7 @@ Run this on a test cluster only. `rotation_test_patch.yaml` sets `maxExpirationS
 
 By default, the driver keeps its earlier behavior: every volume gets the VolumePool's default volume quota (1024 MiB unless the VolumePool sets another), and its PV shows the capacity that was asked for. With `--feature-volume-pool-quota=true` on the controller, the driver instead creates each volume with the capacity that it is asked for, a PVC's storage request or the capacity in an actor's external volume template, rounded up to a whole MiB. Substrate and Kubernetes always ask for a capacity.
 
-`controller_patch.yaml` doesn't set `--feature-volume-pool-quota` yet: the driver image that this overlay pins predates the flag, and the driver exits at startup on a flag that it doesn't know. Once the overlay pins an image that has the flag, add `--feature-volume-pool-quota=true` to the `gcp-filestore-driver` args in `controller_patch.yaml`. To turn per-volume sizing off again without rolling back the driver, for example on a project that isn't allowlisted for volume quota updates, remove the flag or set it to `false`.
+`controller_patch.yaml` doesn't set `--feature-volume-pool-quota` by default. To enable per-volume sizing, add `--feature-volume-pool-quota=true` to the `gcp-filestore-driver` args in `controller_patch.yaml`. To turn per-volume sizing off again without rolling back the driver, for example on a project that isn't allowlisted for volume quota updates, remove the flag or set it to `false`.
 
 With `--feature-volume-pool-quota=true`:
 

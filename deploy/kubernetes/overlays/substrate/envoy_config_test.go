@@ -17,7 +17,7 @@ limitations under the License.
 // Package substrate holds tests for the GKE Agent Substrate overlay manifests.
 //
 // The tests guard the Envoy mTLS sidecar configuration against regressing to
-// a setup where Envoy does not reload rotated certificates (b/586528501).
+// a setup where Envoy does not reload rotated certificates.
 // Envoy honours watched_directory only when a TlsCertificate or
 // CertificateValidationContext is delivered through SDS, so the serving
 // certificate and the client CA bundle must stay in file-based SDS secrets
@@ -346,7 +346,7 @@ func TestEnvoyCertificatesUseSDSWithWatchedDirectory(t *testing.T) {
 		"private_key":        true,
 		"watched_directory":  true,
 	}, "envoy.yaml"); len(found) > 0 {
-		t.Errorf("envoy.yaml has inline TLS file fields at %v; deliver them through file-based SDS so Envoy reloads rotated files (b/586528501)", found)
+		t.Errorf("envoy.yaml has inline TLS file fields at %v; deliver them through file-based SDS so Envoy reloads rotated files", found)
 	}
 
 	// The admin API is unauthenticated (it can drain listeners and dump

@@ -34,4 +34,4 @@ namespace: gcp-filestore-csi-driver
 images:
 - name: registry.k8s.io/cloud-provider-gcp/gcp-filestore-csi-driver
   newName: gcr.io/gke-release/gcp-filestore-csi-driver
-  digest: sha256:a85eae676f5e6a82a3606762cc5e3adcf3f3c99c31f399c2dbde47abcd4ef39b
+  digest: sha256:ba07f5d667dfa0dcdeedb768d30a1f4986d7cb5bb22f1cf19e494efd29faa592 # v1.14.4-gke.0

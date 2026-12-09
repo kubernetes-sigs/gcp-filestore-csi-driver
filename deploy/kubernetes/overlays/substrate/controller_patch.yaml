@@ -16,7 +16,7 @@
 #    - Envoy serves the pod's servicedns certificate (servicedns-certs volume) and verifies
 #      the client against the podidentity CA bundle (podidentity-ca volume). Kubelet rotates
 #      both in place, and envoy_configmap.yaml delivers them through file-based SDS with
-#      watched_directory so Envoy picks up the new files without a restart (b/586528501).
+#      watched_directory so Envoy picks up the new files without a restart.
 #    - The Envoy image is pinned by tag and digest. When bumping it, keep the SDS and
 #      watched_directory configuration in envoy_configmap.yaml and run envoy_config_test.go.
 #
