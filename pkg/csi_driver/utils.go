@@ -71,7 +71,7 @@ func NewNodeServiceCapability(cap csi.NodeServiceCapability_RPC_Type) *csi.NodeS
 }
 
 func logGRPC(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-	klog.V(5).Infof("GRPC call: %s, GRPC request: %+v", info.FullMethod, pbSanitizer.StripSecrets(req).String())
+	klog.V(5).Infof("GRPC call: %s, GRPC request: %s", info.FullMethod, sanitizeGRPCRequest(req))
 	resp, err := handler(ctx, req)
 	if err != nil {
 		klog.Errorf("GRPC call: %s, GRPC error: %v", info.FullMethod, err.Error())
@@ -79,6 +79,17 @@ func logGRPC(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, h
 		klog.V(5).Infof("GRPC call: %s, GRPC response: %+v", info.FullMethod, resp)
 	}
 	return resp, err
+}
+
+// sanitizeGRPCRequest wraps req in a lazy fmt.Stringer that formats req as
+// one-line JSON with the value of every CSI secret field replaced by
+// "***stripped***". Returning fmt.Stringer instead of string defers JSON
+// serialization until klog.V(5) is enabled. CSI 1.x messages mark their secret
+// fields, such as the secrets of NodePublishVolumeRequest, with the csi_secret
+// option, which StripSecrets recognizes. StripSecretsCSI03 matches only CSI 0.3
+// field names that end in "_secrets", so it doesn't strip them.
+func sanitizeGRPCRequest(req interface{}) fmt.Stringer {
+	return pbSanitizer.StripSecrets(req)
 }
 
 // IsIpWithinRange checks if an ip address is within the given ip range.
