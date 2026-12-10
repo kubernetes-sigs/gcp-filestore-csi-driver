@@ -226,12 +226,16 @@ func (s *controllerServer) handleCreateVolumePoolVolume(ctx context.Context, req
 		return nil, s.deleteCreatedWarmVolumePoolVolume(ctx, volumeName)
 	}
 
-	capacityBytes, err := s.volumePoolCapacityBytes(ctx, poolVol, created, req.GetCapacityRange(), quotaMib, volumeName)
-	if err != nil {
+	// Check mountability before capacity, however the volume was found (new or
+	// existing): a volume that isn't ready to mount (such as CREATING, an
+	// unknown state, or missing a mount point) may not yet report its final
+	// quota and should fail with Aborted rather than a capacity error, and an
+	// existing WARM, or COLD, volume should fail with FailedPrecondition.
+	if err := checkVolumePoolVolumeMountable(poolVol); err != nil {
 		return nil, err
 	}
-	// Check the volume however it was found: new, or existing.
-	if err := checkVolumePoolVolumeMountable(poolVol); err != nil {
+	capacityBytes, err := s.volumePoolCapacityBytes(ctx, poolVol, created, req.GetCapacityRange(), quotaMib, volumeName)
+	if err != nil {
 		return nil, err
 	}
 
