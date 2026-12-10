@@ -241,6 +241,10 @@ func TestDeployScript(t *testing.T) {
 if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
   exit 0
 fi
+# The StorageClass doesn't exist yet. deploy_sh_test.go covers existing classes.
+if [[ "$1 $2" == "get storageclass" ]]; then
+  exit 0
+fi
 echo "kubectl $*"
 if [[ "$*" == *"apply -f -"* ]]; then
   cat >/dev/null
@@ -335,6 +339,25 @@ fi
 `,
 			wantOutput:   []string{"ignoring leftover csidriverconfigs.ate.dev CRD", "kubectl ate --preview create csi-driver", "kubectl ate --preview create external-volume-class -f -"},
 			forbidOutput: []string{"csi_driver_config.yaml", "Creating StorageClass"},
+		},
+		{
+			name: "v1.1+ cluster ignores --replace-storageclass with a note",
+			args: []string{"--project-id", "p1", "--volumepool-location", "us-central1", "--volumepool-name", "vp1", "--external-volume-class", "my-vp", "--replace-storageclass"},
+			kubectlBody: `
+if [[ "$*" == "get crd csidriverconfigs.ate.dev" ]]; then
+  exit 1
+fi
+if [[ "$1" == "ate" && "$*" == *"get csi-drivers"* ]]; then
+  echo "{}"
+  exit 0
+fi
+echo "kubectl $*"
+if [[ "$1" == "ate" && "$*" == *"-f -"* ]]; then
+  cat >/dev/null
+fi
+`,
+			wantOutput:   []string{"applies only to Substrate v1.0.x StorageClasses; ignoring it", "kubectl ate --preview create external-volume-class -f -", "Deployment complete!"},
+			forbidOutput: []string{"get storageclass", "replace --force"},
 		},
 		{
 			name:         "fails when neither CsiDriver API nor CSIDriverConfig CRD is available",

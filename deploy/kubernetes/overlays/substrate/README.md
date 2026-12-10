@@ -64,6 +64,7 @@ You can pass these as command-line flags or environment variables. Command-line 
 | `-v`, `--volumepool-name`| `VOLUMEPOOL_NAME` | No | — | Optional. VolumePool name for automated class generation. |
 | `--external-volume-class`| `EXTERNAL_VOLUME_CLASS`| No | `substrate-volumepool` | Optional (Substrate v1.1+). Custom `ExternalVolumeClass` name (DNS-1123 label, no dots). If omitted when VolumePool flags are set, you will be prompted interactively. |
 | `-c`, `--storageclass-name`| `STORAGECLASS_NAME`| No | `substrate-volumepool-sc` | Optional (Substrate v1.0.x). Custom `StorageClass` name. If omitted when VolumePool flags are set, you will be prompted interactively. |
+| `--replace-storageclass` | `REPLACE_STORAGECLASS` (`true` or `false`; other values are rejected) | No | — | Optional (Substrate v1.0.x). If the StorageClass already exists and only its `parameters.mount-options` differs from the template, delete and re-create it with the template's settings. See [Re-running `deploy.sh`](#re-running-deploysh). Ignored, with a note, on Substrate v1.1+ clusters. |
 
 ---
 
@@ -82,6 +83,27 @@ The included `deploy.sh` script automates IAM Workload Identity setup, applies t
 ```
 
 *Note: If you provide `--volumepool-location` and `--volumepool-name`, the deployment script prompts for a class name (or uses the version default) and registers it automatically.*
+
+#### Re-running `deploy.sh`
+
+On Substrate v1.1+ clusters, `deploy.sh` keeps an existing `ExternalVolumeClass` whose spec matches the template. `ExternalVolumeClass` resources are immutable, so if one exists with a different spec, `deploy.sh` exits `1` and prints the `kubectl ate delete external-volume-class` command to recreate it.
+
+On Substrate v1.0.x clusters, when `--volumepool-location` and `--volumepool-name` are set and the StorageClass already exists, `deploy.sh` first compares its immutable fields (`provisioner`, `parameters`, `reclaimPolicy` and `volumeBindingMode`) with the template. Unless only `parameters.mount-options` differs, it then validates the apply with `kubectl apply --dry-run=server` before changing anything:
+
+| Existing StorageClass | `deploy.sh` behavior | Exit code |
+| :--- | :--- | :--- |
+| None | Creates the StorageClass | `0` |
+| Same settings, or only mutable fields differ | Applies the template | `0` |
+| Only `parameters.mount-options` differs | Leaves the class unchanged, warns and prints the same command with `--replace-storageclass` added (no dry run) | `0` |
+| Only `parameters.mount-options` differs, with `--replace-storageclass` | Checks that you can delete and create StorageClasses, warns if it's the cluster's default StorageClass, prints the current class, then deletes and re-creates the class with the template's settings (`kubectl replace --force`) | `0` |
+| Only `parameters.mount-options` differs, with `--replace-storageclass`, but `deploy.sh` can't confirm that you can delete and create StorageClasses | Leaves the class unchanged and prints an error | `1` |
+| Another immutable field differs (for example `volume-pool`, `reclaimPolicy`, `volumeBindingMode`), alone or with `mount-options` | Leaves the class unchanged and prints the API error, even with `--replace-storageclass` | `1` |
+| Another provisioner | Leaves the class unchanged (use another `--storageclass-name`) and prints an error | `1` |
+| RBAC, webhook, or API error | Prints the API error | `1` |
+
+The "another immutable field" row assumes the class was created with `kubectl apply`, as `deploy.sh` does. If a class created with `kubectl create` has an extra `parameters` key that the template doesn't have, `kubectl apply` keeps that key, so `deploy.sh` applies the template and exits `0`.
+
+While `--replace-storageclass` replaces a StorageClass, creating Substrate actors that use it fails, and new PVCs that use it stay `Pending` until it's re-created. Before replacing it, `deploy.sh` prints the current class to stderr. To restore it, save that output to a file and run `kubectl create -f <file>`, or `kubectl replace --force -f <file>` if the class still exists. If the delete succeeds but the create fails, for example because an admission webhook rejects it, restore the class that way: re-running `deploy.sh` creates it from the template only if the failure was temporary. Settings that aren't in the template, such as labels, annotations (including `storageclass.kubernetes.io/is-default-class`), `mountOptions` or `allowedTopologies`, are dropped. If the class is the cluster's default StorageClass, `deploy.sh` warns and prints the `kubectl annotate` command that restores `is-default-class`. For zero downtime, re-run with a new `--storageclass-name` instead. Existing PVs and their volumes aren't changed: they keep the options they were created with. Volume Pool NFSv3 volumes created without mount options get the driver's defaults (`vers=3,proto=tcp,mountproto=tcp`) when they're next staged on a node; volumes that are still staged keep their current options until they're unstaged.
 
 ### Option B: Manual Deployment via Kustomize
 1. Render `serviceaccount_patch.yaml` from template:
