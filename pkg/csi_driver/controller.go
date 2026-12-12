@@ -93,6 +93,7 @@ const (
 	ParamReservedIPRange           = "reserved-ip-range"
 	ParamConnectMode               = "connect-mode"
 	ParamPscEndpointProject        = "psc-endpoint-project"
+	ParamAddressMode               = "address-mode"
 	paramMultishare                = "multishare"
 	ParamInstanceEncryptionKmsKey  = "instance-encryption-kms-key"
 	ParamMultishareInstanceScLabel = "instance-storageclass-label"
@@ -752,6 +753,7 @@ func (s *controllerServer) generateNewFileInstance(name string, capBytes int64, 
 	network := defaultNetwork
 	connectMode := directPeering
 	pscEndpointProject := ""
+	addressMode := ""
 	reservedIPRange := ""
 	reservedIPV4CIDR := ""
 	kmsKeyName := ""
@@ -787,6 +789,11 @@ func (s *controllerServer) generateNewFileInstance(name string, capBytes int64, 
 			}
 		case ParamPscEndpointProject:
 			pscEndpointProject = v
+		case ParamAddressMode:
+			if err := validateAddressModeParam(v); err != nil {
+				return nil, err
+			}
+			addressMode = v
 		case ParamInstanceEncryptionKmsKey:
 			kmsKeyName = v
 		case ParamReservedIPV4CIDR:
@@ -818,6 +825,9 @@ func (s *controllerServer) generateNewFileInstance(name string, capBytes int64, 
 			ParamPscEndpointProject,
 		)
 	}
+	if err := validateAddressModeForConnectMode(addressMode, connectMode); err != nil {
+		return nil, err
+	}
 
 	switch fileProtocol {
 	case v4_1FileProtocol:
@@ -848,6 +858,7 @@ func (s *controllerServer) generateNewFileInstance(name string, capBytes int64, 
 			Name:               network,
 			ConnectMode:        connectMode,
 			PscEndpointProject: pscEndpointProject,
+			AddressMode:        addressMode,
 		},
 		Volume: file.Volume{
 			Name:      newInstanceVolume,
@@ -887,7 +898,11 @@ func (s *controllerServer) fileInstanceToCSIVolume(instance *file.ServiceInstanc
 	case v3FileProtocol:
 		resp.VolumeContext[attrFileProtocol] = v3FileProtocol
 		if s.config.features.FeatureLockRelease.Enabled && strings.ToLower(instance.Tier) == enterpriseTier {
-			resp.VolumeContext[attrSupportLockRelease] = "true"
+			if supportsLockRelease(instance.Network.Ip, instance.Network.AddressMode) {
+				resp.VolumeContext[attrSupportLockRelease] = "true"
+			} else {
+				klog.V(4).Infof("Skipping lock release for IPv6 Filestore instance %s", instance.Name)
+			}
 		}
 	default:
 		resp.VolumeContext[attrFileProtocol] = v3FileProtocol

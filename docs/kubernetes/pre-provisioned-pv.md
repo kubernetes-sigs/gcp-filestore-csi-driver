@@ -27,7 +27,7 @@ the PVC. If you wish to bind the PV and PVC immediately on PVC creation, change
 **Note:** The `volumeHandle` should be updated
 based on the zone, Filestore instance name, and share name created. `storage` value
 should be generated based on the size of the underlying instance. VolumeAttributes `ip` must
-point to the filestore instance IP, and `volume` must point to the [fileshare](https://cloud.google.com/filestore/docs/reference/rest/v1beta1/projects.locations.instances#FileShareConfig) name.
+point to the filestore instance IP (IPv4 or IPv6; IPv6 addresses are automatically bracketed during NFS mount), and `volume` must point to the [fileshare](https://cloud.google.com/filestore/docs/reference/rest/v1beta1/projects.locations.instances#FileShareConfig) name.
 
 ```bash
 kubectl apply -f ./examples/kubernetes/pre-provision/preprov-pv.yaml

@@ -86,6 +86,10 @@ func NewFakeServiceForMultishare(instances []*MultishareInstance, shares []*Shar
 }
 
 func (manager *fakeServiceManager) CreateInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error) {
+	ip := "1.1.1.1"
+	if obj.Network.AddressMode == AddressModeIPv6 {
+		ip = "fd20::1"
+	}
 	instance := &ServiceInstance{
 		Project:  defaultProject,
 		Location: defaultZone,
@@ -97,10 +101,11 @@ func (manager *fakeServiceManager) CreateInstance(ctx context.Context, obj *Serv
 		},
 		Network: Network{
 			Name:               obj.Network.Name,
-			Ip:                 "1.1.1.1",
+			Ip:                 ip,
 			ReservedIpRange:    obj.Network.ReservedIpRange,
 			ConnectMode:        obj.Network.ConnectMode,
 			PscEndpointProject: obj.Network.PscEndpointProject,
+			AddressMode:        obj.Network.AddressMode,
 		},
 		Labels:           obj.Labels,
 		State:            "READY",
@@ -386,6 +391,7 @@ func (manager *fakeServiceManager) StartCreateShareOp(ctx context.Context, obj *
 			ReservedIpRange:    obj.Parent.Network.ReservedIpRange,
 			ConnectMode:        obj.Parent.Network.ConnectMode,
 			PscEndpointProject: obj.Parent.Network.PscEndpointProject,
+			AddressMode:        obj.Parent.Network.AddressMode,
 		},
 		Labels: obj.Parent.Labels,
 		State:  "READY",

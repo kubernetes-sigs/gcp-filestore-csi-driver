@@ -573,6 +573,7 @@ func (m *MultishareController) generateNewMultishareInstance(instanceName string
 	network := defaultNetwork
 	connectMode := directPeering
 	pscEndpointProject := ""
+	addressMode := ""
 	reservedIPRange := ""
 	reservedIPV4CIDR := ""
 	kmsKeyName := ""
@@ -590,6 +591,11 @@ func (m *MultishareController) generateNewMultishareInstance(instanceName string
 			}
 		case ParamPscEndpointProject:
 			pscEndpointProject = v
+		case ParamAddressMode:
+			if err := validateAddressModeParam(v); err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+			addressMode = v
 		case ParamInstanceEncryptionKmsKey:
 			kmsKeyName = v
 		// Ensure we don't flag the nfsExportOptions param as invalid. Value will be used when creating a new share
@@ -631,6 +637,9 @@ func (m *MultishareController) generateNewMultishareInstance(instanceName string
 			ParamPscEndpointProject,
 		)
 	}
+	if err := validateAddressModeForConnectMode(addressMode, connectMode); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 
 	if tier != enterpriseTier {
 		return nil, status.Errorf(codes.InvalidArgument, "tier %q not supported for multishare volumes", tier)
@@ -662,6 +671,7 @@ func (m *MultishareController) generateNewMultishareInstance(instanceName string
 			Name:               network,
 			ConnectMode:        connectMode,
 			PscEndpointProject: pscEndpointProject,
+			AddressMode:        addressMode,
 		},
 		KmsKeyName:  kmsKeyName,
 		Labels:      labels,
@@ -868,7 +878,11 @@ func (m *MultishareController) generateCSICreateVolumeResponse(instancePrefix st
 		resp.Volume.ContentSource = contentSource
 	}
 	if m.driver.config.FeatureOptions.FeatureLockRelease.Enabled {
-		resp.Volume.VolumeContext[attrSupportLockRelease] = "true"
+		if supportsLockRelease(s.Parent.Network.Ip, s.Parent.Network.AddressMode) {
+			resp.Volume.VolumeContext[attrSupportLockRelease] = "true"
+		} else {
+			klog.V(4).Infof("Skipping lock release for IPv6 multishare instance %s share %s", s.Parent.Name, s.Name)
+		}
 	}
 	if m.featureMaxSharePerInstance {
 		resp.Volume.VolumeContext[attrMaxShareSize] = strconv.Itoa(int(maxShareSizeBytes))

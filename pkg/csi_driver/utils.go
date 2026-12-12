@@ -96,6 +96,47 @@ func IsCIDR(ipRange string) bool {
 	return err == nil
 }
 
+// validateAddressModeParam validates the StorageClass "address-mode" parameter value.
+// An empty value is treated as unset (defaulting to MODE_IPV4).
+func validateAddressModeParam(addressMode string) error {
+	if addressMode == "" || addressMode == file.AddressModeIPv4 || addressMode == file.AddressModeIPv6 {
+		return nil
+	}
+	return fmt.Errorf("address mode can only be one of %q or %q", file.AddressModeIPv4, file.AddressModeIPv6)
+}
+
+// validateAddressModeForConnectMode verifies that addressMode is compatible with connectMode.
+func validateAddressModeForConnectMode(addressMode, connectMode string) error {
+	if addressMode == file.AddressModeIPv6 && connectMode != privateServiceConnect {
+		return fmt.Errorf("%s %q can only be used with %s", ParamAddressMode, file.AddressModeIPv6, privateServiceConnect)
+	}
+	return nil
+}
+
+// isIPv6Address reports whether ipStr is a valid IPv6 address (and not an IPv4 address).
+func isIPv6Address(ipStr string) bool {
+	ip := net.ParseIP(ipStr)
+	return ip != nil && ip.To4() == nil
+}
+
+// supportsLockRelease reports whether the Filestore instance can use NFSv3 lock release.
+// The lock-release RPC encodes client IPs as 32-bit IPv4 addresses and does not support IPv6 instances.
+func supportsLockRelease(ipStr, addressMode string) bool {
+	return !isIPv6Address(ipStr) && addressMode != file.AddressModeIPv6
+}
+
+// formatNFSMountSource formats an NFS mount source as "ip:/share" for IPv4 or
+// "[ip]:/share" for IPv6 addresses, as required by mount.nfs.
+func formatNFSMountSource(ipStr, share string) string {
+	if ip := net.ParseIP(ipStr); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			return fmt.Sprintf("%s:/%s", v4.String(), share)
+		}
+		return fmt.Sprintf("[%s]:/%s", ipStr, share)
+	}
+	return fmt.Sprintf("%s:/%s", ipStr, share)
+}
+
 // bytesToTiB converts bytes to TiB with floating point precision
 func bytesToTiB(bytes int64) float64 {
 	return float64(bytes) / (1024.0 * 1024.0 * 1024.0 * 1024.0)
