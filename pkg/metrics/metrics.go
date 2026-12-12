@@ -43,6 +43,12 @@ const (
 	// NFS lock release metrics.
 	kubeAPIDurationMetricName  = "kube_api_duration_seconds"
 	lockReleaseCountMetricName = "lock_release_count"
+	// volumePoolPublishEvictionCountMetricName counts volume pool volume
+	// publishes that replaced the entry of a node that no longer exists in the volume's IP ACLs.
+	volumePoolPublishEvictionCountMetricName = "volume_pool_publish_eviction_count"
+	// volumePoolUnpublishUnknownNodeCountMetricName counts volume pool volume
+	// unpublishes that left the IP ACLs unchanged because the node's address is unknown.
+	volumePoolUnpublishUnknownNodeCountMetricName = "volume_pool_unpublish_unknown_node_count"
 	// Label op_status_code indicates whether the k8s API operation succeeds or not.
 	labelOpStatusCode = "op_status_code"
 	successStatusCode = "success"
@@ -103,6 +109,22 @@ var (
 		},
 		[]string{labelOpStatusCode, labelResourceType, labelOpType, labelOpSource},
 	)
+
+	volumePoolPublishEvictionCount = metrics.NewCounter(
+		&metrics.CounterOpts{
+			Subsystem: subSystem,
+			Name:      volumePoolPublishEvictionCountMetricName,
+			Help:      "Metric to expose count of volume pool volume publishes that replaced the entry of a node that no longer exists in the volume's IP ACLs.",
+		},
+	)
+
+	volumePoolUnpublishUnknownNodeCount = metrics.NewCounter(
+		&metrics.CounterOpts{
+			Subsystem: subSystem,
+			Name:      volumePoolUnpublishUnknownNodeCountMetricName,
+			Help:      "Metric to expose count of volume pool volume unpublishes that left the volume's IP ACLs unchanged because the address of the node is unknown.",
+		},
+	)
 )
 
 type MetricsManager struct {
@@ -131,6 +153,27 @@ func (mm *MetricsManager) RegisterLockReleaseCountnMetric() {
 
 func (mm *MetricsManager) RegisterKubeAPIDurationMetric() {
 	mm.registry.MustRegister(kubeAPIDurationMilliseconds)
+}
+
+func (mm *MetricsManager) RegisterVolumePoolPublishEvictionCountMetric() {
+	mm.registry.MustRegister(volumePoolPublishEvictionCount)
+}
+
+// RecordVolumePoolPublishEviction counts a volume pool volume publish that
+// replaced the entry of a node that no longer exists in the volume's IP ACLs.
+func (mm *MetricsManager) RecordVolumePoolPublishEviction() {
+	volumePoolPublishEvictionCount.Inc()
+}
+
+func (mm *MetricsManager) RegisterVolumePoolUnpublishUnknownNodeCountMetric() {
+	mm.registry.MustRegister(volumePoolUnpublishUnknownNodeCount)
+}
+
+// RecordVolumePoolUnpublishUnknownNode counts a volume pool volume unpublish
+// that left the volume's IP ACLs unchanged because the address of the node is
+// unknown, so that any entry of the node stays.
+func (mm *MetricsManager) RecordVolumePoolUnpublishUnknownNode() {
+	volumePoolUnpublishUnknownNodeCount.Inc()
 }
 
 func (mm *MetricsManager) registerComponentVersionMetric() {

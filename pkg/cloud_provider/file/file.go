@@ -91,6 +91,8 @@ type PoolVolume struct {
 	// QuotaMib is the volume's quota: the most data, in MiB, that can be
 	// written to it. It is 0 if the API did not report a quota.
 	QuotaMib int64
+	// IpAcls are the volume's IP ACLs: the clients that its share exports to.
+	IpAcls []VolumePoolNfsExportOptions
 }
 
 // Lifecycle states of a volume pool volume, as reported by the Filestore API.
@@ -120,6 +122,11 @@ type VolumePoolVolume struct {
 	// QuotaMib is the volume's quota in MiB. Like every protobuf int64 field,
 	// the API encodes it as a JSON string.
 	QuotaMib int64 `json:"quotaMib,omitempty,string"`
+	// IpAcls are the volume's IP ACLs. CreateVolumePoolVolume never sets them,
+	// so a new volume gets the rules of the share it is bound to or, if the
+	// share sets none, the API's default rule, which lets every private IP
+	// address mount it read-write.
+	IpAcls []VolumePoolNfsExportOptions `json:"ipAcls,omitempty"`
 }
 
 // MinVolumePoolVolumeQuotaMib and MaxVolumePoolVolumeQuotaMib are the smallest
@@ -135,6 +142,7 @@ func (v *VolumePoolVolume) toPoolVolume() *PoolVolume {
 		Name:     v.Name,
 		State:    v.State,
 		QuotaMib: v.QuotaMib,
+		IpAcls:   v.IpAcls,
 	}
 	if v.MountPoint != nil {
 		vol.IpAddress = v.MountPoint.IpAddress
@@ -264,6 +272,7 @@ type Service interface {
 	CreateVolumePoolVolume(ctx context.Context, parentPool string, volumeID string, quotaMib int64) (*PoolVolume, error)
 	GetVolumePoolVolume(ctx context.Context, name string) (*PoolVolume, error)
 	DeleteVolumePoolVolume(ctx context.Context, name string) error
+	UpdateVolumePoolVolumeIpAcls(ctx context.Context, name string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error)
 }
 
 type gcfsServiceManager struct {
@@ -1755,4 +1764,72 @@ func (manager *gcfsServiceManager) DeleteVolumePoolVolume(ctx context.Context, n
 		return volumePoolResponseError(resp, "DeleteVolume")
 	}
 	return nil
+}
+
+// VolumePoolNfsExportOptions is one IP ACL rule of a volume pool volume: the
+// NFS export options for the clients in IpRanges. It mirrors every field of the
+// API's NfsExportOptions, even those that publishing never sets, such as the
+// anon IDs and the network: an update replaces the whole list of rules, so the
+// rules that publishing keeps, such as those set by hand, must be written back
+// exactly as they were read.
+type VolumePoolNfsExportOptions struct {
+	IpRanges        []string `json:"ipRanges,omitempty"`
+	AccessMode      string   `json:"accessMode,omitempty"`
+	SquashMode      string   `json:"squashMode,omitempty"`
+	AnonUid         int64    `json:"anonUid,omitempty,string"`
+	AnonGid         int64    `json:"anonGid,omitempty,string"`
+	SecurityFlavors []string `json:"securityFlavors,omitempty"`
+	Network         string   `json:"network,omitempty"`
+}
+
+// Values of VolumePoolNfsExportOptions.AccessMode, SquashMode and
+// SecurityFlavors.
+const (
+	VolumePoolAccessModeUnspecified = "ACCESS_MODE_UNSPECIFIED"
+	VolumePoolAccessModeReadWrite   = "READ_WRITE"
+	VolumePoolAccessModeReadOnly    = "READ_ONLY"
+	VolumePoolSquashModeUnspecified = "SQUASH_MODE_UNSPECIFIED"
+	VolumePoolSquashModeNoRoot      = "NO_ROOT_SQUASH"
+	VolumePoolSquashModeRoot        = "ROOT_SQUASH"
+	VolumePoolSecurityFlavorAuthSys = "AUTH_SYS"
+	// MaxVolumePoolIpAclRanges is the maximum number of IP ranges accepted in
+	// a single Volume Pool volume's IP ACLs.
+	MaxVolumePoolIpAclRanges = 64
+)
+
+// volumePoolIpAclsUpdate is the body of a request that replaces a volume's IP
+// ACLs. IpAcls has no omitempty: an empty list must be sent to revoke all access.
+type volumePoolIpAclsUpdate struct {
+	Name   string                       `json:"name"`
+	IpAcls []VolumePoolNfsExportOptions `json:"ipAcls"`
+}
+
+// UpdateVolumePoolVolumeIpAcls replaces the IP ACLs of the volume pool volume
+// name with acls and returns the updated volume. An empty acls revokes all
+// client access to the volume. The call is synchronous: when it returns, the
+// volume's share exports to exactly the clients in acls.
+//
+// Like the other Volume Pool calls, it returns an error response as the
+// googleapi error that googleapi.CheckResponse builds, so that the caller can
+// classify it with IsHTTPNotFoundErr, IsAbortedErr and IsFailedPreconditionErr.
+func (manager *gcfsServiceManager) UpdateVolumePoolVolumeIpAcls(ctx context.Context, name string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error) {
+	if acls == nil {
+		acls = []VolumePoolNfsExportOptions{}
+	}
+	reqBody := &volumePoolIpAclsUpdate{Name: name, IpAcls: acls}
+	resp, err := manager.executeRESTRequest(ctx, http.MethodPatch, escapeResourceName(name)+"?updateMask=ipAcls", reqBody)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, volumePoolResponseError(resp, "UpdateVolume")
+	}
+
+	var vol VolumePoolVolume
+	if err := json.NewDecoder(resp.Body).Decode(&vol); err != nil {
+		return nil, fmt.Errorf("failed to decode UpdateVolume response: %w", err)
+	}
+	return vol.toPoolVolume(), nil
 }

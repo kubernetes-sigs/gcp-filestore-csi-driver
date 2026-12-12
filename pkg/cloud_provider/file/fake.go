@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 
@@ -581,10 +582,10 @@ func (manager *fakeServiceManager) CreateVolumePoolVolume(ctx context.Context, p
 		MountName: fmt.Sprintf("vol_%s", volumeID),
 		State:     VolumePoolVolumeStateHot,
 		QuotaMib:  quotaMib,
+		IpAcls:    defaultVolumePoolIpAcls(),
 	}
 	manager.allocatedVolumes[volumeURI] = vol
-	copied := *vol
-	return &copied, nil
+	return copyPoolVolume(vol), nil
 }
 
 func (manager *fakeServiceManager) GetVolumePoolVolume(ctx context.Context, name string) (*PoolVolume, error) {
@@ -594,8 +595,7 @@ func (manager *fakeServiceManager) GetVolumePoolVolume(ctx context.Context, name
 		return nil, FakeVolumePoolError(403, "PERMISSION_DENIED", "permission denied")
 	}
 	if vol, ok := manager.allocatedVolumes[name]; ok {
-		copied := *vol
-		return &copied, nil
+		return copyPoolVolume(vol), nil
 	}
 	// Like Filestore, an AIP-193 error body without an error reason.
 	return nil, FakeVolumePoolError(404, "NOT_FOUND", fmt.Sprintf("volume %q not found", name))
@@ -648,8 +648,7 @@ func FakeAddVolumePoolVolume(svc Service, vol *PoolVolume) error {
 	if manager.allocatedVolumes == nil {
 		manager.allocatedVolumes = make(map[string]*PoolVolume)
 	}
-	copied := *vol
-	manager.allocatedVolumes[vol.Name] = &copied
+	manager.allocatedVolumes[vol.Name] = copyPoolVolume(vol)
 	return nil
 }
 
@@ -671,4 +670,111 @@ func FakeVolumePoolError(httpCode int, canonicalStatus, message string) *googlea
 		Message: message,
 		Body:    string(body),
 	}
+}
+
+// defaultVolumePoolIpAcls returns the IP ACLs that the API gives a new volume
+// when neither the request nor the volume pool's share sets any: read-write
+// access for all private IPv4 ranges.
+func defaultVolumePoolIpAcls() []VolumePoolNfsExportOptions {
+	return []VolumePoolNfsExportOptions{{
+		IpRanges:        []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
+		AccessMode:      VolumePoolAccessModeReadWrite,
+		SquashMode:      VolumePoolSquashModeNoRoot,
+		SecurityFlavors: []string{VolumePoolSecurityFlavorAuthSys},
+	}}
+}
+
+// copyPoolVolume returns a deep copy of vol, so that a caller can't change the
+// fake's stored volume through the slices of the copy it gets.
+func copyPoolVolume(vol *PoolVolume) *PoolVolume {
+	c := *vol
+	c.IpAcls = copyVolumePoolAcls(vol.IpAcls)
+	return &c
+}
+
+// copyVolumePoolAcls returns a deep copy of acls.
+func copyVolumePoolAcls(acls []VolumePoolNfsExportOptions) []VolumePoolNfsExportOptions {
+	if acls == nil {
+		return nil
+	}
+	c := make([]VolumePoolNfsExportOptions, len(acls))
+	for i, acl := range acls {
+		c[i] = acl
+		c[i].IpRanges = append([]string(nil), acl.IpRanges...)
+		c[i].SecurityFlavors = append([]string(nil), acl.SecurityFlavors...)
+	}
+	return c
+}
+
+// UpdateVolumePoolVolumeIpAcls replaces a volume's IP ACLs like the API does,
+// and fails with the same HTTP errors:
+//   - a missing volume gives HTTP 404 NOT_FOUND;
+//   - only HOT volumes, and volumes with no reported state, can be updated:
+//     any other state gives HTTP 400 FAILED_PRECONDITION;
+//   - the rules must be valid, or the update gives HTTP 400 INVALID_ARGUMENT:
+//     every entry has IP ranges, which are IPv4, at most 64 in all and no two
+//     equal, and anon IDs come only with ROOT_SQUASH.
+//
+// Like the API, it compares IP ranges as networks, an address being a /32 one:
+// x and x/32 are equal, and so are 10.0.0.1/8 and 10.0.0.0/8, while ranges that
+// only overlap, such as 10.0.0.0/8 and 10.0.0.0/16, are allowed.
+func (manager *fakeServiceManager) UpdateVolumePoolVolumeIpAcls(ctx context.Context, name string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error) {
+	manager.volumePoolMu.Lock()
+	defer manager.volumePoolMu.Unlock()
+	vol, ok := manager.allocatedVolumes[name]
+	if !ok {
+		return nil, FakeVolumePoolError(404, "NOT_FOUND", fmt.Sprintf("volume %q not found", name))
+	}
+	switch vol.State {
+	case "", VolumePoolVolumeStateUnspecified, VolumePoolVolumeStateHot:
+	default:
+		return nil, FakeVolumePoolError(400, "FAILED_PRECONDITION", fmt.Sprintf("fake: volume %q is %s; only HOT volumes can have their IP ACLs updated", name, vol.State))
+	}
+
+	var networks []string
+	for _, acl := range acls {
+		if len(acl.IpRanges) == 0 {
+			return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", "fake: IP ranges must be set in NFS export options")
+		}
+		for _, r := range acl.IpRanges {
+			network, ok := ipv4Network(r)
+			if !ok {
+				return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", fmt.Sprintf("fake: %q is not an IPv4 address or range", r))
+			}
+			networks = append(networks, network)
+		}
+		if (acl.AnonUid != 0 || acl.AnonGid != 0) && acl.SquashMode != VolumePoolSquashModeRoot {
+			return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", "fake: anon IDs require ROOT_SQUASH")
+		}
+	}
+	if len(networks) > MaxVolumePoolIpAclRanges {
+		return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", fmt.Sprintf("fake: %d IP ranges, at most %d are allowed", len(networks), MaxVolumePoolIpAclRanges))
+	}
+	seen := map[string]bool{}
+	for _, network := range networks {
+		if seen[network] {
+			return nil, FakeVolumePoolError(400, "INVALID_ARGUMENT", fmt.Sprintf("fake: IP range %s was used multiple times, only one use is allowed", network))
+		}
+		seen[network] = true
+	}
+
+	vol.IpAcls = copyVolumePoolAcls(acls)
+	return copyPoolVolume(vol), nil
+}
+
+// ipv4Network returns the IPv4 address or range r as the network that the API
+// compares IP ranges as: an address is a /32 network, and a range is reduced to
+// its network address. ok is false if r isn't an IPv4 address or range.
+func ipv4Network(r string) (network string, ok bool) {
+	if ip := net.ParseIP(r); ip != nil {
+		if ip.To4() == nil {
+			return "", false
+		}
+		r += "/32"
+	}
+	ip, ipNet, err := net.ParseCIDR(r)
+	if err != nil || ip.To4() == nil {
+		return "", false
+	}
+	return ipNet.String(), true
 }

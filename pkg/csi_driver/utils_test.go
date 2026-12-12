@@ -17,8 +17,157 @@ limitations under the License.
 package driver
 
 import (
+	"context"
+	"strings"
 	"testing"
+
+	csi "github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc"
+	"k8s.io/klog/v2"
 )
+
+type countingJSONMarshaler struct {
+	calls int
+}
+
+func (m *countingJSONMarshaler) MarshalJSON() ([]byte, error) {
+	m.calls++
+	return []byte(`{"marker":"marshaled"}`), nil
+}
+
+func TestSanitizeGRPCRequest(t *testing.T) {
+	tests := []struct {
+		name         string
+		req          interface{}
+		secret       string
+		kept         string
+		keptOf       []string
+		wantStripped bool
+	}{
+		{
+			name: "NodePublishVolume secrets are stripped",
+			req: &csi.NodePublishVolumeRequest{
+				VolumeId:   "node-publish-volume-id",
+				TargetPath: "/var/lib/kubelet/pods/pod-a/volumes/target",
+				Secrets:    map[string]string{"password": "node-publish-secret-value"},
+			},
+			secret:       "node-publish-secret-value",
+			kept:         "node-publish-volume-id",
+			wantStripped: true,
+		},
+		{
+			name: "ControllerPublishVolume secrets are stripped",
+			req: &csi.ControllerPublishVolumeRequest{
+				VolumeId: "controller-publish-volume-id",
+				NodeId:   "controller-publish-node-id",
+				Secrets:  map[string]string{"token": "controller-publish-secret-value"},
+			},
+			secret:       "controller-publish-secret-value",
+			kept:         "controller-publish-node-id",
+			wantStripped: true,
+		},
+		{
+			name: "CreateVolume secrets are stripped",
+			req: &csi.CreateVolumeRequest{
+				Name:    "create-volume-name",
+				Secrets: map[string]string{"key": "create-volume-secret-value"},
+			},
+			secret:       "create-volume-secret-value",
+			kept:         "create-volume-name",
+			wantStripped: true,
+		},
+		{
+			name: "DeleteVolume without secrets is logged as is",
+			req:  &csi.DeleteVolumeRequest{VolumeId: "delete-volume-id"},
+			kept: "delete-volume-id",
+		},
+		{
+			name: "ControllerUnpublishVolume without secrets is logged as is",
+			req: &csi.ControllerUnpublishVolumeRequest{
+				VolumeId: "controller-unpublish-volume-id",
+				NodeId:   "controller-unpublish-node-id",
+			},
+			kept: "controller-unpublish-node-id",
+		},
+		{
+			name: "nil request does not panic",
+			req:  nil,
+			kept: "null",
+		},
+		{
+			name:   "typed nil proto request does not panic",
+			req:    (*csi.NodePublishVolumeRequest)(nil),
+			keptOf: []string{"null", "{}"},
+		},
+		{
+			name: "non-proto request does not panic",
+			req:  struct{ Label string }{Label: "non-proto-label"},
+			kept: "non-proto-label",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeGRPCRequest(tc.req).String()
+			if tc.secret != "" && strings.Contains(got, tc.secret) {
+				t.Errorf("sanitizeGRPCRequest().String() = %q, want the secret value %q stripped", got, tc.secret)
+			}
+			if gotStripped := strings.Contains(got, "***stripped***"); gotStripped != tc.wantStripped {
+				t.Errorf("sanitizeGRPCRequest().String() = %q, contains ***stripped*** = %t, want %t", got, gotStripped, tc.wantStripped)
+			}
+			if tc.kept != "" && !strings.Contains(got, tc.kept) {
+				t.Errorf("sanitizeGRPCRequest().String() = %q, want the non-secret value %q kept", got, tc.kept)
+			}
+			if len(tc.keptOf) > 0 {
+				matched := false
+				for _, want := range tc.keptOf {
+					if strings.Contains(got, want) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					t.Errorf("sanitizeGRPCRequest().String() = %q, want one of %q", got, tc.keptOf)
+				}
+			}
+		})
+	}
+}
+
+func TestSanitizeGRPCRequest_Lazy(t *testing.T) {
+	m := &countingJSONMarshaler{}
+	s := sanitizeGRPCRequest(m)
+	if m.calls != 0 {
+		t.Fatalf("sanitizeGRPCRequest() marshaled %d times before String(), want 0", m.calls)
+	}
+
+	if !klog.V(5).Enabled() {
+		wantResp := &csi.DeleteVolumeResponse{}
+		gotResp, err := logGRPC(
+			context.Background(),
+			m,
+			&grpc.UnaryServerInfo{FullMethod: "/csi.v1.Controller/DeleteVolume"},
+			func(context.Context, interface{}) (interface{}, error) {
+				return wantResp, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("logGRPC() error = %v, want nil", err)
+		}
+		if gotResp != wantResp {
+			t.Fatalf("logGRPC() response = %v, want %v", gotResp, wantResp)
+		}
+		if m.calls != 0 {
+			t.Fatalf("logGRPC() marshaled request %d times with V(5) disabled, want 0", m.calls)
+		}
+	}
+
+	if got := s.String(); !strings.Contains(got, "marshaled") {
+		t.Fatalf("sanitizeGRPCRequest().String() = %q, want marshaled JSON", got)
+	}
+	if m.calls != 1 {
+		t.Fatalf("sanitizeGRPCRequest().String() marshaled %d times, want 1", m.calls)
+	}
+}
 
 func TestValidateAndBuildPerformanceConfig_NoParams(t *testing.T) {
 	tests := []struct {
