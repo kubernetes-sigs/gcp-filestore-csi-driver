@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/go-cmp/cmp"
@@ -2816,6 +2817,331 @@ func TestCreateVolume_VolumePoolNilVolume(t *testing.T) {
 			}
 			if got := fs.calls["DeleteVolumePoolVolume"]; got != 0 {
 				t.Errorf("DeleteVolumePoolVolume called %d times, want 0", got)
+			}
+		})
+	}
+}
+
+// TestCreateVolume_VolumePoolWarm checks CreateVolume with
+// --feature-volume-pool-warm, for a volume that the create returns and for
+// an existing one that it finds after HTTP 409 or 429: a WARM or COLD volume is
+// returned without a mount point, with an empty ip in its volume ID and no ip
+// or volume in its volume context, and is never deleted; a HOT volume is
+// returned as without the flag; and a volume that is being created, that is in
+// an unknown state, or that has no mount point gives Aborted. Without the
+// flag, TestCreateVolume_VolumePoolVolumeState and
+// TestCreateVolume_VolumePoolWarmCleanup apply.
+func TestCreateVolume_VolumePoolWarm(t *testing.T) {
+	ctx := context.Background()
+	const poolPath = "projects/test-project/locations/us-central1/volumePools/my-pool"
+	const volName = "state-vol"
+	states := []struct {
+		name       string
+		state      string
+		mountPoint bool
+		wantCode   codes.Code
+	}{
+		{name: "WARM", state: file.VolumePoolVolumeStateWarm},
+		{name: "COLD", state: file.VolumePoolVolumeStateCold},
+		{name: "HOT", state: file.VolumePoolVolumeStateHot, mountPoint: true},
+		{name: "unspecified", state: file.VolumePoolVolumeStateUnspecified, mountPoint: true},
+		{name: "HOT without a mount point", state: file.VolumePoolVolumeStateHot, wantCode: codes.Aborted},
+		{name: "unspecified without a mount point", state: file.VolumePoolVolumeStateUnspecified, wantCode: codes.Aborted},
+		{name: "no state reported, without a mount point", state: "", wantCode: codes.Aborted},
+		{name: "CREATING", state: file.VolumePoolVolumeStateCreating, wantCode: codes.Aborted},
+		{name: "unknown state with a mount point", state: "DELETING", mountPoint: true, wantCode: codes.Aborted},
+	}
+	// createErr is the create's error for an existing volume, which is then
+	// looked up; nil: the create returns a new volume.
+	modes := []struct {
+		name      string
+		createErr error
+	}{
+		{name: "new"},
+		{name: "existing after 409 ALREADY_EXISTS", createErr: file.FakeVolumePoolError(http.StatusConflict, "ALREADY_EXISTS", "volume already exists")},
+		{name: "existing after 429 RESOURCE_EXHAUSTED", createErr: file.FakeVolumePoolError(http.StatusTooManyRequests, "RESOURCE_EXHAUSTED", "no available volumes in the pool")},
+	}
+	for _, quotaEnabled := range []bool{false, true} {
+		for _, mode := range modes {
+			for _, st := range states {
+				t.Run(fmt.Sprintf("quota=%t/%s/%s", quotaEnabled, mode.name, st.name), func(t *testing.T) {
+					cs, fs := newVolumePoolTestController(t)
+					cs.config.features.FeatureVolumePools.WarmEnabled = true
+					cs.config.features.FeatureVolumePools.QuotaEnabled = quotaEnabled
+					vol := func(name string) *file.PoolVolume {
+						v := &file.PoolVolume{Name: name, State: st.state, QuotaMib: 3072}
+						if st.mountPoint {
+							v.IpAddress, v.MountName = "10.1.1.9", "vol_state"
+						}
+						return v
+					}
+					if mode.createErr != nil {
+						fs.createVolume = func(context.Context, string, string, int64) (*file.PoolVolume, error) { return nil, mode.createErr }
+						fs.getVolume = func(_ context.Context, name string) (*file.PoolVolume, error) { return vol(name), nil }
+					} else {
+						fs.createVolume = func(_ context.Context, parent, id string, _ int64) (*file.PoolVolume, error) {
+							return vol(parent + "/volumes/" + id), nil
+						}
+					}
+					req := newVolumePoolCreateRequest(volName, poolPath)
+					req.CapacityRange = &csi.CapacityRange{RequiredBytes: 2 * util.Gb}
+					req.Parameters[paramMountOptions] = "nconnect=8"
+
+					resp, err := cs.CreateVolume(ctx, req)
+					if got := status.Code(err); got != st.wantCode {
+						t.Fatalf("got error code %v, want %v (error: %v)", got, st.wantCode, err)
+					}
+					if got := fs.calls["DeleteVolumePoolVolume"]; got != 0 {
+						t.Errorf("DeleteVolumePoolVolume called %d times, want 0", got)
+					}
+					if st.wantCode != codes.OK {
+						return
+					}
+					wantIP := ""
+					wantContext := map[string]string{attrFileProtocol: v3FileProtocol, attrMountOptions: "nconnect=8"}
+					if st.mountPoint {
+						wantIP = "10.1.1.9"
+						wantContext[attrIP], wantContext[attrVolume] = "10.1.1.9", "vol_state"
+					}
+					if got, want := resp.GetVolume().GetVolumeId(), buildVolumePoolVolumeID(poolPath, volName, wantIP); got != want {
+						t.Errorf("VolumeId = %q, want %q", got, want)
+					}
+					if diff := cmp.Diff(wantContext, resp.GetVolume().GetVolumeContext()); diff != "" {
+						t.Errorf("VolumeContext mismatch (-want +got):\n%s", diff)
+					}
+					// Without the quota flag, the required capacity; with it,
+					// the volume's quota.
+					wantCapacity := int64(2 * util.Gb)
+					if quotaEnabled {
+						wantCapacity = 3 * util.Gb
+					}
+					if got := resp.GetVolume().GetCapacityBytes(); got != wantCapacity {
+						t.Errorf("CapacityBytes = %d, want %d", got, wantCapacity)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestCreateVolume_VolumePoolWarmQuotaMismatch checks that, with
+// --feature-volume-pool-warm and --feature-volume-pool-quota, a WARM volume
+// that the create returns with a quota outside the requested capacity range is
+// deleted once, on a context detached from the request, and CreateVolume fails
+// with Internal, as for a HOT one, while an existing COLD volume whose quota
+// doesn't match gives AlreadyExists and is never deleted.
+func TestCreateVolume_VolumePoolWarmQuotaMismatch(t *testing.T) {
+	const poolPath = "projects/test-project/locations/us-central1/volumePools/my-pool"
+	const volName = "quota-vol"
+	volumePath := poolPath + "/volumes/" + volName
+	newController := func(t *testing.T) (*controllerServer, *volumePoolTestService) {
+		cs, fs := newVolumePoolTestController(t)
+		cs.config.features.FeatureVolumePools.WarmEnabled = true
+		cs.config.features.FeatureVolumePools.QuotaEnabled = true
+		return cs, fs
+	}
+	newReq := func() *csi.CreateVolumeRequest {
+		req := newVolumePoolCreateRequest(volName, poolPath)
+		req.CapacityRange = &csi.CapacityRange{RequiredBytes: 5 * util.Gb}
+		return req
+	}
+
+	t.Run("created WARM", func(t *testing.T) {
+		cs, fs := newController(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		fs.createVolume = func(_ context.Context, parent, id string, _ int64) (*file.PoolVolume, error) {
+			// The CO gives up right after the create.
+			cancel()
+			return &file.PoolVolume{Name: parent + "/volumes/" + id, State: file.VolumePoolVolumeStateWarm, QuotaMib: 1024}, nil
+		}
+		var deleted []string
+		var deleteCtxErr error
+		fs.deleteVolume = func(c context.Context, name string) error {
+			deleted = append(deleted, name)
+			deleteCtxErr = c.Err()
+			return nil
+		}
+		_, err := cs.CreateVolume(ctx, newReq())
+		if got := status.Code(err); got != codes.Internal || !strings.Contains(err.Error(), "less than required capacity") {
+			t.Fatalf("CreateVolume() error = %v (code %v), want Internal for the quota", err, got)
+		}
+		if !slices.Equal(deleted, []string{volumePath}) {
+			t.Errorf("deleted %q, want exactly [%q]", deleted, volumePath)
+		}
+		if deleteCtxErr != nil {
+			t.Errorf("delete context error = %v, want a live context", deleteCtxErr)
+		}
+	})
+
+	t.Run("existing COLD", func(t *testing.T) {
+		cs, fs := newController(t)
+		fs.createVolume = func(context.Context, string, string, int64) (*file.PoolVolume, error) {
+			return nil, file.FakeVolumePoolError(http.StatusConflict, "ALREADY_EXISTS", "volume already exists")
+		}
+		fs.getVolume = func(_ context.Context, name string) (*file.PoolVolume, error) {
+			return &file.PoolVolume{Name: name, State: file.VolumePoolVolumeStateCold, QuotaMib: 1024}, nil
+		}
+		_, err := cs.CreateVolume(context.Background(), newReq())
+		if got := status.Code(err); got != codes.AlreadyExists {
+			t.Fatalf("CreateVolume() error = %v (code %v), want AlreadyExists", err, got)
+		}
+		if got := fs.calls["DeleteVolumePoolVolume"]; got != 0 {
+			t.Errorf("DeleteVolumePoolVolume called %d times, want 0", got)
+		}
+	})
+}
+
+// TestCreateVolume_VolumePoolIDWithinSubstrateLimits checks that the volume ID
+// and volume context that CreateVolume returns, with and without a mount
+// point, pass the checks that Substrate makes before it records a volume: the
+// ID is non-empty and at most 256 bytes long, without control characters,
+// such as tabs and line breaks, or leading or trailing whitespace, and every
+// volume context key is non-empty. It uses the longest project ID, volume pool
+// name and volume name, and the longest IPv4 address.
+func TestCreateVolume_VolumePoolIDWithinSubstrateLimits(t *testing.T) {
+	project := "p" + strings.Repeat("0", 29)
+	const location = "northamerica-northeast1-a"
+	pool := "v" + strings.Repeat("0", 62)
+	volName := "v" + strings.Repeat("1", 62)
+	poolPath := fmt.Sprintf("projects/%s/locations/%s/volumePools/%s", project, location, pool)
+	for _, tc := range []struct {
+		name  string
+		state string
+		ip    string
+	}{
+		{name: "WARM volume, without a mount point", state: file.VolumePoolVolumeStateWarm},
+		{name: "COLD volume, without a mount point", state: file.VolumePoolVolumeStateCold},
+		{name: "HOT volume with the longest IPv4 address", state: file.VolumePoolVolumeStateHot, ip: "255.255.255.255"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs, fs := newVolumePoolTestController(t)
+			cs.config.features.FeatureVolumePools.WarmEnabled = true
+			fs.createVolume = func(_ context.Context, parent, id string, _ int64) (*file.PoolVolume, error) {
+				vol := &file.PoolVolume{Name: parent + "/volumes/" + id, State: tc.state}
+				if tc.ip != "" {
+					vol.IpAddress, vol.MountName = tc.ip, "share_"+strings.Repeat("9", 57)
+				}
+				return vol, nil
+			}
+			resp, err := cs.CreateVolume(context.Background(), newVolumePoolCreateRequest(volName, poolPath))
+			if err != nil {
+				t.Fatalf("CreateVolume() error = %v", err)
+			}
+			id := resp.GetVolume().GetVolumeId()
+			if id == "" || len(id) > 256 || strings.TrimSpace(id) != id || strings.ContainsFunc(id, unicode.IsControl) {
+				t.Errorf("volume ID %q (%d bytes) fails Substrate's checks", id, len(id))
+			}
+			if !strings.HasSuffix(id, "?ip="+tc.ip) {
+				t.Errorf("volume ID %q, want it to end in ?ip=%s", id, tc.ip)
+			}
+			for key := range resp.GetVolume().GetVolumeContext() {
+				if key == "" {
+					t.Errorf("volume context %v has an empty key", resp.GetVolume().GetVolumeContext())
+				}
+			}
+			parent, gotVolume, gotIP, err := parseVolumePoolVolumeID(id)
+			if err != nil || parent != poolPath || gotVolume != volName || gotIP != tc.ip {
+				t.Errorf("parseVolumePoolVolumeID(%q) = %q, %q, %q, %v; want %q, %q, %q, nil", id, parent, gotVolume, gotIP, err, poolPath, volName, tc.ip)
+			}
+		})
+	}
+}
+
+// TestVolumePoolVolumeID_EmptyIP checks that a volume ID with an empty ip, as
+// CreateVolume returns for a WARM or COLD volume, round-trips through the
+// parser and names the volume.
+func TestVolumePoolVolumeID_EmptyIP(t *testing.T) {
+	const poolPath = "projects/test-project/locations/us-central1/volumePools/my-pool"
+	id := buildVolumePoolVolumeID(poolPath, "pvc-1", "")
+	if want := "volumepool://test-project/us-central1/my-pool/volumes/pvc-1?ip="; id != want {
+		t.Fatalf("buildVolumePoolVolumeID() = %q, want %q", id, want)
+	}
+	parent, volID, ip, err := parseVolumePoolVolumeID(id)
+	if err != nil || parent != poolPath || volID != "pvc-1" || ip != "" {
+		t.Errorf("parseVolumePoolVolumeID(%q) = %q, %q, %q, %v; want %q, %q, \"\", nil", id, parent, volID, ip, err, poolPath, "pvc-1")
+	}
+	if name, err := volumePoolVolumeNameFromID(id); err != nil || name != poolPath+"/volumes/pvc-1" {
+		t.Errorf("volumePoolVolumeNameFromID(%q) = %q, %v; want %q, nil", id, name, err, poolPath+"/volumes/pvc-1")
+	}
+}
+
+// TestDeleteVolume_VolumePoolBusy checks that DeleteVolume returns Aborted, the
+// CSI spec's answer for an operation pending for the volume, when the API
+// refuses to delete a volume that another operation holds, such as the backup
+// that follows a freeze, with or without --feature-volume-pool-warm, and that
+// other answers keep their codes.
+func TestDeleteVolume_VolumePoolBusy(t *testing.T) {
+	const poolPath = "projects/test-project/locations/us-central1/volumePools/my-pool"
+	volumeID := buildVolumePoolVolumeID(poolPath, "test-vol", "10.1.1.1")
+	failedPrecondition := func(msg string) error {
+		return file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", msg)
+	}
+	for _, tc := range []struct {
+		name      string
+		warm      bool
+		deleteErr error
+		want      codes.Code
+	}{
+		{name: "another operation is in progress", deleteErr: failedPrecondition(`volume "test-vol" cannot be deleted: another operation is in progress on it`), want: codes.Aborted},
+		{name: "another operation is in progress, with warm flag on", warm: true, deleteErr: failedPrecondition(`volume "test-vol" cannot be deleted: another operation is in progress on it`), want: codes.Aborted},
+		{name: "ongoing operation", deleteErr: failedPrecondition("Volume has an ongoing operation"), want: codes.Aborted},
+		{name: "another FAILED_PRECONDITION", deleteErr: failedPrecondition(`volume "test-vol" cannot be deleted in its current state`), want: codes.FailedPrecondition},
+		{name: "busy wording with INVALID_ARGUMENT", deleteErr: file.FakeVolumePoolError(http.StatusBadRequest, "INVALID_ARGUMENT", "another operation is in progress"), want: codes.InvalidArgument},
+		{name: "already deleted", deleteErr: file.FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", "volume not found"), want: codes.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs, fs := newVolumePoolTestController(t)
+			cs.config.features.FeatureVolumePools.WarmEnabled = tc.warm
+			fs.deleteVolume = func(context.Context, string) error { return tc.deleteErr }
+			_, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: volumeID})
+			if got := status.Code(err); got != tc.want {
+				t.Errorf("DeleteVolume() error = %v (code %v), want code %v", err, got, tc.want)
+			}
+			if got := fs.calls["DeleteVolumePoolVolume"]; got != 1 {
+				t.Errorf("DeleteVolumePoolVolume called %d times, want 1", got)
+			}
+		})
+	}
+}
+
+// TestDeleteVolume_SubstrateFallbackID checks DeleteVolume with the ID that
+// Substrate makes up for a volume that it created but couldn't record,
+// substrate-<actor UID>-<volume name>, which isn't a volume pool volume ID: it
+// returns OK without a Volume Pool API call, as for any ID that names no
+// volume, so that deleting the actor doesn't fail forever. A volume pool
+// volume created for such an ID leaks, and must be deleted out of band.
+func TestDeleteVolume_SubstrateFallbackID(t *testing.T) {
+	cs, fs := newVolumePoolTestController(t)
+	cs.config.features.FeatureVolumePools.WarmEnabled = true
+	if _, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: "substrate-00000000-0000-4000-8000-000000000002-fs"}); err != nil {
+		t.Errorf("DeleteVolume() error = %v, want nil", err)
+	}
+	if len(fs.calls) != 0 {
+		t.Errorf("DeleteVolume() made Volume Pool API calls: %v", fs.calls)
+	}
+}
+
+// TestVolumePoolBusyStatusError checks the codes that volumePoolBusyStatusError
+// gives Volume Pool API errors: Aborted for a volume that another operation
+// holds, and volumePoolStatusError's code otherwise.
+func TestVolumePoolBusyStatusError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{name: "busy", err: file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", "another operation is in progress"), want: codes.Aborted},
+		{name: "busy, wrapped", err: fmt.Errorf("delete volume: %w", file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", "Volume has an ongoing operation")), want: codes.Aborted},
+		{name: "other FAILED_PRECONDITION", err: file.FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", "Volume Pools are not enabled in location us-central1"), want: codes.FailedPrecondition},
+		{name: "busy wording with INVALID_ARGUMENT", err: file.FakeVolumePoolError(http.StatusBadRequest, "INVALID_ARGUMENT", "another operation is in progress"), want: codes.InvalidArgument},
+		{name: "409 ABORTED", err: file.FakeVolumePoolError(http.StatusConflict, "ABORTED", "contention"), want: codes.Aborted},
+		{name: "404", err: file.FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", "volume not found"), want: codes.NotFound},
+		{name: "504", err: file.FakeVolumePoolError(http.StatusGatewayTimeout, "DEADLINE_EXCEEDED", "Deadline exceeded."), want: codes.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := status.Code(volumePoolBusyStatusError(tc.err)); got != tc.want {
+				t.Errorf("volumePoolBusyStatusError(%v) code = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}

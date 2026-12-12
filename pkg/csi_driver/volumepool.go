@@ -40,8 +40,9 @@ const (
 	volumePoolURLScheme = "volumepool"
 	volumePoolURLPrefix = volumePoolURLScheme + "://"
 	// volumePoolCleanupTimeout bounds the delete of a volume that CreateVolume
-	// created but can't return: one that came back WARM, or with a quota
-	// outside the requested capacity range.
+	// created but can't return: one that came back WARM, without
+	// --feature-volume-pool-warm, or with a quota outside the requested
+	// capacity range.
 	volumePoolCleanupTimeout = 15 * time.Second
 )
 
@@ -57,13 +58,14 @@ func buildVolumePoolVolumeID(parentPool, volumeID, ipAddress string) string {
 }
 
 func parseVolumePoolVolumeID(volumeID string) (parent, volID, ipAddress string, err error) {
+	// url.Parse lowercases the scheme, so check the exact prefix first:
+	// CreateVolume only returns IDs that start with it.
+	if !strings.HasPrefix(volumeID, volumePoolURLPrefix) {
+		return "", "", "", fmt.Errorf("invalid composite volume ID %q: want the prefix %q", volumeID, volumePoolURLPrefix)
+	}
 	u, err := url.Parse(volumeID)
 	if err != nil {
 		return "", "", "", err
-	}
-
-	if u.Scheme != volumePoolURLScheme {
-		return "", "", "", fmt.Errorf("invalid volume ID scheme %q: expected %q", u.Scheme, volumePoolURLScheme)
 	}
 
 	// Require exactly {project} as the host and
@@ -73,11 +75,11 @@ func parseVolumePoolVolumeID(volumeID string) (parent, volID, ipAddress string, 
 	// identifies the volume without it.
 	if u.Host == "" || u.EscapedPath() != u.Path || u.Opaque != "" || u.User != nil ||
 		strings.Contains(volumeID, "#") {
-		return "", "", "", fmt.Errorf("invalid composite volume ID: %s", volumeID)
+		return "", "", "", fmt.Errorf("invalid composite volume ID: %q", volumeID)
 	}
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
 	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] != "volumes" || parts[3] == "" {
-		return "", "", "", fmt.Errorf("invalid composite volume ID path: %s", volumeID)
+		return "", "", "", fmt.Errorf("invalid composite volume ID path: %q", volumeID)
 	}
 
 	project := u.Host
@@ -91,8 +93,21 @@ func parseVolumePoolVolumeID(volumeID string) (parent, volID, ipAddress string, 
 	return
 }
 
+// isVolumePoolVolumeID reports whether volumeID starts with the exact
+// "volumepool://" prefix that CreateVolume returns.
 func isVolumePoolVolumeID(volumeID string) bool {
 	return strings.HasPrefix(volumeID, volumePoolURLPrefix)
+}
+
+// hasVolumePoolURLScheme reports whether volumeID starts with "volumepool://"
+// in any case. Only ControllerPublishVolume and ControllerUnpublishVolume use
+// it: they route an ID such as "VolumePool://..." into the volume pool path,
+// which refuses it with InvalidArgument because parseVolumePoolVolumeID
+// requires the exact lowercase prefix, instead of returning OK without updating
+// the volume's IP ACLs. Other RPCs keep isVolumePoolVolumeID so their behavior
+// for such IDs is unchanged.
+func hasVolumePoolURLScheme(volumeID string) bool {
+	return len(volumeID) >= len(volumePoolURLPrefix) && strings.EqualFold(volumeID[:len(volumePoolURLPrefix)], volumePoolURLPrefix)
 }
 
 var (
@@ -141,6 +156,27 @@ func volumePoolVolumeName(poolName, volumeID string) string {
 	return fmt.Sprintf("%s/volumes/%s", poolName, volumeID)
 }
 
+// volumePoolVolumeNameFromID returns the resource name of the volume pool
+// volume with CSI volume ID volumeID. It checks and canonicalizes the ID's
+// parts so CreateVolume, DeleteVolume, ControllerPublishVolume and
+// ControllerUnpublishVolume all act on, and lock, the same volume. An ID that
+// doesn't parse, or that names an invalid volume or volume pool, gives
+// InvalidArgument.
+func volumePoolVolumeNameFromID(volumeID string) (string, error) {
+	parent, volID, _, err := parseVolumePoolVolumeID(volumeID)
+	if err != nil {
+		return "", status.Errorf(codes.InvalidArgument, "failed to parse composite volume ID: %v", err)
+	}
+	if err := checkVolumePoolVolumeName(volID); err != nil {
+		return "", err
+	}
+	pool, err := canonicalVolumePoolName(parent)
+	if err != nil {
+		return "", status.Errorf(codes.InvalidArgument, "invalid volume pool in volume ID %q: want volumepool://{project}/{location}/{pool}/volumes/{volume}", volumeID)
+	}
+	return volumePoolVolumeName(pool, volID), nil
+}
+
 // volumePoolStatusError converts an error from a Volume Pool API call to a gRPC
 // status error. An HTTP 409 ABORTED (concurrent claims on the same pool volume)
 // becomes codes.Aborted, which tells the caller that an immediate retry can
@@ -151,7 +187,10 @@ func volumePoolVolumeName(poolName, volumeID string) string {
 // API stopped waiting for the call, whose outcome is then unknown, so it
 // becomes codes.DeadlineExceeded instead of codes.Internal. Everything else,
 // including HTTP 409 ALREADY_EXISTS, keeps the mapping of file.StatusError,
-// which the non-Volume Pool paths also use.
+// which the non-Volume Pool paths also use. DeleteVolume,
+// ControllerPublishVolume and ControllerUnpublishVolume use
+// volumePoolBusyStatusError instead, which returns Aborted for a volume that
+// another operation holds.
 func volumePoolStatusError(err error) error {
 	if file.IsAbortedErr(err) {
 		return status.Error(codes.Aborted, err.Error())
@@ -170,6 +209,75 @@ func volumePoolStatusError(err error) error {
 		klog.Warningf("Volume Pool call failed with HTTP 409 that is not ABORTED, response body: %s", googleErr.Body)
 	}
 	return file.StatusError(err)
+}
+
+// volumePoolBusyStatusError converts an error from a Volume Pool API call to a
+// gRPC status error like volumePoolStatusError, except that the API's
+// FAILED_PRECONDITION for a volume that another operation holds
+// (isVolumePoolVolumeBusy) becomes Aborted: the CSI spec's answer for an
+// operation pending for the volume, which the caller retries once that
+// operation ends. CreateVolume keeps volumePoolStatusError.
+func volumePoolBusyStatusError(err error) error {
+	if isVolumePoolVolumeBusy(err) {
+		return status.Error(codes.Aborted, err.Error())
+	}
+	return volumePoolStatusError(err)
+}
+
+// volumePoolsEnabled reports whether the controller runs with the Volume Pools
+// feature (--feature-volume-pools).
+func (s *controllerServer) volumePoolsEnabled() bool {
+	return s.config.features != nil &&
+		s.config.features.FeatureVolumePools != nil &&
+		s.config.features.FeatureVolumePools.Enabled
+}
+
+// volumePoolWarmEnabled reports whether the controller runs with both
+// --feature-volume-pools and --feature-volume-pool-warm. CreateVolume then
+// returns WARM and COLD volumes, and ControllerUnpublishVolume moves volume
+// pool volumes to WARM when their last IP ACL entry is removed.
+func (s *controllerServer) volumePoolWarmEnabled() bool {
+	return s.volumePoolsEnabled() && s.config.features.FeatureVolumePools.WarmEnabled
+}
+
+// volumePoolBusyPhrases are parts, in lower case, of the messages of the
+// Volume Pool API's HTTP 400 FAILED_PRECONDITION answers for a volume that
+// another operation holds, such as a backup, a restore, a freeze or an
+// unfreeze. Their wording depends on the call.
+var volumePoolBusyPhrases = []string{
+	"another operation is in progress",
+	"in use by another operation",
+	"ongoing operation",
+	"conflicting operation",
+}
+
+// isVolumePoolVolumeBusy reports whether err, the error of a Volume Pool API
+// call, is the API's FAILED_PRECONDITION for a volume that another operation
+// holds. That clears when the other operation ends, so the RPCs that the CO
+// retries on Aborted, such as ControllerPublishVolume, return Aborted for it.
+// The answers carry no machine-readable reason, so the message is matched
+// against volumePoolBusyPhrases. An answer with other wording stays
+// FailedPrecondition, as volumePoolStatusError returns it.
+func isVolumePoolVolumeBusy(err error) bool {
+	return file.IsFailedPreconditionErr(err) && containsVolumePoolBusyPhrase(err.Error())
+}
+
+// containsVolumePoolBusyPhrase reports whether msg, the message of a Volume Pool
+// API answer, contains one of volumePoolBusyPhrases, in any case.
+func containsVolumePoolBusyPhrase(msg string) bool {
+	msg = strings.ToLower(msg)
+	for _, phrase := range volumePoolBusyPhrases {
+		if strings.Contains(msg, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// isVolumePoolNotFound reports whether err, the error of a Volume Pool API
+// call, says that the volume doesn't exist.
+func isVolumePoolNotFound(err error) bool {
+	return file.IsNotFoundErr(err) || file.IsHTTPNotFoundErr(err)
 }
 
 func (s *controllerServer) volumePoolQuotaEnabled() bool {
@@ -218,20 +326,26 @@ func (s *controllerServer) handleCreateVolumePoolVolume(ctx context.Context, req
 	if poolVol == nil {
 		return nil, status.Error(codes.Internal, "the Volume Pool API returned no volume")
 	}
-	// The CO gets no volume ID for a volume that can't be mounted, so it could
-	// never delete one that this call created WARM: delete it now, while still
-	// holding the lock. An existing WARM or COLD volume may hold data, so it is
-	// never deleted.
-	if created && poolVol.State == file.VolumePoolVolumeStateWarm {
+	warmEnabled := s.volumePoolWarmEnabled()
+	// Without --feature-volume-pool-warm, the CO gets no volume ID for a
+	// volume that can't be mounted, so it could never delete one that this
+	// call created WARM: delete it now, while still holding the lock. An
+	// existing WARM or COLD volume may hold data, so it is never deleted.
+	if created && poolVol.State == file.VolumePoolVolumeStateWarm && !warmEnabled {
 		return nil, s.deleteCreatedWarmVolumePoolVolume(ctx, volumeName)
 	}
 
-	// Check mountability before capacity, however the volume was found (new or
-	// existing): a volume that isn't ready to mount (such as CREATING, an
-	// unknown state, or missing a mount point) may not yet report its final
-	// quota and should fail with Aborted rather than a capacity error, and an
-	// existing WARM, or COLD, volume should fail with FailedPrecondition.
-	if err := checkVolumePoolVolumeMountable(poolVol); err != nil {
+	// Check the volume before capacity, however it was found (new or
+	// existing): a volume that isn't ready (such as CREATING, an unknown
+	// state, or a HOT volume without a mount point) may not yet report its
+	// final quota and should fail with Aborted rather than a capacity error,
+	// and without --feature-volume-pool-warm an existing WARM or COLD volume
+	// should fail with FailedPrecondition.
+	checkVolume := checkVolumePoolVolumeMountable
+	if warmEnabled {
+		checkVolume = checkVolumePoolVolumeCreated
+	}
+	if err := checkVolume(poolVol); err != nil {
 		return nil, err
 	}
 	capacityBytes, err := s.volumePoolCapacityBytes(ctx, poolVol, created, req.GetCapacityRange(), quotaMib, volumeName)
@@ -239,12 +353,22 @@ func (s *controllerServer) handleCreateVolumePoolVolume(ctx context.Context, req
 		return nil, err
 	}
 
-	compositeVolumeID := buildVolumePoolVolumeID(poolPath, name, poolVol.IpAddress)
+	// A WARM or COLD volume, which CreateVolume returns only with
+	// --feature-volume-pool-warm, has no mount point: its volume ID has an
+	// empty ip, and its volume context has no ip or volume.
+	// ControllerPublishVolume makes it HOT or unfreezes it, and returns its
+	// mount point in the publish context.
+	mountable := !isVolumePoolStateRestoredByPublish(poolVol.State)
+	var ipAddress string
+	if mountable {
+		ipAddress = poolVol.IpAddress
+	}
+	compositeVolumeID := buildVolumePoolVolumeID(poolPath, name, ipAddress)
 
 	if created {
-		klog.Infof("Successfully created Volume Pool volume: %q, Composite ID: %q, IP: %q, MountName: %q, Capacity: %d bytes", poolVol.Name, compositeVolumeID, poolVol.IpAddress, poolVol.MountName, capacityBytes)
+		klog.Infof("Successfully created Volume Pool volume: %q, Composite ID: %q, State: %q, IP: %q, MountName: %q, Capacity: %d bytes", poolVol.Name, compositeVolumeID, poolVol.State, poolVol.IpAddress, poolVol.MountName, capacityBytes)
 	} else {
-		klog.Infof("Successfully found existing Volume Pool volume: %q, Composite ID: %q, IP: %q, MountName: %q, Capacity: %d bytes", poolVol.Name, compositeVolumeID, poolVol.IpAddress, poolVol.MountName, capacityBytes)
+		klog.Infof("Successfully found existing Volume Pool volume: %q, Composite ID: %q, State: %q, IP: %q, MountName: %q, Capacity: %d bytes", poolVol.Name, compositeVolumeID, poolVol.State, poolVol.IpAddress, poolVol.MountName, capacityBytes)
 	}
 
 	fileProtocol := v3FileProtocol
@@ -259,11 +383,13 @@ func (s *controllerServer) handleCreateVolumePoolVolume(ctx context.Context, req
 			VolumeId:      compositeVolumeID,
 			CapacityBytes: capacityBytes,
 			VolumeContext: map[string]string{
-				attrIP:           poolVol.IpAddress,
-				attrVolume:       poolVol.MountName,
 				attrFileProtocol: fileProtocol,
 			},
 		},
+	}
+	if mountable {
+		resp.Volume.VolumeContext[attrIP] = poolVol.IpAddress
+		resp.Volume.VolumeContext[attrVolume] = poolVol.MountName
 	}
 
 	if mountOpts, ok := req.GetParameters()[paramMountOptions]; ok {
@@ -360,18 +486,59 @@ func hasVolumePoolMountPoint(vol *file.PoolVolume) bool {
 	return vol.IpAddress != "" && vol.MountName != ""
 }
 
+// isVolumePoolStateRestoredByPublish reports whether state is WARM or COLD: a
+// volume in that state has no mount point until ControllerPublishVolume makes
+// it HOT or unfreezes it. Neither this nor isVolumePoolStateServingMountPoint
+// holds for a transitional state, such as CREATING, or a state that this
+// driver doesn't know.
+func isVolumePoolStateRestoredByPublish(state string) bool {
+	return state == file.VolumePoolVolumeStateWarm || state == file.VolumePoolVolumeStateCold
+}
+
+// isVolumePoolStateServingMountPoint reports whether state is one in which the
+// API serves a volume pool volume's mount point: HOT, unspecified, or no state
+// reported. Neither this nor isVolumePoolStateRestoredByPublish holds for a
+// transitional state, such as CREATING, or a state that this driver doesn't
+// know.
+func isVolumePoolStateServingMountPoint(state string) bool {
+	switch state {
+	case "", file.VolumePoolVolumeStateUnspecified, file.VolumePoolVolumeStateHot:
+		return true
+	}
+	return false
+}
+
+// checkVolumePoolVolumeCreated returns nil if CreateVolume can return vol with
+// --feature-volume-pool-warm, and otherwise the error to return for it. A
+// WARM or COLD volume is returned without a mount point:
+// ControllerPublishVolume makes it HOT or unfreezes it. The API creates a
+// volume WARM when its share allows no clients, and a volume with the
+// requested name may have been frozen after an earlier attempt created it. Any
+// other volume must be mountable, as checkVolumePoolVolumeMountable checks: a
+// volume that is being created, that is in a state this driver doesn't know,
+// or that has no mount point gives Aborted.
+func checkVolumePoolVolumeCreated(vol *file.PoolVolume) error {
+	if vol != nil && isVolumePoolStateRestoredByPublish(vol.State) {
+		return nil
+	}
+	return checkVolumePoolVolumeMountable(vol)
+}
+
 // checkVolumePoolVolumeMountable returns nil if vol can be mounted, and
 // otherwise the error to return for it. The API reports a mount point only for
 // HOT and unspecified-state volumes.
 //
 // A COLD or WARM volume gives FailedPrecondition, because it stays so until it
-// is unfrozen or made HOT. The CO then gets no volume ID that it could delete,
-// so the volume must be unfrozen, made HOT or deleted out of band. That
-// happens if a volume with the requested name was frozen after an earlier
-// attempt created it, or if an earlier create made it WARM (which it does when
-// the share it gets allows no clients) and the volume wasn't deleted: that
-// create's response was lost, or the delete failed. A volume that this call's
-// create returned WARM is deleted before this check.
+// is unfrozen or made HOT. Without --feature-volume-pool-warm, the CO then
+// gets no volume ID that it could delete, so the volume must be unfrozen, made
+// HOT or deleted out of band. That happens if a volume with the requested name
+// was frozen after an earlier attempt created it, or if an earlier create made
+// it WARM (which it does when the share it gets allows no clients) and the
+// volume wasn't deleted: that create's response was lost, or the delete
+// failed. A volume that this call's create returned WARM is deleted before
+// this check. With the flag, CreateVolume uses checkVolumePoolVolumeCreated
+// instead, and ControllerPublishVolume handles COLD and WARM volumes before
+// this check.
 //
 // The create returns a new volume HOT or WARM, never CREATING. A lookup reports
 // CREATING only for a volume that is being restored from a backup, which this
@@ -485,23 +652,15 @@ func volumePoolVolumeCapacityBytes(vol *file.PoolVolume, capRange *csi.CapacityR
 func (s *controllerServer) handleDeleteVolumePoolVolume(ctx context.Context, req *csi.DeleteVolumeRequest, volumeID string) (*csi.DeleteVolumeResponse, error) {
 	klog.V(4).Infof("Deleting Volume Pool volume from composite ID: %q", volumeID)
 
-	parent, volID, ipAddress, err := parseVolumePoolVolumeID(volumeID)
+	// The ID came from CreateVolume, which checked its parts. Check them
+	// again, as they become part of the API request path, with the parser
+	// that ControllerPublishVolume and ControllerUnpublishVolume use, so that
+	// all of them act on, and lock, the same volume.
+	name, err := volumePoolVolumeNameFromID(volumeID)
 	if err != nil {
-		klog.Errorf("Failed to parse composite volume ID %q: %v", volumeID, err)
-		return nil, status.Errorf(codes.InvalidArgument, "failed to parse composite volume ID: %v", err)
-	}
-
-	klog.V(4).Infof("Parsed release parameters: parent=%q, volID=%q, ipAddress=%q", parent, volID, ipAddress)
-
-	// The ID came from CreateVolume, which checked both parts. Check them
-	// again, as both become part of the API request path.
-	if err := checkVolumePoolVolumeName(volID); err != nil {
+		klog.Errorf("Invalid composite volume ID %q: %v", volumeID, err)
 		return nil, err
 	}
-	if parent, err = canonicalVolumePoolName(parent); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid volume pool in volume ID %q: want volumepool://{project}/{location}/{pool}/volumes/{volume}", volumeID)
-	}
-	name := volumePoolVolumeName(parent, volID)
 	if acquired := s.config.volumeLocks.TryAcquire(name); !acquired {
 		return nil, status.Errorf(codes.Aborted, util.VolumeOperationAlreadyExistsFmt, name)
 	}
@@ -509,7 +668,10 @@ func (s *controllerServer) handleDeleteVolumePoolVolume(ctx context.Context, req
 
 	if err := s.deleteVolumePoolVolume(ctx, name); err != nil {
 		klog.Errorf("Failed to delete Volume Pool volume %q: %v", volumeID, err)
-		return nil, volumePoolStatusError(err)
+		// The API refuses to delete a volume that another operation, such as
+		// the backup that follows a freeze, holds: Aborted, since the CSI spec
+		// gives that answer for an operation pending for the volume.
+		return nil, volumePoolBusyStatusError(err)
 	}
 
 	klog.Infof("Successfully deleted Volume Pool volume: %q", volumeID)
@@ -517,9 +679,10 @@ func (s *controllerServer) handleDeleteVolumePoolVolume(ctx context.Context, req
 }
 
 // deleteCreatedWarmVolumePoolVolume deletes the volume volumeName, which this
-// CreateVolume call just created WARM, and returns the error for the call:
-// Aborted if the volume is gone, so that the caller retries and gets a new
-// volume, or FailedPrecondition with the delete error if it isn't.
+// CreateVolume call just created WARM, without --feature-volume-pool-warm,
+// and returns the error for the call: Aborted if the volume is gone, so that
+// the caller retries and gets a new volume, or FailedPrecondition with the
+// delete error if it isn't.
 //
 // The delete is the one deleteCreatedVolumePoolVolume makes.
 func (s *controllerServer) deleteCreatedWarmVolumePoolVolume(ctx context.Context, volumeName string) error {
@@ -591,7 +754,7 @@ func (s *controllerServer) volumePoolCapacityBytes(ctx context.Context, poolVol 
 // volume's lock.
 func (s *controllerServer) deleteVolumePoolVolume(ctx context.Context, volumeName string) error {
 	err := s.config.fileService.DeleteVolumePoolVolume(ctx, volumeName)
-	if err != nil && (file.IsNotFoundErr(err) || file.IsHTTPNotFoundErr(err)) {
+	if err != nil && isVolumePoolNotFound(err) {
 		klog.Warningf("Volume Pool volume %q not found, treating it as deleted", volumeName)
 		return nil
 	}

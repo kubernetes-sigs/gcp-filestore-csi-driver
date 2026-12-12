@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/uuid"
 	"github.com/googleapis/gax-go/v2/apierror"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/grpc/codes"
@@ -1604,6 +1608,18 @@ func TestVolumePoolVolumeHTTPErrors(t *testing.T) {
 				"DeleteVolumePoolVolume": func() error {
 					return manager.DeleteVolumePoolVolume(ctx, parentPool+"/volumes/"+volID)
 				},
+				"UpdateVolumePoolVolumeIpAcls": func() error {
+					_, err := manager.UpdateVolumePoolVolumeIpAcls(ctx, parentPool+"/volumes/"+volID, nil)
+					return err
+				},
+				"UpdateVolumePoolVolumeState": func() error {
+					_, err := manager.UpdateVolumePoolVolumeState(ctx, parentPool+"/volumes/"+volID, VolumePoolVolumeStateCold, nil)
+					return err
+				},
+				"UnfreezeVolumePoolVolume": func() error {
+					_, err := manager.UnfreezeVolumePoolVolume(ctx, parentPool+"/volumes/"+volID, []VolumePoolNfsExportOptions{testVolumePoolNodeACL})
+					return err
+				},
 			}
 			for callName, call := range calls {
 				err := call()
@@ -1893,6 +1909,24 @@ func TestVolumePoolRequestEscaping(t *testing.T) {
 	if want := "/v1beta1/" + parentPool + "/volumes/%3Fx%23y"; gotPath != want || gotRawQuery != "" {
 		t.Errorf("DELETE path %q query %q, want %q and no query", gotPath, gotRawQuery, want)
 	}
+	if _, err := manager.UpdateVolumePoolVolumeIpAcls(ctx, parentPool+"/volumes/?x#y", nil); !IsHTTPNotFoundErr(err) {
+		t.Fatalf("UpdateVolumePoolVolumeIpAcls error = %v, want HTTP 404", err)
+	}
+	if want := "/v1beta1/" + parentPool + "/volumes/%3Fx%23y"; gotPath != want || gotRawQuery != "updateMask=ipAcls" {
+		t.Errorf("PATCH path %q query %q, want %q and only updateMask=ipAcls", gotPath, gotRawQuery, want)
+	}
+	if _, err := manager.UpdateVolumePoolVolumeState(ctx, parentPool+"/volumes/?x#y", VolumePoolVolumeStateCold, nil); !IsHTTPNotFoundErr(err) {
+		t.Fatalf("UpdateVolumePoolVolumeState error = %v, want HTTP 404", err)
+	}
+	if want := "/v1beta1/" + parentPool + "/volumes/%3Fx%23y"; gotPath != want || gotRawQuery != "updateMask=state,ipAcls" {
+		t.Errorf("PATCH path %q query %q, want %q and only updateMask=state,ipAcls", gotPath, gotRawQuery, want)
+	}
+	if _, err := manager.UnfreezeVolumePoolVolume(ctx, parentPool+"/volumes/?x#y", []VolumePoolNfsExportOptions{testVolumePoolNodeACL}); !IsHTTPNotFoundErr(err) {
+		t.Fatalf("UnfreezeVolumePoolVolume error = %v, want HTTP 404", err)
+	}
+	if want := "/v1beta1/" + parentPool + "/volumes/%3Fx%23y:unfreeze"; gotPath != want || gotRawQuery != "" {
+		t.Errorf("POST path %q query %q, want %q and no query", gotPath, gotRawQuery, want)
+	}
 }
 
 // TestVolumePoolUnexpectedSuccessStatus checks that a 2xx status that a call
@@ -1915,6 +1949,15 @@ func TestVolumePoolUnexpectedSuccessStatus(t *testing.T) {
 		}
 		if vol, err := manager.CreateVolumePoolVolume(ctx, "projects/test-project/locations/us-central1/volumePools/test-pool", "vol-1", 0); err == nil || vol != nil {
 			t.Errorf("CreateVolumePoolVolume with HTTP %d = %v, %v; want nil and an error", code, vol, err)
+		}
+		if vol, err := manager.UpdateVolumePoolVolumeIpAcls(ctx, name, nil); err == nil || vol != nil {
+			t.Errorf("UpdateVolumePoolVolumeIpAcls with HTTP %d = %v, %v; want nil and an error", code, vol, err)
+		}
+		if vol, err := manager.UpdateVolumePoolVolumeState(ctx, name, VolumePoolVolumeStateCold, nil); err == nil || vol != nil {
+			t.Errorf("UpdateVolumePoolVolumeState with HTTP %d = %v, %v; want nil and an error", code, vol, err)
+		}
+		if vol, err := manager.UnfreezeVolumePoolVolume(ctx, name, []VolumePoolNfsExportOptions{testVolumePoolNodeACL}); err == nil || vol != nil {
+			t.Errorf("UnfreezeVolumePoolVolume with HTTP %d = %v, %v; want nil and an error", code, vol, err)
 		}
 		// HTTP 204 is a valid response to a delete.
 		if code != http.StatusNoContent {
@@ -2042,4 +2085,1648 @@ func TestWaitForOp_ContextAndTimeout(t *testing.T) {
 			t.Errorf("err = %q, want op name %q and timeout 50ms", err.Error(), opName)
 		}
 	})
+}
+
+// newVolumePoolTestManager returns a file service manager that sends its
+// requests to server, and polls Volume Pool operations every millisecond, for
+// at most 5 seconds.
+func newVolumePoolTestManager(t *testing.T, server *httptest.Server) *gcfsServiceManager {
+	t.Helper()
+	return newVolumePoolTestManagerWithClient(t, server, server.Client())
+}
+
+// newVolumePoolTestManagerWithClient returns newVolumePoolTestManager's
+// manager, sending its requests to server with client.
+func newVolumePoolTestManagerWithClient(t *testing.T, server *httptest.Server, client *http.Client) *gcfsServiceManager {
+	t.Helper()
+	fileService, err := filev1beta1.NewService(context.Background(), option.WithHTTPClient(client))
+	if err != nil {
+		t.Fatalf("failed to create service client: %v", err)
+	}
+	fileService.BasePath = server.URL + "/"
+	return &gcfsServiceManager{
+		fileService:       fileService,
+		httpClient:        client,
+		operationsService: filev1beta1.NewProjectsLocationsOperationsService(fileService),
+		volumePoolPoll:    PollOpts{Interval: time.Millisecond, Timeout: 5 * time.Second},
+	}
+}
+
+func TestUpdateVolumePoolVolumeIpAcls(t *testing.T) {
+	name := "projects/test-project/locations/us-central1/volumePools/test-pool/volumes/vol-123"
+	nodeACL := VolumePoolNfsExportOptions{
+		IpRanges:   []string{"10.128.0.11"},
+		AccessMode: VolumePoolAccessModeReadWrite,
+		SquashMode: VolumePoolSquashModeNoRoot,
+	}
+
+	tests := []struct {
+		name         string
+		acls         []VolumePoolNfsExportOptions
+		responseCode int
+		responseBody string
+		wantBodyACLs string // the ipAcls JSON that the request must carry
+		want         *PoolVolume
+		// wantErr checks the error, which must be nil if wantErr is nil.
+		wantErr func(error) bool
+	}{
+		{
+			name:         "sets the IP ACLs",
+			acls:         []VolumePoolNfsExportOptions{nodeACL},
+			responseCode: http.StatusOK,
+			responseBody: fmt.Sprintf(`{"name": %q, "mountPoint": {"ipAddress": "10.0.0.2", "mountName": "vol_123"}, "state": "HOT", "quotaMib": "1024", "ipAcls": [{"ipRanges": ["10.128.0.11"], "accessMode": "READ_WRITE", "squashMode": "NO_ROOT_SQUASH"}]}`, name),
+			wantBodyACLs: `[{"ipRanges":["10.128.0.11"],"accessMode":"READ_WRITE","squashMode":"NO_ROOT_SQUASH"}]`,
+			want:         &PoolVolume{Name: name, IpAddress: "10.0.0.2", MountName: "vol_123", State: VolumePoolVolumeStateHot, QuotaMib: 1024, IpAcls: []VolumePoolNfsExportOptions{nodeACL}},
+		},
+		{
+			name:         "nil ACLs are sent as an empty list, which revokes all access",
+			acls:         nil,
+			responseCode: http.StatusOK,
+			responseBody: fmt.Sprintf(`{"name": %q, "mountPoint": {"ipAddress": "10.0.0.2", "mountName": "vol_123"}, "state": "HOT"}`, name),
+			wantBodyACLs: `[]`,
+			want:         &PoolVolume{Name: name, IpAddress: "10.0.0.2", MountName: "vol_123", State: VolumePoolVolumeStateHot},
+		},
+		{
+			name:         "volume is busy",
+			acls:         []VolumePoolNfsExportOptions{nodeACL},
+			responseCode: http.StatusBadRequest,
+			responseBody: FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", "another operation is in progress").Body,
+			wantBodyACLs: `[{"ipRanges":["10.128.0.11"],"accessMode":"READ_WRITE","squashMode":"NO_ROOT_SQUASH"}]`,
+			wantErr:      IsFailedPreconditionErr,
+		},
+		{
+			name:         "volume does not exist",
+			acls:         []VolumePoolNfsExportOptions{nodeACL},
+			responseCode: http.StatusNotFound,
+			responseBody: FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", "volume not found").Body,
+			wantBodyACLs: `[{"ipRanges":["10.128.0.11"],"accessMode":"READ_WRITE","squashMode":"NO_ROOT_SQUASH"}]`,
+			wantErr:      IsHTTPNotFoundErr,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPatch || r.URL.Path != "/v1beta1/"+name {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				if got := r.URL.Query().Get("updateMask"); got != "ipAcls" {
+					t.Errorf("updateMask = %q, want ipAcls", got)
+				}
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("failed to decode request body: %v", err)
+				}
+				if got := string(body["ipAcls"]); got != tc.wantBodyACLs {
+					t.Errorf("request ipAcls = %s, want %s", got, tc.wantBodyACLs)
+				}
+				if got := string(body["name"]); got != fmt.Sprintf("%q", name) {
+					t.Errorf("request name = %s, want %q", got, name)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.responseCode)
+				fmt.Fprint(w, tc.responseBody)
+			}))
+			defer server.Close()
+			manager := newVolumePoolTestManager(t, server)
+
+			got, err := manager.UpdateVolumePoolVolumeIpAcls(context.Background(), name, tc.acls)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("UpdateVolumePoolVolumeIpAcls() error = %v, want nil", err)
+				}
+			} else if err == nil || !tc.wantErr(err) {
+				t.Fatalf("UpdateVolumePoolVolumeIpAcls() error = %v, want an error that the classifier accepts", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("UpdateVolumePoolVolumeIpAcls() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestGetVolumePoolVolume_IpAcls checks that every field of an IP ACL entry is
+// read, so that publishing writes back the entries that it keeps unchanged.
+func TestGetVolumePoolVolume_IpAcls(t *testing.T) {
+	name := "projects/test-project/locations/us-central1/volumePools/test-pool/volumes/vol-123"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"name": %q, "state": "HOT", "mountPoint": {"ipAddress": "10.0.0.2", "mountName": "vol_123"},
+			"ipAcls": [{"ipRanges": ["10.128.0.11/32"], "accessMode": "READ_ONLY", "squashMode": "ROOT_SQUASH", "anonUid": "1000", "anonGid": "2000", "securityFlavors": ["AUTH_SYS"], "network": "default"}]}`, name)
+	}))
+	defer server.Close()
+	manager := newVolumePoolTestManager(t, server)
+
+	got, err := manager.GetVolumePoolVolume(context.Background(), name)
+	if err != nil {
+		t.Fatalf("GetVolumePoolVolume() error = %v", err)
+	}
+	want := []VolumePoolNfsExportOptions{{
+		IpRanges:        []string{"10.128.0.11/32"},
+		AccessMode:      VolumePoolAccessModeReadOnly,
+		SquashMode:      "ROOT_SQUASH",
+		AnonUid:         1000,
+		AnonGid:         2000,
+		SecurityFlavors: []string{"AUTH_SYS"},
+		Network:         "default",
+	}}
+	if diff := cmp.Diff(want, got.IpAcls); diff != "" {
+		t.Errorf("IpAcls mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// fakeVolumePoolErrorStatus returns the HTTP code and the canonical status of
+// err, an error that the fake built with FakeVolumePoolError, or 0 and "" for
+// any other error.
+func fakeVolumePoolErrorStatus(err error) (int, string) {
+	var googleErr *googleapi.Error
+	if !errors.As(err, &googleErr) {
+		return 0, ""
+	}
+	var body struct {
+		Error struct {
+			Status string `json:"status"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(googleErr.Body), &body) != nil {
+		return googleErr.Code, ""
+	}
+	return googleErr.Code, body.Error.Status
+}
+
+// The fake checks IP ACLs like the API does, and fails with the API's HTTP
+// errors, so that tests can't put a volume in a state that the API would
+// refuse, and the driver's error handling sees what it sees in production.
+func TestFakeUpdateVolumePoolVolumeIpAcls(t *testing.T) {
+	const pool = "projects/test-project/locations/us-central1/volumePools/test-pool"
+	name := pool + "/volumes/vol-1"
+	entry := func(ipRanges ...string) VolumePoolNfsExportOptions {
+		return VolumePoolNfsExportOptions{
+			IpRanges:        ipRanges,
+			AccessMode:      VolumePoolAccessModeReadWrite,
+			SquashMode:      VolumePoolSquashModeNoRoot,
+			SecurityFlavors: []string{VolumePoolSecurityFlavorAuthSys},
+		}
+	}
+	withAnonIDs := func(acl VolumePoolNfsExportOptions, squashMode string) VolumePoolNfsExportOptions {
+		acl.SquashMode = squashMode
+		acl.AnonUid, acl.AnonGid = 1000, 1001
+		return acl
+	}
+	var tooMany []string
+	for i := 1; i <= 65; i++ {
+		tooMany = append(tooMany, fmt.Sprintf("10.0.0.%d", i))
+	}
+	const invalid, failedPrecondition, notFound = "INVALID_ARGUMENT", "FAILED_PRECONDITION", "NOT_FOUND"
+
+	for _, tc := range []struct {
+		name string
+		// volume is the volume to update, vol-1 if empty, and state is
+		// vol-1's state, HOT if empty.
+		volume string
+		state  string
+		acls   []VolumePoolNfsExportOptions
+		// wantStatus is the canonical status of the error, "" for none.
+		wantStatus string
+	}{
+		{name: "nodes and a wider range", acls: []VolumePoolNfsExportOptions{entry("10.128.0.11"), entry("10.128.0.12/32"), entry("192.168.0.0/16")}},
+		{name: "no entries", acls: nil},
+		{name: "ranges that only overlap", acls: []VolumePoolNfsExportOptions{entry("10.0.0.0/8"), entry("10.0.0.0/16")}},
+		{name: "anon IDs with ROOT_SQUASH", acls: []VolumePoolNfsExportOptions{withAnonIDs(entry("10.0.0.0/8"), "ROOT_SQUASH")}},
+		{name: "an address twice", acls: []VolumePoolNfsExportOptions{entry("10.128.0.11"), entry("10.128.0.11")}, wantStatus: invalid},
+		{name: "an address and its /32 range", acls: []VolumePoolNfsExportOptions{entry("10.128.0.11"), entry("10.128.0.11/32")}, wantStatus: invalid},
+		{name: "a range written two ways", acls: []VolumePoolNfsExportOptions{entry("10.0.0.0/8", "10.0.0.1/8")}, wantStatus: invalid},
+		{name: "IPv6 address", acls: []VolumePoolNfsExportOptions{entry("fd00::1")}, wantStatus: invalid},
+		{name: "not an address", acls: []VolumePoolNfsExportOptions{entry("node-a")}, wantStatus: invalid},
+		{name: "65 ranges", acls: []VolumePoolNfsExportOptions{entry(tooMany...)}, wantStatus: invalid},
+		{name: "entry without IP ranges", acls: []VolumePoolNfsExportOptions{entry("10.128.0.11"), entry()}, wantStatus: invalid},
+		{name: "anon IDs without ROOT_SQUASH", acls: []VolumePoolNfsExportOptions{withAnonIDs(entry("10.0.0.0/8"), VolumePoolSquashModeNoRoot)}, wantStatus: invalid},
+		{name: "WARM volume", state: VolumePoolVolumeStateWarm, acls: []VolumePoolNfsExportOptions{entry("10.128.0.11")}, wantStatus: failedPrecondition},
+		{name: "COLD volume", state: VolumePoolVolumeStateCold, acls: []VolumePoolNfsExportOptions{entry("10.128.0.11")}, wantStatus: failedPrecondition},
+		{name: "volume not found", volume: pool + "/volumes/missing", acls: []VolumePoolNfsExportOptions{entry("10.128.0.11")}, wantStatus: notFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, err := NewFakeService()
+			if err != nil {
+				t.Fatalf("NewFakeService() error = %v", err)
+			}
+			manager := s.(*fakeServiceManager)
+			if _, err := manager.CreateVolumePoolVolume(ctx, pool, "vol-1", 0); err != nil {
+				t.Fatalf("CreateVolumePoolVolume() error = %v", err)
+			}
+			if tc.state != "" {
+				manager.allocatedVolumes[name].State = tc.state
+			}
+			before := copyVolumePoolAcls(manager.allocatedVolumes[name].IpAcls)
+			volume := tc.volume
+			if volume == "" {
+				volume = name
+			}
+
+			got, err := manager.UpdateVolumePoolVolumeIpAcls(ctx, volume, tc.acls)
+			_, gotStatus := fakeVolumePoolErrorStatus(err)
+			if (err != nil) != (tc.wantStatus != "") || gotStatus != tc.wantStatus {
+				t.Fatalf("UpdateVolumePoolVolumeIpAcls() error = %v (status %q), want status %q", err, gotStatus, tc.wantStatus)
+			}
+			stored := manager.allocatedVolumes[name].IpAcls
+			if err != nil {
+				// A refused update leaves the IP ACLs as they were.
+				if diff := cmp.Diff(before, stored); diff != "" {
+					t.Errorf("IP ACLs changed although the update was refused (-before +after):\n%s", diff)
+				}
+				return
+			}
+			if diff := cmp.Diff(tc.acls, got.IpAcls); diff != "" {
+				t.Errorf("returned IP ACLs mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.acls, stored); diff != "" {
+				t.Errorf("stored IP ACLs mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestFakeVolumePoolVolumeCopies checks that the fake hands out and stores deep
+// copies of a volume, so that a test can't change the fake's state through the
+// IP ACL slices of a volume that it got or added.
+func TestFakeVolumePoolVolumeCopies(t *testing.T) {
+	const pool = "projects/test-project/locations/us-central1/volumePools/test-pool"
+	ctx := context.Background()
+	s, err := NewFakeService()
+	if err != nil {
+		t.Fatalf("NewFakeService() error = %v", err)
+	}
+	created, err := s.CreateVolumePoolVolume(ctx, pool, "vol-1", 0)
+	if err != nil {
+		t.Fatalf("CreateVolumePoolVolume() error = %v", err)
+	}
+	if diff := cmp.Diff(defaultVolumePoolIpAcls(), created.IpAcls); diff != "" {
+		t.Fatalf("a new volume's IP ACLs mismatch (-want +got):\n%s", diff)
+	}
+	created.IpAcls[0].IpRanges[0] = "10.128.0.99"
+	got, err := s.GetVolumePoolVolume(ctx, created.Name)
+	if err != nil {
+		t.Fatalf("GetVolumePoolVolume() error = %v", err)
+	}
+	got.IpAcls[0].SecurityFlavors[0] = "KRB5"
+	again, err := s.GetVolumePoolVolume(ctx, created.Name)
+	if err != nil {
+		t.Fatalf("GetVolumePoolVolume() error = %v", err)
+	}
+	if diff := cmp.Diff(defaultVolumePoolIpAcls(), again.IpAcls); diff != "" {
+		t.Errorf("changing a returned volume changed the stored one (-want +got):\n%s", diff)
+	}
+
+	added := &PoolVolume{Name: pool + "/volumes/vol-2", State: VolumePoolVolumeStateHot, IpAcls: defaultVolumePoolIpAcls()}
+	if err := FakeAddVolumePoolVolume(s, added); err != nil {
+		t.Fatalf("FakeAddVolumePoolVolume() error = %v", err)
+	}
+	added.IpAcls[0].IpRanges[0] = "10.128.0.99"
+	stored, err := s.GetVolumePoolVolume(ctx, added.Name)
+	if err != nil {
+		t.Fatalf("GetVolumePoolVolume() error = %v", err)
+	}
+	if diff := cmp.Diff(defaultVolumePoolIpAcls(), stored.IpAcls); diff != "" {
+		t.Errorf("changing an added volume changed the stored one (-want +got):\n%s", diff)
+	}
+}
+
+// testVolumePoolNodeACL is the IP ACL entry that publishing gives a node, and
+// testVolumePoolNodeACLJSON is how requests carry it.
+var (
+	testVolumePoolNodeACL = VolumePoolNfsExportOptions{
+		IpRanges:        []string{"10.128.0.11"},
+		AccessMode:      VolumePoolAccessModeReadWrite,
+		SquashMode:      VolumePoolSquashModeNoRoot,
+		SecurityFlavors: []string{VolumePoolSecurityFlavorAuthSys},
+	}
+	testVolumePoolNodeACLJSON = `[{"ipRanges":["10.128.0.11"],"accessMode":"READ_WRITE","squashMode":"NO_ROOT_SQUASH","securityFlavors":["AUTH_SYS"]}]`
+)
+
+func TestUpdateVolumePoolVolumeState(t *testing.T) {
+	name := "projects/test-project/locations/us-central1/volumePools/test-pool/volumes/vol-123"
+
+	tests := []struct {
+		name         string
+		state        string
+		acls         []VolumePoolNfsExportOptions
+		responseCode int
+		responseBody string
+		wantBodyACLs string // the ipAcls JSON that the request must carry
+		want         *PoolVolume
+		// wantErr checks the error, which must be nil if wantErr is nil.
+		wantErr func(error) bool
+	}{
+		{
+			name:         "makes a WARM volume HOT with the IP ACLs",
+			state:        VolumePoolVolumeStateHot,
+			acls:         []VolumePoolNfsExportOptions{testVolumePoolNodeACL},
+			responseCode: http.StatusOK,
+			responseBody: fmt.Sprintf(`{"name": %q, "mountPoint": {"ipAddress": "10.0.0.2", "mountName": "vol_123"}, "state": "HOT", "quotaMib": "1024", "ipAcls": %s}`, name, testVolumePoolNodeACLJSON),
+			wantBodyACLs: testVolumePoolNodeACLJSON,
+			want:         &PoolVolume{Name: name, IpAddress: "10.0.0.2", MountName: "vol_123", State: VolumePoolVolumeStateHot, QuotaMib: 1024, IpAcls: []VolumePoolNfsExportOptions{testVolumePoolNodeACL}},
+		},
+		{
+			name:         "moves a HOT volume to WARM with an explicit empty list of IP ACLs",
+			state:        VolumePoolVolumeStateWarm,
+			acls:         nil,
+			responseCode: http.StatusOK,
+			responseBody: fmt.Sprintf(`{"name": %q, "quotaMib": "1024", "state": "WARM"}`, name),
+			wantBodyACLs: `[]`,
+			want:         &PoolVolume{Name: name, State: VolumePoolVolumeStateWarm, QuotaMib: 1024},
+		},
+		{
+			name:         "IP ACLs on a volume moved to WARM",
+			state:        VolumePoolVolumeStateWarm,
+			acls:         []VolumePoolNfsExportOptions{testVolumePoolNodeACL},
+			responseCode: http.StatusBadRequest,
+			responseBody: FakeVolumePoolError(http.StatusBadRequest, "INVALID_ARGUMENT", "ip_acls must be empty when moving volume to WARM state").Body,
+			wantBodyACLs: testVolumePoolNodeACLJSON,
+			wantErr: func(err error) bool {
+				return !IsFailedPreconditionErr(err) && status.Code(StatusError(err)) == codes.InvalidArgument
+			},
+		},
+		{
+			name:         "freezes the volume with an explicit empty list of IP ACLs",
+			state:        VolumePoolVolumeStateCold,
+			acls:         nil,
+			responseCode: http.StatusOK,
+			responseBody: fmt.Sprintf(`{"name": %q, "quotaMib": "1024", "state": "COLD"}`, name),
+			wantBodyACLs: `[]`,
+			want:         &PoolVolume{Name: name, State: VolumePoolVolumeStateCold, QuotaMib: 1024},
+		},
+		{
+			name:         "volume is busy",
+			state:        VolumePoolVolumeStateCold,
+			responseCode: http.StatusBadRequest,
+			responseBody: FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", `volume "vol-123" cannot be frozen: another operation is in progress on it`).Body,
+			wantBodyACLs: `[]`,
+			wantErr:      IsFailedPreconditionErr,
+		},
+		{
+			name:         "IP ACLs on a volume to freeze",
+			state:        VolumePoolVolumeStateCold,
+			acls:         []VolumePoolNfsExportOptions{testVolumePoolNodeACL},
+			responseCode: http.StatusBadRequest,
+			responseBody: FakeVolumePoolError(http.StatusBadRequest, "INVALID_ARGUMENT", "ip_acls must be empty when moving volume to COLD state").Body,
+			wantBodyACLs: testVolumePoolNodeACLJSON,
+			wantErr: func(err error) bool {
+				return !IsFailedPreconditionErr(err) && status.Code(StatusError(err)) == codes.InvalidArgument
+			},
+		},
+		{
+			name:         "moves a HOT volume to WARM with an explicit empty slice of IP ACLs",
+			state:        VolumePoolVolumeStateWarm,
+			acls:         []VolumePoolNfsExportOptions{},
+			responseCode: http.StatusOK,
+			responseBody: fmt.Sprintf(`{"name": %q, "quotaMib": "1024", "state": "WARM"}`, name),
+			wantBodyACLs: `[]`,
+			want:         &PoolVolume{Name: name, State: VolumePoolVolumeStateWarm, QuotaMib: 1024},
+		},
+		{
+			name:         "malformed JSON response",
+			state:        VolumePoolVolumeStateWarm,
+			acls:         nil,
+			responseCode: http.StatusOK,
+			responseBody: `{not json`,
+			wantBodyACLs: `[]`,
+			wantErr: func(err error) bool {
+				return err != nil && strings.Contains(err.Error(), "failed to decode UpdateVolume response")
+			},
+		},
+		{
+			name:         "volume does not exist",
+			state:        VolumePoolVolumeStateHot,
+			acls:         []VolumePoolNfsExportOptions{testVolumePoolNodeACL},
+			responseCode: http.StatusNotFound,
+			responseBody: FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", "volume not found").Body,
+			wantBodyACLs: testVolumePoolNodeACLJSON,
+			wantErr:      IsHTTPNotFoundErr,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPatch || r.URL.Path != "/v1beta1/"+name {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				if got := r.URL.Query().Get("updateMask"); got != "state,ipAcls" {
+					t.Errorf("updateMask = %q, want state,ipAcls", got)
+				}
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("failed to decode request body: %v", err)
+				}
+				if got := string(body["ipAcls"]); got != tc.wantBodyACLs {
+					t.Errorf("request ipAcls = %s, want %s", got, tc.wantBodyACLs)
+				}
+				if got, want := string(body["state"]), fmt.Sprintf("%q", tc.state); got != want {
+					t.Errorf("request state = %s, want %s", got, want)
+				}
+				if got, want := string(body["name"]), fmt.Sprintf("%q", name); got != want {
+					t.Errorf("request name = %s, want %s", got, want)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.responseCode)
+				fmt.Fprint(w, tc.responseBody)
+			}))
+			defer server.Close()
+			manager := newVolumePoolTestManager(t, server)
+
+			got, err := manager.UpdateVolumePoolVolumeState(context.Background(), name, tc.state, tc.acls)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("UpdateVolumePoolVolumeState() error = %v, want nil", err)
+				}
+			} else if err == nil || !tc.wantErr(err) {
+				t.Fatalf("UpdateVolumePoolVolumeState() error = %v, want an error that the classifier accepts", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("UpdateVolumePoolVolumeState() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// volumePoolUnfreezeServer answers an unfreeze of the volume name, the polls of
+// its operation opName, and the GET of the volume that follows.
+type volumePoolUnfreezeServer struct {
+	*httptest.Server
+	t *testing.T
+
+	mu sync.Mutex
+	// unfreezeCode and unfreezeBody answer the unfreeze. opBodies answer the
+	// polls of the operation in order, the last one repeating, and opCodes,
+	// if set, give the HTTP codes of the polls in order, the last one
+	// repeating, 0 for 200.
+	unfreezeCode int
+	unfreezeBody string
+	opCodes      []int
+	opBodies     []string
+	// truncatePolls is how many polls, from the first, get an HTTP 200 answer
+	// whose body is cut short: the connection closes before the body that
+	// the headers promise has come.
+	truncatePolls int
+	// getCode and getBody, if set, override the final GET volume response.
+	getCode int
+	getBody string
+	// requests holds the body of each unfreeze request, and polls and gets
+	// count the polls of the operation and the GETs of the volume.
+	requests []map[string]json.RawMessage
+	polls    int
+	gets     int
+	// polled, if set, gets a value after each poll.
+	polled chan struct{}
+}
+
+const (
+	testUnfreezeVolume = "projects/test-project/locations/us-central1/volumePools/test-pool/volumes/vol-123"
+	testUnfreezeOp     = "projects/test-project/locations/us-central1/operations/op-1"
+)
+
+func newVolumePoolUnfreezeServer(t *testing.T) *volumePoolUnfreezeServer {
+	t.Helper()
+	s := &volumePoolUnfreezeServer{t: t}
+	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *volumePoolUnfreezeServer) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/v1beta1/"+testUnfreezeVolume+":unfreeze":
+		var body map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			s.t.Errorf("failed to decode unfreeze request: %v", err)
+		}
+		s.requests = append(s.requests, body)
+		w.WriteHeader(s.unfreezeCode)
+		fmt.Fprint(w, s.unfreezeBody)
+	case r.Method == http.MethodGet && r.URL.Path == "/v1beta1/"+testUnfreezeOp:
+		if s.polls < s.truncatePolls {
+			s.polls++
+			conn, buf, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				s.t.Errorf("failed to take over the connection: %v", err)
+				return
+			}
+			fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"name\": %q, \"do", testUnfreezeOp)
+			buf.Flush()
+			conn.Close()
+			return
+		}
+		code := 0
+		if len(s.opCodes) > 0 {
+			code = s.opCodes[min(s.polls, len(s.opCodes)-1)]
+		}
+		if code != 0 {
+			w.WriteHeader(code)
+		}
+		fmt.Fprint(w, s.opBodies[min(s.polls, len(s.opBodies)-1)])
+		s.polls++
+		if s.polled != nil {
+			// Never block: a wait that goes on polling after the test stops
+			// reading must fail the test, not hang it.
+			select {
+			case s.polled <- struct{}{}:
+			default:
+			}
+		}
+	case r.Method == http.MethodGet && r.URL.Path == "/v1beta1/"+testUnfreezeVolume:
+		s.gets++
+		if s.getCode != 0 {
+			w.WriteHeader(s.getCode)
+			fmt.Fprint(w, s.getBody)
+			return
+		}
+		fmt.Fprintf(w, `{"name": %q, "mountPoint": {"ipAddress": "10.0.0.7", "mountName": "share_7"}, "quotaMib": "1024", "state": "HOT", "ipAcls": %s}`, testUnfreezeVolume, testVolumePoolNodeACLJSON)
+	default:
+		s.t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	}
+}
+
+// counts returns how many unfreezes, polls and GETs of the volume the server
+// answered.
+func (s *volumePoolUnfreezeServer) counts() (unfreezes, polls, gets int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.requests), s.polls, s.gets
+}
+
+// cancelOnPollAnswer is an http.RoundTripper that calls cancel once the answer
+// to a poll of testUnfreezeOp has arrived, before the client returns it, so
+// that the caller's context has ended when the wait sees the answer.
+type cancelOnPollAnswer struct {
+	http.RoundTripper
+	cancel context.CancelFunc
+}
+
+func (c cancelOnPollAnswer) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := c.RoundTripper.RoundTrip(req)
+	if err == nil && req.URL.Path == "/v1beta1/"+testUnfreezeOp {
+		c.cancel()
+	}
+	return resp, err
+}
+
+func TestUnfreezeVolumePoolVolume(t *testing.T) {
+	runningOp := fmt.Sprintf(`{"name": %q, "done": false}`, testUnfreezeOp)
+	doneOp := fmt.Sprintf(`{"name": %q, "done": true, "response": {"name": %q, "state": "HOT"}}`, testUnfreezeOp, testUnfreezeVolume)
+	failedOp := func(code int, message, details string) string {
+		return fmt.Sprintf(`{"name": %q, "done": true, "error": {"code": %d, "message": %q, "details": %s}}`, testUnfreezeOp, code, message, details)
+	}
+	noFreeShareDetails := `[{"@type": "type.googleapis.com/google.rpc.PreconditionFailure", "violations": [{"type": "insufficient_pool_capacity", "subject": "volume-pool", "description": "no free share"}]}]`
+	unfrozen := &PoolVolume{Name: testUnfreezeVolume, IpAddress: "10.0.0.7", MountName: "share_7", State: VolumePoolVolumeStateHot, QuotaMib: 1024, IpAcls: []VolumePoolNfsExportOptions{testVolumePoolNodeACL}}
+
+	tests := []struct {
+		name          string
+		unfreezeCode  int
+		unfreezeBody  string
+		opCodes       []int
+		opBodies      []string
+		truncatePolls int
+		getCode       int
+		getBody       string
+		timeout       time.Duration // the manager's poll timeout, if set
+		// cancelOnPoll is whether the caller's context ends as soon as the
+		// answer to the first poll arrives.
+		cancelOnPoll bool
+		want         *PoolVolume
+		// wantErr checks the error, which must be nil if wantErr is nil.
+		wantErr func(error) bool
+		// wantPolls is how many times the operation is polled, or, if
+		// minPolls is set, the operation is polled at least minPolls times.
+		wantPolls int
+		minPolls  int
+		wantGets  int
+	}{
+		{
+			name:         "waits for the unfreeze, then reads the volume",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opBodies:     []string{runningOp, doneOp},
+			want:         unfrozen,
+			wantPolls:    2,
+			wantGets:     1,
+		},
+		{
+			name:         "an operation that is done at once isn't polled",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: doneOp,
+			want:         unfrozen,
+			wantGets:     1,
+		},
+		{
+			// The failed operation's code survives, without a poll or a read.
+			name:         "an operation that has failed at once isn't polled",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: failedOp(9, "the volume's backup is missing", "[]"),
+			wantErr: func(err error) bool {
+				return status.Code(err) == codes.FailedPrecondition && strings.Contains(err.Error(), "the volume's backup is missing")
+			},
+		},
+		{
+			name:         "another operation holds the volume",
+			unfreezeCode: http.StatusBadRequest,
+			unfreezeBody: FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", `volume "vol-123" has an ongoing operation`).Body,
+			wantErr:      IsFailedPreconditionErr,
+		},
+		{
+			name:         "volume is not COLD",
+			unfreezeCode: http.StatusBadRequest,
+			unfreezeBody: FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", `volume "vol-123" is not in COLD state (current state: HOT)`).Body,
+			wantErr:      IsFailedPreconditionErr,
+		},
+		{
+			name:         "volume does not exist",
+			unfreezeCode: http.StatusNotFound,
+			unfreezeBody: FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", `volume "vol-123" not found`).Body,
+			wantErr:      IsHTTPNotFoundErr,
+		},
+		{
+			// The operation's code and details survive, so that the driver
+			// can tell this failure from others.
+			name:         "the operation fails: no free share in the volume pool",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opBodies:     []string{failedOp(9, "the volume pool has no available capacity to unfreeze this volume", noFreeShareDetails)},
+			wantErr: func(err error) bool {
+				st, ok := status.FromError(err)
+				return ok && st.Code() == codes.FailedPrecondition && strings.Contains(st.Message(), "insufficient_pool_capacity") && strings.Contains(st.Message(), "no available capacity")
+			},
+			wantPolls: 1,
+		},
+		{
+			name:         "the operation fails with another code",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opBodies:     []string{failedOp(13, "backend error", "[]")},
+			wantErr: func(err error) bool {
+				return status.Code(err) == codes.Internal && strings.Contains(err.Error(), "backend error")
+			},
+			wantPolls: 1,
+		},
+		{
+			// A failed operation must not look like a success.
+			name:         "the operation fails without a code",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opBodies:     []string{failedOp(0, "unknown failure", "[]")},
+			wantErr:      func(err error) bool { return status.Code(err) == codes.Unknown },
+			wantPolls:    1,
+		},
+		{
+			name:         "the operation is still running when the wait times out",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opBodies:     []string{runningOp},
+			timeout:      50 * time.Millisecond,
+			wantErr: func(err error) bool {
+				return status.Code(err) == codes.DeadlineExceeded && strings.Contains(err.Error(), testUnfreezeOp)
+			},
+			minPolls: 1,
+		},
+		{
+			// The API still unfreezes the volume, so a poll error that can
+			// clear by itself doesn't end the wait, which holds the volume's
+			// lock in the driver.
+			name:         "a poll of the operation gets HTTP 503, and the next one finds it done",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opCodes:      []int{http.StatusServiceUnavailable, 0},
+			opBodies:     []string{FakeVolumePoolError(http.StatusServiceUnavailable, "UNAVAILABLE", "The service is currently unavailable").Body, doneOp},
+			want:         unfrozen,
+			wantPolls:    2,
+			wantGets:     1,
+		},
+		{
+			name:         "a poll of the operation gets HTTP 409 ABORTED, and the next one finds it done",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opCodes:      []int{http.StatusConflict, 0},
+			opBodies:     []string{FakeVolumePoolError(http.StatusConflict, "ABORTED", "concurrency contention, please retry").Body, doneOp},
+			want:         unfrozen,
+			wantPolls:    2,
+			wantGets:     1,
+		},
+		{
+			name:         "a poll of the operation gets HTTP 429, and the next one finds it done",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opCodes:      []int{http.StatusTooManyRequests, 0},
+			opBodies:     []string{FakeVolumePoolError(http.StatusTooManyRequests, "RESOURCE_EXHAUSTED", "Quota exceeded for quota metric 'Read requests'").Body, doneOp},
+			want:         unfrozen,
+			wantPolls:    2,
+			wantGets:     1,
+		},
+		{
+			// The answer can't be read, but the operation still runs.
+			name:          "a poll's answer is cut short, and the next one finds it done",
+			unfreezeCode:  http.StatusOK,
+			unfreezeBody:  runningOp,
+			truncatePolls: 1,
+			opBodies:      []string{doneOp},
+			want:          unfrozen,
+			wantPolls:     2,
+			wantGets:      1,
+		},
+		{
+			name:         "a poll's answer can't be decoded, and the next one finds it done",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opBodies:     []string{"not an operation", doneOp},
+			want:         unfrozen,
+			wantPolls:    2,
+			wantGets:     1,
+		},
+		{
+			name:         "polls of the operation get HTTP 503 until the wait times out",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opCodes:      []int{http.StatusServiceUnavailable},
+			opBodies:     []string{FakeVolumePoolError(http.StatusServiceUnavailable, "UNAVAILABLE", "The service is currently unavailable").Body},
+			timeout:      50 * time.Millisecond,
+			wantErr: func(err error) bool {
+				return status.Code(err) == codes.DeadlineExceeded && strings.Contains(err.Error(), testUnfreezeOp)
+			},
+			minPolls: 1,
+		},
+		{
+			// Canceled gRPC status error, not the poll's: the caller gave up.
+			name:         "the caller's context ends when a poll of the operation gets HTTP 503",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opCodes:      []int{http.StatusServiceUnavailable},
+			opBodies:     []string{FakeVolumePoolError(http.StatusServiceUnavailable, "UNAVAILABLE", "The service is currently unavailable").Body},
+			cancelOnPoll: true,
+			wantErr: func(err error) bool {
+				var googleErr *googleapi.Error
+				return status.Code(err) == codes.Canceled && !errors.As(err, &googleErr)
+			},
+			wantPolls: 1,
+		},
+		{
+			// An error that doesn't clear by itself ends the wait at once.
+			name:         "a poll of the operation gets HTTP 403",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opCodes:      []int{http.StatusForbidden},
+			opBodies:     []string{FakeVolumePoolError(http.StatusForbidden, "PERMISSION_DENIED", "Permission denied on the operation").Body},
+			wantErr: func(err error) bool {
+				var googleErr *googleapi.Error
+				return errors.As(err, &googleErr) && googleErr.Code == http.StatusForbidden
+			},
+			wantPolls: 1,
+		},
+		{
+			// The volume exists, and the unfreeze may have ended or may still
+			// run: Aborted, never the googleapi 404, which becomes NotFound.
+			name:         "a poll of the operation gets HTTP 404",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opCodes:      []int{http.StatusNotFound},
+			opBodies:     []string{FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", "Operation not found").Body},
+			wantErr: func(err error) bool {
+				return status.Code(err) == codes.Aborted && !IsHTTPNotFoundErr(err) && status.Code(StatusError(err)) == codes.Aborted &&
+					strings.Contains(err.Error(), testUnfreezeOp) && strings.Contains(err.Error(), "was not found while waiting")
+			},
+			wantPolls: 1,
+		},
+		{
+			name:         "the unfreeze response has no operation",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: `{}`,
+			wantErr:      func(err error) bool { return err != nil && strings.Contains(err.Error(), "no operation name") },
+		},
+		{
+			name:         "malformed JSON in unfreeze response",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: `{not json`,
+			wantErr: func(err error) bool {
+				return err != nil && strings.Contains(err.Error(), "failed to decode UnfreezeVolume response")
+			},
+		},
+		{
+			name:         "final GetVolumePoolVolume fails after operation succeeds",
+			unfreezeCode: http.StatusOK,
+			unfreezeBody: runningOp,
+			opBodies:     []string{doneOp},
+			getCode:      http.StatusServiceUnavailable,
+			getBody:      FakeVolumePoolError(http.StatusServiceUnavailable, "UNAVAILABLE", "service unavailable").Body,
+			wantPolls:    1,
+			wantGets:     1,
+			wantErr: func(err error) bool {
+				var gErr *googleapi.Error
+				return errors.As(err, &gErr) && gErr.Code == http.StatusServiceUnavailable
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newVolumePoolUnfreezeServer(t)
+			srv.unfreezeCode, srv.unfreezeBody, srv.opCodes, srv.opBodies, srv.truncatePolls, srv.getCode, srv.getBody = tc.unfreezeCode, tc.unfreezeBody, tc.opCodes, tc.opBodies, tc.truncatePolls, tc.getCode, tc.getBody
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			manager := newVolumePoolTestManager(t, srv.Server)
+			if tc.cancelOnPoll {
+				manager = newVolumePoolTestManagerWithClient(t, srv.Server, &http.Client{Transport: cancelOnPollAnswer{srv.Client().Transport, cancel}})
+			}
+			if tc.timeout != 0 {
+				manager.volumePoolPoll.Timeout = tc.timeout
+			}
+
+			got, err := manager.UnfreezeVolumePoolVolume(ctx, testUnfreezeVolume, []VolumePoolNfsExportOptions{testVolumePoolNodeACL})
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("UnfreezeVolumePoolVolume() error = %v, want nil", err)
+				}
+			} else if err == nil || !tc.wantErr(err) {
+				t.Fatalf("UnfreezeVolumePoolVolume() error = %v, want an error that the classifier accepts", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("UnfreezeVolumePoolVolume() mismatch (-want +got):\n%s", diff)
+			}
+			unfreezes, polls, gets := srv.counts()
+			if tc.minPolls > 0 {
+				if polls < tc.minPolls {
+					t.Errorf("operation polled %d times, want at least %d", polls, tc.minPolls)
+				}
+			} else if polls != tc.wantPolls {
+				t.Errorf("operation polled %d times, want %d", polls, tc.wantPolls)
+			}
+			if gets != tc.wantGets {
+				t.Errorf("volume read %d times, want %d", gets, tc.wantGets)
+			}
+			if unfreezes != 1 {
+				t.Fatalf("got %d unfreeze requests, want 1", unfreezes)
+			}
+			body := srv.requests[0]
+			if got := string(body["ipAcls"]); got != testVolumePoolNodeACLJSON {
+				t.Errorf("request ipAcls = %s, want %s", got, testVolumePoolNodeACLJSON)
+			}
+			if keys := slices.Sorted(maps.Keys(body)); !slices.Equal(keys, []string{"ipAcls", "requestId"}) {
+				t.Errorf("request body has %v, want only ipAcls and requestId: no quota, so that the volume keeps its quota", keys)
+			}
+			var id string
+			if err := json.Unmarshal(body["requestId"], &id); err != nil || uuid.Validate(id) != nil {
+				t.Errorf("requestId = %s, want a UUID", body["requestId"])
+			}
+		})
+	}
+}
+
+// dialTimeoutError is the error of a dial or a DNS lookup that times out, as
+// the net package makes it: a timeout that matches context.DeadlineExceeded.
+type dialTimeoutError struct{}
+
+func (dialTimeoutError) Error() string   { return "i/o timeout" }
+func (dialTimeoutError) Timeout() bool   { return true }
+func (dialTimeoutError) Temporary() bool { return true }
+func (dialTimeoutError) Is(target error) bool {
+	return target == context.DeadlineExceeded
+}
+
+// TestIsTransientVolumePoolPollError checks which poll errors end the wait for a
+// Volume Pool operation: HTTP 4xx answers other than 429 and 409 ABORTED,
+// failed operations, errors that a cancel caused, and the bare
+// context.DeadlineExceeded of the wait's or the caller's deadline. Every other
+// poll error is polled through, including dial and DNS timeouts, which match
+// context.DeadlineExceeded inside a *url.Error, HTTP/2 stream errors, and
+// answers whose body fails while it is read or decoded.
+func TestIsTransientVolumePoolPollError(t *testing.T) {
+	pollURL := "https://file.googleapis.com/v1beta1/" + testUnfreezeOp
+	reset := &url.Error{Op: "Get", URL: pollURL, Err: errors.New("read: connection reset by peer")}
+	dialTimeout := &url.Error{Op: "Get", URL: pollURL, Err: &net.OpError{Op: "dial", Net: "tcp", Err: dialTimeoutError{}}}
+	dnsTimeout := &url.Error{Op: "Get", URL: pollURL, Err: &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "i/o timeout", Name: "file.googleapis.com", IsTimeout: true, UnwrapErr: context.DeadlineExceeded}}}
+	for _, err := range []error{dialTimeout, dnsTimeout} {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("%v doesn't match context.DeadlineExceeded, as the net package's timeouts do", err)
+		}
+	}
+	var undecodable map[string]any
+	decodeErr := json.Unmarshal([]byte("not an operation"), &undecodable)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "no error"},
+		{name: "HTTP 500", err: FakeVolumePoolError(http.StatusInternalServerError, "INTERNAL", "Internal error"), want: true},
+		{name: "HTTP 503", err: FakeVolumePoolError(http.StatusServiceUnavailable, "UNAVAILABLE", "The service is currently unavailable"), want: true},
+		{name: "HTTP 408", err: FakeVolumePoolError(http.StatusRequestTimeout, "DEADLINE_EXCEEDED", "Request timeout"), want: true},
+		{name: "HTTP 429", err: FakeVolumePoolError(http.StatusTooManyRequests, "RESOURCE_EXHAUSTED", "Quota exceeded"), want: true},
+		{name: "HTTP 409 ABORTED", err: FakeVolumePoolError(http.StatusConflict, "ABORTED", "concurrency contention, please retry"), want: true},
+		{name: "HTTP 409 ALREADY_EXISTS", err: FakeVolumePoolError(http.StatusConflict, "ALREADY_EXISTS", "Operation already exists")},
+		{name: "HTTP 400", err: FakeVolumePoolError(http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid operation name")},
+		{name: "HTTP 401", err: FakeVolumePoolError(http.StatusUnauthorized, "UNAUTHENTICATED", "Request had invalid authentication credentials")},
+		{name: "HTTP 403", err: FakeVolumePoolError(http.StatusForbidden, "PERMISSION_DENIED", "Permission denied on the operation")},
+		{name: "HTTP 404", err: FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", "Operation not found")},
+		{name: "a request that failed in transport", err: reset, want: true},
+		{name: "a wrapped request that failed in transport", err: fmt.Errorf("poll: %w", reset), want: true},
+		{name: "a request whose dial timed out", err: dialTimeout, want: true},
+		{name: "a request whose DNS lookup timed out", err: dnsTimeout, want: true},
+		// gensupport returns the bare context error for a request whose
+		// context has ended, so the wait's deadline and a cancel come as the
+		// bare context errors of the last rows. A *url.Error that matches
+		// context.DeadlineExceeded is a request's own timeout, such as a dial's.
+		{name: "a request whose own timeout matches context.DeadlineExceeded", err: &url.Error{Op: "Get", URL: pollURL, Err: context.DeadlineExceeded}, want: true},
+		{name: "a token that couldn't be fetched", err: &url.Error{Op: "Get", URL: pollURL, Err: errors.New("oauth2: cannot fetch token: 400 Bad Request")}, want: true},
+		{name: "a request that the caller's context canceled", err: &url.Error{Op: "Get", URL: pollURL, Err: context.Canceled}},
+		{name: "an answer cut short", err: io.ErrUnexpectedEOF, want: true},
+		{name: "an answer whose connection was reset while it was read", err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, want: true},
+		{name: "an answer whose HTTP/2 stream was reset", err: errors.New("stream error: stream ID 3; INTERNAL_ERROR; received from peer"), want: true},
+		{name: "an answer cut short by an HTTP/2 GOAWAY", err: errors.New(`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""`), want: true},
+		{name: "an answer that the caller's cancel cut short", err: &net.OpError{Op: "read", Net: "tcp", Err: context.Canceled}},
+		{name: "an answer that can't be decoded", err: decodeErr, want: true},
+		{name: "another error", err: errors.New("failed to decode the operation"), want: true},
+		{name: "a failed operation", err: status.Error(codes.FailedPrecondition, "operation op-1 failed: the volume's backup is missing")},
+		{name: "the wait's deadline", err: fmt.Errorf("timed out waiting for operation %s: %w", testUnfreezeOp, context.DeadlineExceeded)},
+		{name: "the caller's deadline", err: context.DeadlineExceeded},
+		{name: "the caller's cancel", err: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTransientVolumePoolPollError(tc.err); got != tc.want {
+				t.Errorf("isTransientVolumePoolPollError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFakeBindVolumePoolShare checks that every share that the fake binds a
+// volume to has a mount name and a valid IP address that no earlier share had,
+// also past 254 binds, and that the first binds keep the addresses that tests
+// expect.
+func TestFakeBindVolumePoolShare(t *testing.T) {
+	manager := &fakeServiceManager{}
+	wantIPs := map[int]string{1: "10.1.2.2", 253: "10.1.2.254", 254: "10.1.3.1", 508: "10.1.4.1"}
+	ips, names := map[string]int{}, map[string]int{}
+	for n := 1; n <= 600; n++ {
+		vol := &PoolVolume{}
+		manager.volumePoolMu.Lock()
+		manager.bindVolumePoolShare(vol)
+		manager.volumePoolMu.Unlock()
+		if want, ok := wantIPs[n]; ok && vol.IpAddress != want {
+			t.Errorf("bind %d got IP address %s, want %s", n, vol.IpAddress, want)
+		}
+		if net.ParseIP(vol.IpAddress) == nil {
+			t.Fatalf("bind %d got IP address %q, which isn't valid", n, vol.IpAddress)
+		}
+		if earlier, ok := ips[vol.IpAddress]; ok {
+			t.Fatalf("bind %d got IP address %s, which bind %d got", n, vol.IpAddress, earlier)
+		}
+		if earlier, ok := names[vol.MountName]; ok {
+			t.Fatalf("bind %d got mount name %s, which bind %d got", n, vol.MountName, earlier)
+		}
+		ips[vol.IpAddress], names[vol.MountName] = n, n
+	}
+}
+
+// TestUnfreezeVolumePoolVolume_ContextCanceled checks that the wait for an
+// unfreeze ends with the context's error when the caller's context ends.
+func TestUnfreezeVolumePoolVolume_ContextCanceled(t *testing.T) {
+	srv := newVolumePoolUnfreezeServer(t)
+	runningOp := fmt.Sprintf(`{"name": %q, "done": false}`, testUnfreezeOp)
+	srv.unfreezeCode, srv.unfreezeBody, srv.opBodies = http.StatusOK, runningOp, []string{runningOp}
+	srv.polled = make(chan struct{}, 100)
+	manager := newVolumePoolTestManager(t, srv.Server)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-srv.polled
+		cancel()
+	}()
+
+	_, err := manager.UnfreezeVolumePoolVolume(ctx, testUnfreezeVolume, []VolumePoolNfsExportOptions{testVolumePoolNodeACL})
+	if got := status.Code(err); got != codes.Canceled {
+		t.Fatalf("UnfreezeVolumePoolVolume() error = %v (code %v), want Canceled", err, got)
+	}
+	if got := status.Code(StatusError(err)); got != codes.Canceled {
+		t.Errorf("StatusError code = %v, want %v", got, codes.Canceled)
+	}
+}
+
+// TestUnfreezeVolumePoolVolume_RefusesEmptyIpAcls checks that the real client
+// and the fake refuse to unfreeze a volume without IP ACLs, with the same gRPC
+// InvalidArgument status error, before any request or change, whether the
+// volume exists or not: the API is expected to give the volume the IP ACLs of
+// the share that it restores the volume onto.
+func TestUnfreezeVolumePoolVolume_RefusesEmptyIpAcls(t *testing.T) {
+	const pool = "projects/test-project/locations/us-central1/volumePools/test-pool"
+	name := pool + "/volumes/vol-1"
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		acls []VolumePoolNfsExportOptions
+	}{
+		{name: "nil IP ACLs"},
+		{name: "empty IP ACLs", acls: []VolumePoolNfsExportOptions{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newVolumePoolUnfreezeServer(t)
+			vol, realErr := newVolumePoolTestManager(t, srv.Server).UnfreezeVolumePoolVolume(ctx, name, tc.acls)
+			if vol != nil || status.Code(realErr) != codes.InvalidArgument {
+				t.Errorf("real client: UnfreezeVolumePoolVolume() = %+v, %v; want nil, InvalidArgument", vol, realErr)
+			}
+			if unfreezes, polls, gets := srv.counts(); unfreezes+polls+gets != 0 {
+				t.Errorf("real client sent %d unfreezes, %d polls and %d GETs, want no request", unfreezes, polls, gets)
+			}
+
+			fake := newFakeVolumePoolVolume(t, pool, VolumePoolVolumeStateCold)
+			before := copyPoolVolume(fake.allocatedVolumes[name])
+			vol, fakeErr := fake.UnfreezeVolumePoolVolume(ctx, name, tc.acls)
+			if vol != nil || fakeErr == nil || realErr == nil || fakeErr.Error() != realErr.Error() {
+				t.Errorf("fake: UnfreezeVolumePoolVolume() = %+v, %v; want nil and the real client's error %v", vol, fakeErr, realErr)
+			}
+			if diff := cmp.Diff(before, fake.allocatedVolumes[name]); diff != "" {
+				t.Errorf("fake: volume changed although the unfreeze was refused (-before +after):\n%s", diff)
+			}
+			if _, err := fake.UnfreezeVolumePoolVolume(ctx, pool+"/volumes/missing", tc.acls); status.Code(err) != codes.InvalidArgument {
+				t.Errorf("fake: UnfreezeVolumePoolVolume() of a missing volume = %v, want InvalidArgument before the lookup", err)
+			}
+		})
+	}
+}
+
+func TestUnfreezeVolumePoolVolume_NewRequestIDPerCall(t *testing.T) {
+	srv := newVolumePoolUnfreezeServer(t)
+	srv.unfreezeCode = http.StatusBadRequest
+	srv.unfreezeBody = FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", `volume "vol-123" has an ongoing operation`).Body
+	manager := newVolumePoolTestManager(t, srv.Server)
+
+	for i := 0; i < 2; i++ {
+		if _, err := manager.UnfreezeVolumePoolVolume(context.Background(), testUnfreezeVolume, []VolumePoolNfsExportOptions{testVolumePoolNodeACL}); !IsFailedPreconditionErr(err) {
+			t.Fatalf("UnfreezeVolumePoolVolume() error = %v, want HTTP 400 FAILED_PRECONDITION", err)
+		}
+	}
+	var ids []string
+	for _, body := range srv.requests {
+		var id string
+		if err := json.Unmarshal(body["requestId"], &id); err != nil {
+			t.Fatalf("failed to decode requestId %s: %v", body["requestId"], err)
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) != 2 || ids[0] == "" || ids[0] == ids[1] {
+		t.Errorf("request IDs = %q, want two different IDs", ids)
+	}
+}
+
+// TestIsVolumePoolOpDone_CodeBounds checks that isVolumePoolOpDone keeps valid
+// gRPC status codes (1..16) and clamps negative, zero, and out-of-range codes
+// to codes.Unknown.
+func TestIsVolumePoolOpDone_CodeBounds(t *testing.T) {
+	for _, tc := range []struct {
+		code int64
+		want codes.Code
+	}{
+		{code: -1, want: codes.Unknown},
+		{code: 0, want: codes.Unknown},
+		{code: 1, want: codes.Canceled},
+		{code: 9, want: codes.FailedPrecondition},
+		{code: 16, want: codes.Unauthenticated},
+		{code: 17, want: codes.Unknown},
+		{code: 400, want: codes.Unknown},
+		{code: 500, want: codes.Unknown},
+	} {
+		t.Run(fmt.Sprintf("code=%d", tc.code), func(t *testing.T) {
+			done, err := isVolumePoolOpDone(&filev1beta1.Operation{
+				Name:  testUnfreezeOp,
+				Done:  true,
+				Error: &filev1beta1.Status{Code: tc.code, Message: "boom"},
+			})
+			if !done {
+				t.Fatalf("isVolumePoolOpDone() done = false, want true")
+			}
+			if got := status.Code(err); got != tc.want {
+				t.Errorf("isVolumePoolOpDone() code = %v, want %v (err: %v)", got, tc.want, err)
+			}
+		})
+	}
+}
+
+// TestWaitForVolumePoolOp_TimeoutPreservesLastPollError checks that exhausting
+// the wait timeout after repeated dial timeouts or a transient HTTP 503 with
+// less than one poll interval remaining returns DeadlineExceeded carrying
+// "whose last poll failed" and the underlying error.
+func TestWaitForVolumePoolOp_TimeoutPreservesLastPollError(t *testing.T) {
+	t.Run("repeated dial timeouts", func(t *testing.T) {
+		srv := newVolumePoolUnfreezeServer(t)
+		srv.unfreezeCode = http.StatusOK
+		srv.unfreezeBody = fmt.Sprintf(`{"name": %q, "done": false}`, testUnfreezeOp)
+		dialer := &net.Dialer{}
+		var pollDials int
+		var mu sync.Mutex
+		client := &http.Client{Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				mu.Lock()
+				pollDials++
+				n := pollDials
+				mu.Unlock()
+				if n > 1 {
+					return nil, &net.OpError{Op: "dial", Net: network, Err: dialTimeoutError{}}
+				}
+				return dialer.DialContext(ctx, network, addr)
+			},
+		}}
+		svc, err := NewGCFSService("test", client, srv.URL+"/", "", WithVolumePoolPollOpts(PollOpts{Interval: 5 * time.Millisecond, Timeout: 30 * time.Millisecond}))
+		if err != nil {
+			t.Fatalf("NewGCFSService() error = %v", err)
+		}
+		_, err = svc.UnfreezeVolumePoolVolume(context.Background(), testUnfreezeVolume, []VolumePoolNfsExportOptions{testVolumePoolNodeACL})
+		if status.Code(err) != codes.DeadlineExceeded || !strings.Contains(err.Error(), "whose last poll failed") || !strings.Contains(err.Error(), "i/o timeout") {
+			t.Fatalf("UnfreezeVolumePoolVolume() error = %v, want DeadlineExceeded preserving dial timeout", err)
+		}
+	})
+
+	t.Run("transient 503 with less than one poll interval remaining", func(t *testing.T) {
+		srv := newVolumePoolUnfreezeServer(t)
+		srv.unfreezeCode = http.StatusOK
+		srv.unfreezeBody = fmt.Sprintf(`{"name": %q, "done": false}`, testUnfreezeOp)
+		srv.opCodes = []int{http.StatusServiceUnavailable}
+		srv.opBodies = []string{FakeVolumePoolError(http.StatusServiceUnavailable, "UNAVAILABLE", "service unavailable").Body}
+
+		// Interval 60ms, Timeout 100ms: poll 1 runs at ~60ms and returns 503;
+		// only ~40ms (< 60ms interval) remains, so the wait times out before poll 2.
+		svc, err := NewGCFSService("test", srv.Client(), srv.URL+"/", "", WithVolumePoolPollOpts(PollOpts{Interval: 60 * time.Millisecond, Timeout: 100 * time.Millisecond}))
+		if err != nil {
+			t.Fatalf("NewGCFSService() error = %v", err)
+		}
+		_, err = svc.UnfreezeVolumePoolVolume(context.Background(), testUnfreezeVolume, []VolumePoolNfsExportOptions{testVolumePoolNodeACL})
+		if status.Code(err) != codes.DeadlineExceeded || !strings.Contains(err.Error(), "whose last poll failed") || !strings.Contains(err.Error(), "503") {
+			t.Fatalf("UnfreezeVolumePoolVolume() error = %v, want DeadlineExceeded preserving 503", err)
+		}
+	})
+
+	t.Run("outer ctx deadline expires after transient poll error preserves op name and last poll error", func(t *testing.T) {
+		srv := newVolumePoolUnfreezeServer(t)
+		srv.unfreezeCode = http.StatusOK
+		srv.unfreezeBody = fmt.Sprintf(`{"name": %q, "done": false}`, testUnfreezeOp)
+		srv.opCodes = []int{http.StatusServiceUnavailable}
+		srv.opBodies = []string{FakeVolumePoolError(http.StatusServiceUnavailable, "UNAVAILABLE", "backend overloaded").Body}
+
+		// Wait Timeout (5s) is much longer than outer ctx deadline (100ms),
+		// while Interval (60ms) allows poll 1 to fail with 503 before outer
+		// ctx expires.
+		svc, err := NewGCFSService("test", srv.Client(), srv.URL+"/", "", WithVolumePoolPollOpts(PollOpts{Interval: 60 * time.Millisecond, Timeout: 5 * time.Second}))
+		if err != nil {
+			t.Fatalf("NewGCFSService() error = %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_, err = svc.UnfreezeVolumePoolVolume(ctx, testUnfreezeVolume, []VolumePoolNfsExportOptions{testVolumePoolNodeACL})
+		if status.Code(err) != codes.DeadlineExceeded ||
+			!strings.Contains(err.Error(), testUnfreezeOp) ||
+			!strings.Contains(err.Error(), "whose last poll failed") ||
+			!strings.Contains(err.Error(), "503") {
+			t.Fatalf("UnfreezeVolumePoolVolume() error = %v, want DeadlineExceeded preserving op name and 503", err)
+		}
+	})
+
+	t.Run("hung poll exceeds per-poll RequestTimeout and retries to success", func(t *testing.T) {
+		var polls int
+		var mu sync.Mutex
+		releaseHung := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":unfreeze"):
+				fmt.Fprintf(w, `{"name": %q, "done": false}`, testUnfreezeOp)
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+testUnfreezeOp):
+				mu.Lock()
+				polls++
+				n := polls
+				mu.Unlock()
+				if n == 1 {
+					select {
+					case <-r.Context().Done():
+					case <-releaseHung:
+					}
+					return
+				}
+				fmt.Fprintf(w, `{"name": %q, "done": true}`, testUnfreezeOp)
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+testUnfreezeVolume):
+				fmt.Fprintf(w, `{"name": %q, "state": "HOT", "mountPoint": {"ipAddress": "10.1.2.9", "mountName": "share_9"}, "ipAcls": %s}`, testUnfreezeVolume, testVolumePoolNodeACLJSON)
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		defer close(releaseHung)
+
+		svc, err := NewGCFSService("test", srv.Client(), srv.URL+"/", "", WithVolumePoolPollOpts(PollOpts{
+			Interval:       10 * time.Millisecond,
+			Timeout:        2 * time.Second,
+			RequestTimeout: 40 * time.Millisecond,
+		}))
+		if err != nil {
+			t.Fatalf("NewGCFSService() error = %v", err)
+		}
+		vol, err := svc.UnfreezeVolumePoolVolume(context.Background(), testUnfreezeVolume, []VolumePoolNfsExportOptions{testVolumePoolNodeACL})
+		if err != nil {
+			t.Fatalf("UnfreezeVolumePoolVolume() error = %v, want nil after retrying hung poll", err)
+		}
+		if vol == nil || vol.State != VolumePoolVolumeStateHot || vol.IpAddress != "10.1.2.9" {
+			t.Errorf("UnfreezeVolumePoolVolume() = %+v, want HOT volume at 10.1.2.9", vol)
+		}
+		mu.Lock()
+		gotPolls := polls
+		mu.Unlock()
+		if gotPolls != 2 {
+			t.Errorf("operation polled %d times, want 2 (1 hung + 1 success)", gotPolls)
+		}
+	})
+
+	t.Run("non-positive PollOpts fall back to defaults", func(t *testing.T) {
+		mgr := &gcfsServiceManager{volumePoolPoll: PollOpts{Interval: -time.Second, Timeout: -time.Minute, RequestTimeout: -time.Second}}
+		opts := mgr.volumePoolPollOpts()
+		if opts.Interval != volumePoolOpPollInterval || opts.Timeout != VolumePoolOpTimeout || opts.RequestTimeout != defaultVolumePoolPollRequestTimeout {
+			t.Errorf("volumePoolPollOpts() = %+v, want defaults (%v, %v, %v)", opts, volumePoolOpPollInterval, VolumePoolOpTimeout, defaultVolumePoolPollRequestTimeout)
+		}
+	})
+}
+
+// newFakeVolumePoolVolume returns a fake file service with the volume
+// pool/volumes/vol-1, created HOT and then put in state. A volume that isn't
+// HOT has no mount point and no IP ACLs, as the API reports it.
+func newFakeVolumePoolVolume(t *testing.T, pool, state string) *fakeServiceManager {
+	t.Helper()
+	s, err := NewFakeService()
+	if err != nil {
+		t.Fatalf("NewFakeService() error = %v", err)
+	}
+	manager := s.(*fakeServiceManager)
+	vol, err := manager.CreateVolumePoolVolume(context.Background(), pool, "vol-1", 0)
+	if err != nil {
+		t.Fatalf("CreateVolumePoolVolume() error = %v", err)
+	}
+	if state != VolumePoolVolumeStateHot {
+		stored := manager.allocatedVolumes[vol.Name]
+		stored.State = state
+		stored.IpAddress, stored.MountName, stored.IpAcls = "", "", nil
+	}
+	return manager
+}
+
+// The fake changes volume states like the API does, and fails with the API's
+// HTTP errors, so that tests can't move a volume in a way that the API would
+// refuse.
+func TestFakeUpdateVolumePoolVolumeState(t *testing.T) {
+	const pool = "projects/test-project/locations/us-central1/volumePools/test-pool"
+	name := pool + "/volumes/vol-1"
+	nodeACLs := []VolumePoolNfsExportOptions{testVolumePoolNodeACL}
+	const invalid, failedPrecondition, notFound = "INVALID_ARGUMENT", "FAILED_PRECONDITION", "NOT_FOUND"
+
+	for _, tc := range []struct {
+		name   string
+		from   string // vol-1's state before the update
+		busy   bool   // whether another operation holds vol-1
+		volume string // the volume to update, vol-1 if empty
+		state  string
+		acls   []VolumePoolNfsExportOptions
+		// want is vol-1 after the update. A refused update leaves it as it
+		// was.
+		want *PoolVolume
+		// wantStatus is the canonical status of the error, "" for none, and
+		// wantMessage a part of its message.
+		wantStatus  string
+		wantMessage string
+	}{
+		{
+			name: "WARM to HOT binds a share and sets the IP ACLs",
+			from: VolumePoolVolumeStateWarm, state: VolumePoolVolumeStateHot, acls: nodeACLs,
+			want: &PoolVolume{Name: name, IpAddress: "10.1.2.2", MountName: "share_1", State: VolumePoolVolumeStateHot, QuotaMib: 1024, IpAcls: nodeACLs},
+		},
+		{
+			name: "HOT to HOT keeps the mount point",
+			from: VolumePoolVolumeStateHot, state: VolumePoolVolumeStateHot, acls: nodeACLs,
+			want: &PoolVolume{Name: name, IpAddress: "10.1.1.1", MountName: "vol_vol-1", State: VolumePoolVolumeStateHot, QuotaMib: 1024, IpAcls: nodeACLs},
+		},
+		{
+			name: "HOT to COLD clears the mount point and the IP ACLs",
+			from: VolumePoolVolumeStateHot, state: VolumePoolVolumeStateCold,
+			want: &PoolVolume{Name: name, State: VolumePoolVolumeStateCold, QuotaMib: 1024},
+		},
+		{
+			name: "WARM to COLD",
+			from: VolumePoolVolumeStateWarm, state: VolumePoolVolumeStateCold,
+			want: &PoolVolume{Name: name, State: VolumePoolVolumeStateCold, QuotaMib: 1024},
+		},
+		{
+			name: "HOT to WARM",
+			from: VolumePoolVolumeStateHot, state: VolumePoolVolumeStateWarm,
+			want: &PoolVolume{Name: name, State: VolumePoolVolumeStateWarm, QuotaMib: 1024},
+		},
+		{
+			name: "a COLD volume can only be unfrozen",
+			from: VolumePoolVolumeStateCold, state: VolumePoolVolumeStateHot, acls: nodeACLs,
+			wantStatus: failedPrecondition,
+		},
+		{
+			name: "a volume being created can't change state",
+			from: VolumePoolVolumeStateCreating, state: VolumePoolVolumeStateCold,
+			wantStatus: failedPrecondition,
+		},
+		{
+			name: "a busy volume can't be frozen",
+			from: VolumePoolVolumeStateHot, busy: true, state: VolumePoolVolumeStateCold,
+			wantStatus: failedPrecondition, wantMessage: "cannot be frozen: another operation is in progress on it",
+		},
+		{
+			name: "a busy volume can't be made HOT",
+			from: VolumePoolVolumeStateWarm, busy: true, state: VolumePoolVolumeStateHot, acls: nodeACLs,
+			wantStatus: failedPrecondition, wantMessage: "another operation is in progress",
+		},
+		{
+			name: "a busy volume can't be moved to WARM",
+			from: VolumePoolVolumeStateHot, busy: true, state: VolumePoolVolumeStateWarm,
+			wantStatus: failedPrecondition, wantMessage: "another operation is in progress",
+		},
+		{
+			name: "IP ACLs on a volume moved to WARM",
+			from: VolumePoolVolumeStateHot, state: VolumePoolVolumeStateWarm, acls: nodeACLs,
+			wantStatus: invalid,
+		},
+		{
+			name: "IP ACLs on a volume to freeze",
+			from: VolumePoolVolumeStateHot, state: VolumePoolVolumeStateCold, acls: nodeACLs,
+			wantStatus: invalid,
+		},
+		{
+			name: "invalid IP ACLs",
+			from: VolumePoolVolumeStateWarm, state: VolumePoolVolumeStateHot,
+			acls:       []VolumePoolNfsExportOptions{{IpRanges: []string{"node-a"}, AccessMode: VolumePoolAccessModeReadWrite}},
+			wantStatus: invalid,
+		},
+		{
+			name: "unsupported target state",
+			from: VolumePoolVolumeStateHot, state: VolumePoolVolumeStateCreating,
+			wantStatus: invalid,
+		},
+		{
+			name: "volume not found",
+			from: VolumePoolVolumeStateHot, volume: pool + "/volumes/missing", state: VolumePoolVolumeStateCold,
+			wantStatus: notFound,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := newFakeVolumePoolVolume(t, pool, tc.from)
+			if err := FakeSetVolumePoolVolumeBusy(manager, name, tc.busy); err != nil {
+				t.Fatalf("FakeSetVolumePoolVolumeBusy() error = %v", err)
+			}
+			before := copyPoolVolume(manager.allocatedVolumes[name])
+			volume := tc.volume
+			if volume == "" {
+				volume = name
+			}
+
+			got, err := manager.UpdateVolumePoolVolumeState(context.Background(), volume, tc.state, tc.acls)
+			_, gotStatus := fakeVolumePoolErrorStatus(err)
+			if (err != nil) != (tc.wantStatus != "") || gotStatus != tc.wantStatus || !strings.Contains(fmt.Sprint(err), tc.wantMessage) {
+				t.Fatalf("UpdateVolumePoolVolumeState() error = %v (status %q), want status %q and a message containing %q", err, gotStatus, tc.wantStatus, tc.wantMessage)
+			}
+			stored := manager.allocatedVolumes[name]
+			if err != nil {
+				if diff := cmp.Diff(before, stored); diff != "" {
+					t.Errorf("volume changed although the update was refused (-before +after):\n%s", diff)
+				}
+				return
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("returned volume mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.want, stored); diff != "" {
+				t.Errorf("stored volume mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// The fake unfreezes volumes like the API does: onto a new share, HOT, with the
+// requested IP ACLs, and fails with the API's HTTP errors.
+func TestFakeUnfreezeVolumePoolVolume(t *testing.T) {
+	const pool = "projects/test-project/locations/us-central1/volumePools/test-pool"
+	name := pool + "/volumes/vol-1"
+	nodeACLs := []VolumePoolNfsExportOptions{testVolumePoolNodeACL}
+	const invalid, failedPrecondition, notFound = "INVALID_ARGUMENT", "FAILED_PRECONDITION", "NOT_FOUND"
+
+	for _, tc := range []struct {
+		name        string
+		from        string // vol-1's state before the unfreeze
+		busy        bool   // whether another operation holds vol-1
+		volume      string // the volume to unfreeze, vol-1 if empty
+		acls        []VolumePoolNfsExportOptions
+		want        *PoolVolume
+		wantStatus  string
+		wantMessage string
+	}{
+		{
+			name: "binds a new share and sets exactly the IP ACLs",
+			from: VolumePoolVolumeStateCold, acls: nodeACLs,
+			want: &PoolVolume{Name: name, IpAddress: "10.1.2.2", MountName: "share_1", State: VolumePoolVolumeStateHot, QuotaMib: 1024, IpAcls: nodeACLs},
+		},
+		{name: "a HOT volume can't be unfrozen", from: VolumePoolVolumeStateHot, acls: nodeACLs, wantStatus: failedPrecondition},
+		{name: "a WARM volume can't be unfrozen", from: VolumePoolVolumeStateWarm, acls: nodeACLs, wantStatus: failedPrecondition},
+		{name: "a busy volume can't be unfrozen", from: VolumePoolVolumeStateCold, busy: true, acls: nodeACLs, wantStatus: failedPrecondition, wantMessage: "has an ongoing operation"},
+		{
+			name:       "invalid IP ACLs",
+			from:       VolumePoolVolumeStateCold,
+			acls:       []VolumePoolNfsExportOptions{{AccessMode: VolumePoolAccessModeReadWrite}},
+			wantStatus: invalid,
+		},
+		{name: "volume not found", from: VolumePoolVolumeStateCold, volume: pool + "/volumes/missing", acls: nodeACLs, wantStatus: notFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := newFakeVolumePoolVolume(t, pool, tc.from)
+			if err := FakeSetVolumePoolVolumeBusy(manager, name, tc.busy); err != nil {
+				t.Fatalf("FakeSetVolumePoolVolumeBusy() error = %v", err)
+			}
+			before := copyPoolVolume(manager.allocatedVolumes[name])
+			volume := tc.volume
+			if volume == "" {
+				volume = name
+			}
+
+			got, err := manager.UnfreezeVolumePoolVolume(context.Background(), volume, tc.acls)
+			_, gotStatus := fakeVolumePoolErrorStatus(err)
+			if (err != nil) != (tc.wantStatus != "") || gotStatus != tc.wantStatus || !strings.Contains(fmt.Sprint(err), tc.wantMessage) {
+				t.Fatalf("UnfreezeVolumePoolVolume() error = %v (status %q), want status %q and a message containing %q", err, gotStatus, tc.wantStatus, tc.wantMessage)
+			}
+			stored := manager.allocatedVolumes[name]
+			if err != nil {
+				if diff := cmp.Diff(before, stored); diff != "" {
+					t.Errorf("volume changed although the unfreeze was refused (-before +after):\n%s", diff)
+				}
+				return
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("returned volume mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.want, stored); diff != "" {
+				t.Errorf("stored volume mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("each unfreeze binds another share", func(t *testing.T) {
+		ctx := context.Background()
+		manager := newFakeVolumePoolVolume(t, pool, VolumePoolVolumeStateCold)
+		first, err := manager.UnfreezeVolumePoolVolume(ctx, name, nodeACLs)
+		if err != nil {
+			t.Fatalf("UnfreezeVolumePoolVolume() error = %v", err)
+		}
+		if _, err := manager.UpdateVolumePoolVolumeState(ctx, name, VolumePoolVolumeStateCold, nil); err != nil {
+			t.Fatalf("UpdateVolumePoolVolumeState(COLD) error = %v", err)
+		}
+		second, err := manager.UnfreezeVolumePoolVolume(ctx, name, nodeACLs)
+		if err != nil {
+			t.Fatalf("UnfreezeVolumePoolVolume() error = %v", err)
+		}
+		if first.IpAddress == second.IpAddress || first.MountName == second.MountName {
+			t.Errorf("the unfreezes gave mount points %s:/%s and %s:/%s, want a new IP address and mount name each time", first.IpAddress, first.MountName, second.IpAddress, second.MountName)
+		}
+	})
+}
+
+// TestFakeVolumePoolVolumeBusy checks that a volume that the fake marks as busy
+// can't be updated or deleted until the mark is cleared, as the API refuses
+// these calls while another operation, such as the backup after a freeze, holds
+// the volume.
+func TestFakeVolumePoolVolumeBusy(t *testing.T) {
+	const pool = "projects/test-project/locations/us-central1/volumePools/test-pool"
+	name := pool + "/volumes/vol-1"
+	ctx := context.Background()
+	manager := newFakeVolumePoolVolume(t, pool, VolumePoolVolumeStateHot)
+	if err := FakeSetVolumePoolVolumeBusy(manager, name, true); err != nil {
+		t.Fatalf("FakeSetVolumePoolVolumeBusy() error = %v", err)
+	}
+	if _, err := manager.UpdateVolumePoolVolumeIpAcls(ctx, name, []VolumePoolNfsExportOptions{testVolumePoolNodeACL}); !IsFailedPreconditionErr(err) || !strings.Contains(err.Error(), "conflicting operation") {
+		t.Errorf("UpdateVolumePoolVolumeIpAcls() of a busy volume: error = %v, want HTTP 400 FAILED_PRECONDITION for a busy volume", err)
+	}
+	if err := manager.DeleteVolumePoolVolume(ctx, name); !IsFailedPreconditionErr(err) || !strings.Contains(err.Error(), "cannot be deleted: another operation is in progress on it") {
+		t.Errorf("DeleteVolumePoolVolume() of a busy volume: error = %v, want HTTP 400 FAILED_PRECONDITION for a busy volume", err)
+	}
+	if err := FakeSetVolumePoolVolumeBusy(manager, name, false); err != nil {
+		t.Fatalf("FakeSetVolumePoolVolumeBusy() error = %v", err)
+	}
+	if err := manager.DeleteVolumePoolVolume(ctx, name); err != nil {
+		t.Errorf("DeleteVolumePoolVolume() after the mark was cleared: error = %v, want nil", err)
+	}
+	if err := FakeSetVolumePoolVolumeBusy(&gcfsServiceManager{}, name, true); err == nil {
+		t.Errorf("FakeSetVolumePoolVolumeBusy() of the real service succeeded, want an error")
+	}
+}
+
+// TestVolumePoolStateErrors_FakeMatchesRealClient checks, for each refusal of a
+// state change or an unfreeze by the fake, that the fake's error and the real
+// client's error for the same API answer satisfy the same predicates and get
+// the same code, so that tests that use the fake take the branches that
+// production takes.
+func TestVolumePoolStateErrors_FakeMatchesRealClient(t *testing.T) {
+	const pool = "projects/test-project/locations/us-central1/volumePools/test-pool"
+	name := pool + "/volumes/vol-1"
+	nodeACLs := []VolumePoolNfsExportOptions{testVolumePoolNodeACL}
+	type classification struct {
+		IsNotFoundErr            bool
+		IsHTTPNotFoundErr        bool
+		IsAbortedErr             bool
+		IsAlreadyExistsErr       bool
+		IsFailedPreconditionErr  bool
+		IsHTTPTooManyRequestsErr bool
+		StatusErrorCode          codes.Code
+	}
+	classify := func(err error) classification {
+		return classification{
+			IsNotFoundErr:            IsNotFoundErr(err),
+			IsHTTPNotFoundErr:        IsHTTPNotFoundErr(err),
+			IsAbortedErr:             IsAbortedErr(err),
+			IsAlreadyExistsErr:       IsAlreadyExistsErr(err),
+			IsFailedPreconditionErr:  IsFailedPreconditionErr(err),
+			IsHTTPTooManyRequestsErr: IsHTTPTooManyRequestsErr(err),
+			StatusErrorCode:          status.Code(StatusError(err)),
+		}
+	}
+	makeWarm := func(m Service, volume string, acls []VolumePoolNfsExportOptions) error {
+		_, err := m.UpdateVolumePoolVolumeState(context.Background(), volume, VolumePoolVolumeStateWarm, acls)
+		return err
+	}
+	freeze := func(m Service, volume string, acls []VolumePoolNfsExportOptions) error {
+		_, err := m.UpdateVolumePoolVolumeState(context.Background(), volume, VolumePoolVolumeStateCold, acls)
+		return err
+	}
+	makeHot := func(m Service, volume string, acls []VolumePoolNfsExportOptions) error {
+		_, err := m.UpdateVolumePoolVolumeState(context.Background(), volume, VolumePoolVolumeStateHot, acls)
+		return err
+	}
+	unfreeze := func(m Service, volume string, acls []VolumePoolNfsExportOptions) error {
+		_, err := m.UnfreezeVolumePoolVolume(context.Background(), volume, acls)
+		return err
+	}
+
+	for _, tc := range []struct {
+		name   string
+		from   string
+		busy   bool
+		volume string
+		acls   []VolumePoolNfsExportOptions
+		call   func(m Service, volume string, acls []VolumePoolNfsExportOptions) error
+	}{
+		{name: "move to WARM of a missing volume", from: VolumePoolVolumeStateHot, volume: pool + "/volumes/missing", call: makeWarm},
+		{name: "move to WARM with IP ACLs", from: VolumePoolVolumeStateHot, acls: nodeACLs, call: makeWarm},
+		{name: "move to WARM of a busy volume", from: VolumePoolVolumeStateHot, busy: true, call: makeWarm},
+		{name: "freeze of a missing volume", from: VolumePoolVolumeStateHot, volume: pool + "/volumes/missing", call: freeze},
+		{name: "freeze with IP ACLs", from: VolumePoolVolumeStateHot, acls: nodeACLs, call: freeze},
+		{name: "freeze of a busy volume", from: VolumePoolVolumeStateHot, busy: true, call: freeze},
+		{name: "state change of a COLD volume", from: VolumePoolVolumeStateCold, acls: nodeACLs, call: makeHot},
+		{name: "state change of a busy volume", from: VolumePoolVolumeStateWarm, busy: true, acls: nodeACLs, call: makeHot},
+		{name: "state change of a volume being created", from: VolumePoolVolumeStateCreating, call: freeze},
+		{name: "state change with invalid IP ACLs", from: VolumePoolVolumeStateWarm, acls: []VolumePoolNfsExportOptions{{AccessMode: VolumePoolAccessModeReadWrite}}, call: makeHot},
+		{name: "unfreeze of a missing volume", from: VolumePoolVolumeStateCold, volume: pool + "/volumes/missing", acls: nodeACLs, call: unfreeze},
+		{name: "unfreeze of a HOT volume", from: VolumePoolVolumeStateHot, acls: nodeACLs, call: unfreeze},
+		{name: "unfreeze of a WARM volume", from: VolumePoolVolumeStateWarm, acls: nodeACLs, call: unfreeze},
+		{name: "unfreeze of a busy volume", from: VolumePoolVolumeStateCold, busy: true, acls: nodeACLs, call: unfreeze},
+		{name: "unfreeze with invalid IP ACLs", from: VolumePoolVolumeStateCold, acls: []VolumePoolNfsExportOptions{{AccessMode: VolumePoolAccessModeReadWrite}}, call: unfreeze},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeVolumePoolVolume(t, pool, tc.from)
+			if err := FakeSetVolumePoolVolumeBusy(fake, name, tc.busy); err != nil {
+				t.Fatalf("FakeSetVolumePoolVolumeBusy() error = %v", err)
+			}
+			volume := tc.volume
+			if volume == "" {
+				volume = name
+			}
+			fakeErr := tc.call(fake, volume, tc.acls)
+			code, canonicalStatus := fakeVolumePoolErrorStatus(fakeErr)
+			if code == 0 || canonicalStatus == "" {
+				t.Fatalf("fake error = %v, want a googleapi error with a canonical status", fakeErr)
+			}
+
+			// The real client gets the same answer, in the API's format.
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := json.Marshal(map[string]any{"error": map[string]any{
+					"code":    code,
+					"message": fakeErr.(*googleapi.Error).Message,
+					"status":  canonicalStatus,
+					"details": []any{map[string]any{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": canonicalStatus, "domain": "file.googleapis.com"}},
+				}})
+				w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+				w.WriteHeader(code)
+				w.Write(body)
+			}))
+			defer server.Close()
+			realErr := tc.call(newVolumePoolTestManager(t, server), volume, tc.acls)
+
+			if diff := cmp.Diff(classify(realErr), classify(fakeErr)); diff != "" {
+				t.Errorf("the fake's error is classified unlike the real client's error (-real +fake):\n%s", diff)
+			}
+		})
+	}
 }

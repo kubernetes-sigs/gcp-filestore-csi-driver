@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/google/uuid"
 	"github.com/googleapis/gax-go/v2/apierror"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
@@ -57,8 +58,9 @@ const (
 )
 
 type PollOpts struct {
-	Interval time.Duration
-	Timeout  time.Duration
+	Interval       time.Duration
+	Timeout        time.Duration
+	RequestTimeout time.Duration
 }
 type NfsExportOptions struct {
 	AccessMode string   `json:"accessMode,omitempty"`
@@ -91,6 +93,8 @@ type PoolVolume struct {
 	// QuotaMib is the volume's quota: the most data, in MiB, that can be
 	// written to it. It is 0 if the API did not report a quota.
 	QuotaMib int64
+	// IpAcls are the volume's IP ACLs: the clients that its share exports to.
+	IpAcls []VolumePoolNfsExportOptions
 }
 
 // Lifecycle states of a volume pool volume, as reported by the Filestore API.
@@ -120,6 +124,11 @@ type VolumePoolVolume struct {
 	// QuotaMib is the volume's quota in MiB. Like every protobuf int64 field,
 	// the API encodes it as a JSON string.
 	QuotaMib int64 `json:"quotaMib,omitempty,string"`
+	// IpAcls are the volume's IP ACLs. CreateVolumePoolVolume never sets them,
+	// so a new volume gets the rules of the share it is bound to or, if the
+	// share sets none, the API's default rule, which lets every private IP
+	// address mount it read-write.
+	IpAcls []VolumePoolNfsExportOptions `json:"ipAcls,omitempty"`
 }
 
 // MinVolumePoolVolumeQuotaMib and MaxVolumePoolVolumeQuotaMib are the smallest
@@ -135,6 +144,7 @@ func (v *VolumePoolVolume) toPoolVolume() *PoolVolume {
 		Name:     v.Name,
 		State:    v.State,
 		QuotaMib: v.QuotaMib,
+		IpAcls:   v.IpAcls,
 	}
 	if v.MountPoint != nil {
 		vol.IpAddress = v.MountPoint.IpAddress
@@ -264,6 +274,43 @@ type Service interface {
 	CreateVolumePoolVolume(ctx context.Context, parentPool string, volumeID string, quotaMib int64) (*PoolVolume, error)
 	GetVolumePoolVolume(ctx context.Context, name string) (*PoolVolume, error)
 	DeleteVolumePoolVolume(ctx context.Context, name string) error
+	UpdateVolumePoolVolumeIpAcls(ctx context.Context, name string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error)
+	// UpdateVolumePoolVolumeState sets the state and the IP ACLs of a volume
+	// pool volume in one synchronous call. An error response of the API is
+	// returned as a *googleapi.Error, as for the other Volume Pool calls: for
+	// example HTTP 404 NOT_FOUND, HTTP 400 FAILED_PRECONDITION for a volume
+	// that another operation holds or whose state can't change so, or HTTP 400
+	// INVALID_ARGUMENT.
+	UpdateVolumePoolVolumeState(ctx context.Context, name, state string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error)
+	// UnfreezeVolumePoolVolume unfreezes a COLD volume pool volume, exported
+	// to the clients in acls, waits for the unfreeze operation to end, and
+	// returns the volume. It returns:
+	//   - for empty acls, a gRPC InvalidArgument status error, without any
+	//     request: the API is expected to give the volume the IP ACLs of the
+	//     share that it restores the volume onto;
+	//   - for the unfreeze request, the request's error: a *googleapi.Error
+	//     for an error response of the API, as above, or the HTTP client's
+	//     error, or a plain error for an HTTP 200 answer that can't be
+	//     decoded or that names no operation;
+	//   - for the wait for the unfreeze operation: a gRPC status error with
+	//     the canonical code of a failed operation, DeadlineExceeded when the
+	//     wait or ctx's deadline times out (naming the operation and any last
+	//     transient poll error), Canceled when ctx is canceled, Aborted when a
+	//     poll no longer finds the operation (HTTP 404), or the poll's error
+	//     for another non-transient poll error (such as an HTTP 400, 401 or
+	//     403 answer). Transient poll errors (such as HTTP 5xx, 408, 429,
+	//     409 ABORTED, per-poll timeouts, transport errors or truncated bodies)
+	//     are retried until the wait times out;
+	//   - for the final read of the volume, GetVolumePoolVolume's error.
+	//
+	// An error can come while the API still unfreezes the volume, unless it
+	// is the error for empty acls, an HTTP 4xx answer to the unfreeze
+	// request, a failed operation or an error of the final read. The API may
+	// have started the unfreeze when the answer to the unfreeze request is
+	// lost, can't be read, names no operation or is an HTTP 5xx error, such
+	// as a 504 after the backend accepted the request, and the unfreeze may
+	// still run when the wait ends before a poll finds the operation done.
+	UnfreezeVolumePoolVolume(ctx context.Context, name string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error)
 }
 
 type gcfsServiceManager struct {
@@ -278,6 +325,10 @@ type gcfsServiceManager struct {
 	multishareInstancesService       *filev1beta1multishare.ProjectsLocationsInstancesService
 	multishareInstancesSharesService *filev1beta1multishare.ProjectsLocationsInstancesSharesService
 	multishareOperationsServices     *filev1beta1multishare.ProjectsLocationsOperationsService
+
+	// volumePoolPoll sets how often, and for how long, Volume Pool operations
+	// are polled. Zero values mean the defaults; see volumePoolPollOpts.
+	volumePoolPoll PollOpts
 }
 
 const (
@@ -308,7 +359,20 @@ var userErrorCodeMap = map[int]codes.Code{
 	http.StatusNotFound:        codes.NotFound,
 }
 
-func NewGCFSService(version string, client *http.Client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string) (Service, error) {
+// ServiceOption configures optional settings on a Service created by
+// NewGCFSService.
+type ServiceOption func(*gcfsServiceManager)
+
+// WithVolumePoolPollOpts configures how often, and for how long, Volume Pool
+// operations are polled (including the per-poll HTTP request timeout).
+// Non-positive values keep the defaults.
+func WithVolumePoolPollOpts(opts PollOpts) ServiceOption {
+	return func(manager *gcfsServiceManager) {
+		manager.volumePoolPoll = opts
+	}
+}
+
+func NewGCFSService(version string, client *http.Client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string, opts ...ServiceOption) (Service, error) {
 	ctx := context.Background()
 
 	fsOpts := []option.ClientOption{
@@ -340,7 +404,7 @@ func NewGCFSService(version string, client *http.Client, primaryFilestoreService
 
 	klog.Infof("Using endpoint %q for multishare filestore", fileMultishareService.BasePath)
 
-	return &gcfsServiceManager{
+	manager := &gcfsServiceManager{
 		httpClient:                       client,
 		fileService:                      fileService,
 		instancesService:                 filev1beta1.NewProjectsLocationsInstancesService(fileService),
@@ -350,7 +414,13 @@ func NewGCFSService(version string, client *http.Client, primaryFilestoreService
 		multishareInstancesService:       filev1beta1multishare.NewProjectsLocationsInstancesService(fileMultishareService),
 		multishareInstancesSharesService: filev1beta1multishare.NewProjectsLocationsInstancesSharesService(fileMultishareService),
 		multishareOperationsServices:     filev1beta1multishare.NewProjectsLocationsOperationsService(fileMultishareService),
-	}, nil
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(manager)
+		}
+	}
+	return manager, nil
 }
 
 func (manager *gcfsServiceManager) CreateInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error) {
@@ -1755,4 +1825,357 @@ func (manager *gcfsServiceManager) DeleteVolumePoolVolume(ctx context.Context, n
 		return volumePoolResponseError(resp, "DeleteVolume")
 	}
 	return nil
+}
+
+// VolumePoolNfsExportOptions is one IP ACL rule of a volume pool volume: the
+// NFS export options for the clients in IpRanges. It mirrors every field of the
+// API's NfsExportOptions, even those that publishing never sets, such as the
+// anon IDs and the network: an update replaces the whole list of rules, so the
+// rules that publishing keeps, such as those set by hand, must be written back
+// exactly as they were read.
+type VolumePoolNfsExportOptions struct {
+	IpRanges        []string `json:"ipRanges,omitempty"`
+	AccessMode      string   `json:"accessMode,omitempty"`
+	SquashMode      string   `json:"squashMode,omitempty"`
+	AnonUid         int64    `json:"anonUid,omitempty,string"`
+	AnonGid         int64    `json:"anonGid,omitempty,string"`
+	SecurityFlavors []string `json:"securityFlavors,omitempty"`
+	Network         string   `json:"network,omitempty"`
+}
+
+// Values of VolumePoolNfsExportOptions.AccessMode, SquashMode and
+// SecurityFlavors.
+const (
+	VolumePoolAccessModeUnspecified = "ACCESS_MODE_UNSPECIFIED"
+	VolumePoolAccessModeReadWrite   = "READ_WRITE"
+	VolumePoolAccessModeReadOnly    = "READ_ONLY"
+	VolumePoolSquashModeUnspecified = "SQUASH_MODE_UNSPECIFIED"
+	VolumePoolSquashModeNoRoot      = "NO_ROOT_SQUASH"
+	VolumePoolSquashModeRoot        = "ROOT_SQUASH"
+	VolumePoolSecurityFlavorAuthSys = "AUTH_SYS"
+	// MaxVolumePoolIpAclRanges is the maximum number of IP ranges accepted in
+	// a single Volume Pool volume's IP ACLs.
+	MaxVolumePoolIpAclRanges = 64
+)
+
+// volumePoolIpAclsUpdate is the body of a request that replaces a volume's IP
+// ACLs. IpAcls has no omitempty: an empty list must be sent to revoke all access.
+type volumePoolIpAclsUpdate struct {
+	Name   string                       `json:"name"`
+	IpAcls []VolumePoolNfsExportOptions `json:"ipAcls"`
+}
+
+// UpdateVolumePoolVolumeIpAcls replaces the IP ACLs of the volume pool volume
+// name with acls and returns the updated volume. An empty acls revokes all
+// client access to the volume. The call is synchronous: when it returns, the
+// volume's share exports to exactly the clients in acls.
+//
+// Like the other Volume Pool calls, it returns an error response as the
+// googleapi error that googleapi.CheckResponse builds, so that the caller can
+// classify it with IsHTTPNotFoundErr, IsAbortedErr and IsFailedPreconditionErr.
+func (manager *gcfsServiceManager) UpdateVolumePoolVolumeIpAcls(ctx context.Context, name string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error) {
+	if acls == nil {
+		acls = []VolumePoolNfsExportOptions{}
+	}
+	reqBody := &volumePoolIpAclsUpdate{Name: name, IpAcls: acls}
+	resp, err := manager.executeRESTRequest(ctx, http.MethodPatch, escapeResourceName(name)+"?updateMask=ipAcls", reqBody)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, volumePoolResponseError(resp, "UpdateVolume")
+	}
+
+	var vol VolumePoolVolume
+	if err := json.NewDecoder(resp.Body).Decode(&vol); err != nil {
+		return nil, fmt.Errorf("failed to decode UpdateVolume response: %w", err)
+	}
+	return vol.toPoolVolume(), nil
+}
+
+// volumePoolStateUpdate is the body of a request that sets a volume's state
+// and IP ACLs together. IpAcls has no omitempty: moving a volume to WARM needs
+// an empty list.
+type volumePoolStateUpdate struct {
+	Name   string                       `json:"name"`
+	State  string                       `json:"state"`
+	IpAcls []VolumePoolNfsExportOptions `json:"ipAcls"`
+}
+
+// UpdateVolumePoolVolumeState sets the state of the volume pool volume name to
+// state and its IP ACLs to acls, in one synchronous call, and returns the
+// updated volume:
+//   - HOT, from WARM: the volume's share exports to the clients in acls. The
+//     API changes the IP ACLs of a WARM volume only together with its state.
+//   - WARM, from HOT: acls must be empty. The API revokes the share's IP ACLs
+//     and moves the volume to WARM so that the Volume Pool reconciler can
+//     auto-freeze it while idle.
+//
+// Like the other Volume Pool calls, it returns an error response as the
+// googleapi error that googleapi.CheckResponse builds.
+func (manager *gcfsServiceManager) UpdateVolumePoolVolumeState(ctx context.Context, name, state string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error) {
+	if acls == nil {
+		acls = []VolumePoolNfsExportOptions{}
+	}
+	reqBody := &volumePoolStateUpdate{Name: name, State: state, IpAcls: acls}
+	resp, err := manager.executeRESTRequest(ctx, http.MethodPatch, escapeResourceName(name)+"?updateMask=state,ipAcls", reqBody)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, volumePoolResponseError(resp, "UpdateVolume")
+	}
+
+	var vol VolumePoolVolume
+	if err := json.NewDecoder(resp.Body).Decode(&vol); err != nil {
+		return nil, fmt.Errorf("failed to decode UpdateVolume response: %w", err)
+	}
+	return vol.toPoolVolume(), nil
+}
+
+// volumePoolUnfreezeRequest is the body of a volumes:unfreeze request. IpAcls
+// is never empty: UnfreezeVolumePoolVolume refuses empty IP ACLs.
+type volumePoolUnfreezeRequest struct {
+	IpAcls    []VolumePoolNfsExportOptions `json:"ipAcls"`
+	RequestID string                       `json:"requestId"`
+}
+
+// UnfreezeVolumePoolVolume unfreezes the COLD volume pool volume name, waits for
+// the unfreeze to end, and returns the volume as GetVolumePoolVolume returns it
+// then.
+//
+// The API restores the volume onto a free share of its volume pool, so its
+// mount point usually changes, and the share exports to the clients in acls.
+// Without IP ACLs, the API is expected to give the volume the IP ACLs of that
+// share, which can allow every private IP range, so empty acls return a gRPC
+// InvalidArgument status error before any request. No quota is sent, so the
+// volume keeps its quota.
+//
+// An error response of the API to the request, such as HTTP 400
+// FAILED_PRECONDITION for a volume that isn't COLD or that another operation
+// holds, is returned as a *googleapi.Error. A request that fails in transport
+// returns the HTTP client's error: the API may then have started the unfreeze,
+// and only its response was lost.
+func (manager *gcfsServiceManager) UnfreezeVolumePoolVolume(ctx context.Context, name string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error) {
+	if err := checkVolumePoolUnfreezeIpAcls(name, acls); err != nil {
+		return nil, err
+	}
+	op, err := manager.startVolumePoolUnfreeze(ctx, name, acls)
+	if err != nil {
+		return nil, err
+	}
+	klog.V(4).Infof("Waiting for operation %s to unfreeze Volume Pool volume %q", op.Name, name)
+	if err := manager.waitForVolumePoolOp(ctx, op); err != nil {
+		return nil, err
+	}
+	return manager.GetVolumePoolVolume(ctx, name)
+}
+
+// startVolumePoolUnfreeze issues the POST :unfreeze request, decodes the
+// operation response, and closes the HTTP response body before returning.
+func (manager *gcfsServiceManager) startVolumePoolUnfreeze(ctx context.Context, name string, ipAcls []VolumePoolNfsExportOptions) (*filev1beta1.Operation, error) {
+	reqBody := &volumePoolUnfreezeRequest{
+		IpAcls: ipAcls,
+		// A new ID for every call: the API returns the original operation
+		// when an ID is reused, even if that operation failed.
+		RequestID: uuid.New().String(),
+	}
+	resp, err := manager.executeRESTRequest(ctx, http.MethodPost, escapeResourceName(name)+":unfreeze", reqBody)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, volumePoolResponseError(resp, "UnfreezeVolume")
+	}
+
+	var op filev1beta1.Operation
+	if err := json.NewDecoder(resp.Body).Decode(&op); err != nil {
+		return nil, fmt.Errorf("failed to decode UnfreezeVolume response: %w", err)
+	}
+	if op.Name == "" {
+		return nil, fmt.Errorf("UnfreezeVolume response for volume %q has no operation name", name)
+	}
+	return &op, nil
+}
+
+// checkVolumePoolUnfreezeIpAcls returns a gRPC InvalidArgument status error if
+// acls, the IP ACLs to unfreeze the volume pool volume name with, are empty:
+// the API is then expected to give the volume the IP ACLs of the share that it
+// restores the volume onto, which can allow every private IP range.
+func checkVolumePoolUnfreezeIpAcls(name string, acls []VolumePoolNfsExportOptions) error {
+	if len(acls) == 0 {
+		return status.Errorf(codes.InvalidArgument, "refusing to unfreeze volume %q without IP ACLs: it is expected to get the IP ACLs of the share that it is restored onto", name)
+	}
+	return nil
+}
+
+const (
+	// volumePoolOpPollInterval is how often the file service polls a Volume
+	// Pool operation, unless WithVolumePoolPollOpts sets another interval.
+	volumePoolOpPollInterval = 5 * time.Second
+	// VolumePoolOpTimeout is how long the file service waits for a Volume
+	// Pool operation, such as an unfreeze, to end, unless
+	// WithVolumePoolPollOpts sets another timeout.
+	VolumePoolOpTimeout = 5 * time.Minute
+	// defaultVolumePoolPollRequestTimeout bounds each individual operation poll
+	// HTTP request so a single hung TCP connection cannot consume the entire wait.
+	defaultVolumePoolPollRequestTimeout = 30 * time.Second
+)
+
+// volumePoolPollOpts returns how often, and for how long, the manager polls
+// Volume Pool operations: volumePoolPoll, with defaults in place of
+// non-positive values.
+func (manager *gcfsServiceManager) volumePoolPollOpts() PollOpts {
+	opts := manager.volumePoolPoll
+	if opts.Interval <= 0 {
+		opts.Interval = volumePoolOpPollInterval
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = VolumePoolOpTimeout
+	}
+	if opts.RequestTimeout <= 0 {
+		opts.RequestTimeout = defaultVolumePoolPollRequestTimeout
+	}
+	return opts
+}
+
+// waitForVolumePoolOp waits until the Volume Pool operation op ends. It polls
+// the operation directly with wait.PollUntilContextTimeout, bounding each
+// individual poll HTTP request with opts.RequestTimeout, so that transient
+// poll errors (per-poll timeouts and isTransientVolumePoolPollError) are
+// retried cleanly until the wait times out, while keeping the canonical
+// operation error codes from isVolumePoolOpDone and mapping a poll's HTTP 404
+// to Aborted. It returns:
+//   - nil once the operation succeeded;
+//   - for a failed operation, a gRPC status error with the operation's
+//     canonical code, message and error details;
+//   - for an operation still running when the wait or ctx's deadline times out,
+//     or whose polls still fail then, a gRPC DeadlineExceeded status error that
+//     names op.Name and any last transient poll error;
+//   - if ctx was canceled when the wait stops, a gRPC Canceled status error,
+//     whatever the last poll returned, unless it found the operation succeeded;
+//   - for a poll that gets HTTP 404, a gRPC Aborted status error: the
+//     operation's outcome is unknown, and the *googleapi.Error would become
+//     NotFound, which tells a CO that the volume doesn't exist;
+//   - for another poll error that can't clear by itself, the error
+//     unchanged, such as the *googleapi.Error of an HTTP 400, 401 or 403
+//     answer.
+//
+// TODO: Unify isVolumePoolOpDone with isOpDone, so that every operation wait
+// keeps the operation's canonical code.
+func (manager *gcfsServiceManager) waitForVolumePoolOp(ctx context.Context, op *filev1beta1.Operation) error {
+	if done, err := isVolumePoolOpDone(op); done || err != nil {
+		return err
+	}
+	opts := manager.volumePoolPollOpts()
+	var lastPollErr error
+	err := wait.PollUntilContextTimeout(ctx, opts.Interval, opts.Timeout, false, func(pollCtx context.Context) (bool, error) {
+		reqCtx, reqCancel := context.WithTimeout(pollCtx, opts.RequestTimeout)
+		pollOp, pollErr := manager.operationsService.Get(op.Name).Context(reqCtx).Do()
+		reqTimedOut := reqCtx.Err() == context.DeadlineExceeded && pollCtx.Err() == nil
+		reqCancel()
+		if pollErr != nil {
+			if pollCtx.Err() == nil && (reqTimedOut || isTransientVolumePoolPollError(pollErr)) {
+				lastPollErr = pollErr
+				klog.Warningf("Polling operation %s failed, polling it again: %v", op.Name, pollErr)
+				return false, nil
+			}
+			if isTransientVolumePoolPollError(pollErr) {
+				lastPollErr = pollErr
+				return false, pollCtx.Err()
+			}
+			return false, pollErr
+		}
+		lastPollErr = nil
+		return isVolumePoolOpDone(pollOp)
+	})
+	switch {
+	case err == nil:
+		return nil
+	case ctx.Err() != nil:
+		// Whatever the last poll returned, except success.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if lastPollErr != nil {
+				return status.Errorf(codes.DeadlineExceeded, "timed out waiting for operation %s, whose last poll failed: %v", op.Name, lastPollErr)
+			}
+			return status.Errorf(codes.DeadlineExceeded, "timed out waiting for operation %s", op.Name)
+		}
+		return status.FromContextError(ctx.Err()).Err()
+	case IsHTTPNotFoundErr(err):
+		return status.Errorf(codes.Aborted, "operation %s was not found while waiting for it (%v); its outcome is unknown, retry", op.Name, err)
+	case errors.Is(err, context.DeadlineExceeded):
+		if lastPollErr != nil {
+			return status.Errorf(codes.DeadlineExceeded, "timed out after %v waiting for operation %s, whose last poll failed: %v", opts.Timeout, op.Name, lastPollErr)
+		}
+		return status.Errorf(codes.DeadlineExceeded, "timed out after %v waiting for operation %s", opts.Timeout, op.Name)
+	}
+	return err
+}
+
+// isTransientVolumePoolPollError reports whether err, the error of a poll of a
+// Volume Pool operation, can clear by itself, so that the wait polls the
+// operation again, an interval later, until its deadline. Only these errors
+// end the wait:
+//   - an HTTP 4xx answer other than 408, 429 and 409 ABORTED, such as 400, 401,
+//     403 or 404;
+//   - a gRPC status error: a failed operation (isVolumePoolOpDone);
+//   - an error that wraps context.Canceled, so that a cancel keeps its code;
+//   - context.DeadlineExceeded outside a *url.Error: the wait's deadline or
+//     ctx's, since gensupport returns the bare context error for a request
+//     whose context has ended (per-poll RequestTimeout expiry is handled
+//     explicitly by waitForVolumePoolOp).
+//
+// Every other poll error is transient: an HTTP 5xx, 408, 429 or 409 ABORTED
+// answer; any error that http.Client.Do returns as a *url.Error, such as a
+// connection reset, a dial or DNS timeout, which matches
+// context.DeadlineExceeded, or a failure of the client's RoundTripper to fetch
+// a token; and an answer whose body fails while gensupport.DecodeResponseBytes
+// reads or decodes it, such as an HTTP/2 stream reset or GOAWAY, a connection
+// reset, the io.ErrUnexpectedEOF of the HTTP client's read of a body cut short,
+// or JSON that can't be decoded.
+func isTransientVolumePoolPollError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var googleErr *googleapi.Error
+	if errors.As(err, &googleErr) {
+		isClientErr := googleErr.Code >= http.StatusBadRequest && googleErr.Code < http.StatusInternalServerError
+		return !isClientErr || googleErr.Code == http.StatusRequestTimeout || googleErr.Code == http.StatusTooManyRequests || IsAbortedErr(err)
+	}
+	if _, ok := status.FromError(err); ok {
+		return false
+	}
+	var urlErr *url.Error
+	return !errors.Is(err, context.DeadlineExceeded) || errors.As(err, &urlErr)
+}
+
+// isVolumePoolOpDone reports whether the Volume Pool operation op is done. A
+// failed operation is done, with a gRPC status error that has the operation's
+// canonical code (clamped to codes.Unknown if out of the valid 1..16 range),
+// its message, and its error details as JSON, such as the violations of a
+// google.rpc.PreconditionFailure.
+func isVolumePoolOpDone(op *filev1beta1.Operation) (bool, error) {
+	if op == nil {
+		return false, nil
+	}
+	if op.Error == nil {
+		return op.Done, nil
+	}
+	code := codes.Unknown
+	if op.Error.Code > 0 && op.Error.Code <= int64(codes.Unauthenticated) {
+		code = codes.Code(op.Error.Code)
+	}
+	msg := fmt.Sprintf("operation %s failed: %s", op.Name, op.Error.Message)
+	if len(op.Error.Details) > 0 {
+		if details, err := json.Marshal(op.Error.Details); err == nil {
+			msg += "; details: " + string(details)
+		}
+	}
+	return true, status.Error(code, msg)
 }

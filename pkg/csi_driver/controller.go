@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
@@ -36,6 +37,7 @@ import (
 
 const (
 	modeInstance      = "modeInstance"
+	modeVolumePool    = "modeVolumePool"
 	newInstanceVolume = "vol1"
 
 	defaultTier      = "standard"
@@ -153,6 +155,9 @@ type capacityRangeForTier struct {
 type controllerServer struct {
 	csi.UnimplementedControllerServer
 	config *controllerServerConfig
+	// unfreezeWg tracks detached unfreeze goroutines so unit tests can wait
+	// deterministically for them to exit after RPC calls finish.
+	unfreezeWg sync.WaitGroup
 }
 
 type controllerServerConfig struct {
@@ -172,6 +177,12 @@ type controllerServerConfig struct {
 	features             *GCFSDriverFeatureOptions
 	extraVolumeLabels    map[string]string
 	tagManager           cloud.TagService
+	// volumePoolNodes looks up the nodes that volume pool volumes are
+	// published to. It is nil when the Volume Pools feature is off, and when
+	// the feature has no Kubernetes client, as in tests. Publishing a volume
+	// pool volume without it returns Internal, or Unimplemented when the
+	// feature is off.
+	volumePoolNodes *volumePoolNodes
 }
 
 func newControllerServer(config *controllerServerConfig) csi.ControllerServer {
@@ -197,6 +208,7 @@ func newControllerServer(config *controllerServerConfig) csi.ControllerServer {
 }
 
 func (m *controllerServer) Run(stopCh <-chan struct{}) {
+	m.config.volumePoolNodes.Start(stopCh)
 	if m.config.multiShareController == nil {
 		return
 	}
