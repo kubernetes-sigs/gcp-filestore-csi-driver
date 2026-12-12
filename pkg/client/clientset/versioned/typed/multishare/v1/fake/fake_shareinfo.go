@@ -19,124 +19,30 @@ limitations under the License.
 package fake
 
 import (
-	"context"
-
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	labels "k8s.io/apimachinery/pkg/labels"
-	schema "k8s.io/apimachinery/pkg/runtime/schema"
-	types "k8s.io/apimachinery/pkg/types"
-	watch "k8s.io/apimachinery/pkg/watch"
-	testing "k8s.io/client-go/testing"
-	multisharev1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
+	gentype "k8s.io/client-go/gentype"
+	v1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
+	multisharev1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/client/clientset/versioned/typed/multishare/v1"
 )
 
-// FakeShareInfos implements ShareInfoInterface
-type FakeShareInfos struct {
+// fakeShareInfos implements ShareInfoInterface
+type fakeShareInfos struct {
+	*gentype.FakeClientWithList[*v1.ShareInfo, *v1.ShareInfoList]
 	Fake *FakeMultishareV1
-	ns   string
 }
 
-var shareinfosResource = schema.GroupVersionResource{Group: "multishare.filestore.csi.storage.gke.io", Version: "v1", Resource: "shareinfos"}
-
-var shareinfosKind = schema.GroupVersionKind{Group: "multishare.filestore.csi.storage.gke.io", Version: "v1", Kind: "ShareInfo"}
-
-// Get takes name of the shareInfo, and returns the corresponding shareInfo object, and an error if there is any.
-func (c *FakeShareInfos) Get(ctx context.Context, name string, options v1.GetOptions) (result *multisharev1.ShareInfo, err error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewGetAction(shareinfosResource, c.ns, name), &multisharev1.ShareInfo{})
-
-	if obj == nil {
-		return nil, err
+func newFakeShareInfos(fake *FakeMultishareV1, namespace string) multisharev1.ShareInfoInterface {
+	return &fakeShareInfos{
+		gentype.NewFakeClientWithList[*v1.ShareInfo, *v1.ShareInfoList](
+			fake.Fake,
+			namespace,
+			v1.SchemeGroupVersion.WithResource("shareinfos"),
+			v1.SchemeGroupVersion.WithKind("ShareInfo"),
+			func() *v1.ShareInfo { return &v1.ShareInfo{} },
+			func() *v1.ShareInfoList { return &v1.ShareInfoList{} },
+			func(dst, src *v1.ShareInfoList) { dst.ListMeta = src.ListMeta },
+			func(list *v1.ShareInfoList) []*v1.ShareInfo { return gentype.ToPointerSlice(list.Items) },
+			func(list *v1.ShareInfoList, items []*v1.ShareInfo) { list.Items = gentype.FromPointerSlice(items) },
+		),
+		fake,
 	}
-	return obj.(*multisharev1.ShareInfo), err
-}
-
-// List takes label and field selectors, and returns the list of ShareInfos that match those selectors.
-func (c *FakeShareInfos) List(ctx context.Context, opts v1.ListOptions) (result *multisharev1.ShareInfoList, err error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewListAction(shareinfosResource, shareinfosKind, c.ns, opts), &multisharev1.ShareInfoList{})
-
-	if obj == nil {
-		return nil, err
-	}
-
-	label, _, _ := testing.ExtractFromListOptions(opts)
-	if label == nil {
-		label = labels.Everything()
-	}
-	list := &multisharev1.ShareInfoList{ListMeta: obj.(*multisharev1.ShareInfoList).ListMeta}
-	for _, item := range obj.(*multisharev1.ShareInfoList).Items {
-		if label.Matches(labels.Set(item.Labels)) {
-			list.Items = append(list.Items, item)
-		}
-	}
-	return list, err
-}
-
-// Watch returns a watch.Interface that watches the requested shareInfos.
-func (c *FakeShareInfos) Watch(ctx context.Context, opts v1.ListOptions) (watch.Interface, error) {
-	return c.Fake.
-		InvokesWatch(testing.NewWatchAction(shareinfosResource, c.ns, opts))
-
-}
-
-// Create takes the representation of a shareInfo and creates it.  Returns the server's representation of the shareInfo, and an error, if there is any.
-func (c *FakeShareInfos) Create(ctx context.Context, shareInfo *multisharev1.ShareInfo, opts v1.CreateOptions) (result *multisharev1.ShareInfo, err error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewCreateAction(shareinfosResource, c.ns, shareInfo), &multisharev1.ShareInfo{})
-
-	if obj == nil {
-		return nil, err
-	}
-	return obj.(*multisharev1.ShareInfo), err
-}
-
-// Update takes the representation of a shareInfo and updates it. Returns the server's representation of the shareInfo, and an error, if there is any.
-func (c *FakeShareInfos) Update(ctx context.Context, shareInfo *multisharev1.ShareInfo, opts v1.UpdateOptions) (result *multisharev1.ShareInfo, err error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewUpdateAction(shareinfosResource, c.ns, shareInfo), &multisharev1.ShareInfo{})
-
-	if obj == nil {
-		return nil, err
-	}
-	return obj.(*multisharev1.ShareInfo), err
-}
-
-// UpdateStatus was generated because the type contains a Status member.
-// Add a +genclient:noStatus comment above the type to avoid generating UpdateStatus().
-func (c *FakeShareInfos) UpdateStatus(ctx context.Context, shareInfo *multisharev1.ShareInfo, opts v1.UpdateOptions) (*multisharev1.ShareInfo, error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewUpdateSubresourceAction(shareinfosResource, "status", c.ns, shareInfo), &multisharev1.ShareInfo{})
-
-	if obj == nil {
-		return nil, err
-	}
-	return obj.(*multisharev1.ShareInfo), err
-}
-
-// Delete takes name of the shareInfo and deletes it. Returns an error if one occurs.
-func (c *FakeShareInfos) Delete(ctx context.Context, name string, opts v1.DeleteOptions) error {
-	_, err := c.Fake.
-		Invokes(testing.NewDeleteActionWithOptions(shareinfosResource, c.ns, name, opts), &multisharev1.ShareInfo{})
-
-	return err
-}
-
-// DeleteCollection deletes a collection of objects.
-func (c *FakeShareInfos) DeleteCollection(ctx context.Context, opts v1.DeleteOptions, listOpts v1.ListOptions) error {
-	action := testing.NewDeleteCollectionAction(shareinfosResource, c.ns, listOpts)
-
-	_, err := c.Fake.Invokes(action, &multisharev1.ShareInfoList{})
-	return err
-}
-
-// Patch applies the patch and returns the patched shareInfo.
-func (c *FakeShareInfos) Patch(ctx context.Context, name string, pt types.PatchType, data []byte, opts v1.PatchOptions, subresources ...string) (result *multisharev1.ShareInfo, err error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewPatchSubresourceAction(shareinfosResource, c.ns, name, pt, data, subresources...), &multisharev1.ShareInfo{})
-
-	if obj == nil {
-		return nil, err
-	}
-	return obj.(*multisharev1.ShareInfo), err
 }

@@ -19,14 +19,13 @@ limitations under the License.
 package v1
 
 import (
-	"context"
-	"time"
+	context "context"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	types "k8s.io/apimachinery/pkg/types"
 	watch "k8s.io/apimachinery/pkg/watch"
-	rest "k8s.io/client-go/rest"
-	v1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
+	gentype "k8s.io/client-go/gentype"
+	multisharev1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
 	scheme "sigs.k8s.io/gcp-filestore-csi-driver/pkg/client/clientset/versioned/scheme"
 )
 
@@ -38,158 +37,34 @@ type InstanceInfosGetter interface {
 
 // InstanceInfoInterface has methods to work with InstanceInfo resources.
 type InstanceInfoInterface interface {
-	Create(ctx context.Context, instanceInfo *v1.InstanceInfo, opts metav1.CreateOptions) (*v1.InstanceInfo, error)
-	Update(ctx context.Context, instanceInfo *v1.InstanceInfo, opts metav1.UpdateOptions) (*v1.InstanceInfo, error)
-	UpdateStatus(ctx context.Context, instanceInfo *v1.InstanceInfo, opts metav1.UpdateOptions) (*v1.InstanceInfo, error)
+	Create(ctx context.Context, instanceInfo *multisharev1.InstanceInfo, opts metav1.CreateOptions) (*multisharev1.InstanceInfo, error)
+	Update(ctx context.Context, instanceInfo *multisharev1.InstanceInfo, opts metav1.UpdateOptions) (*multisharev1.InstanceInfo, error)
+	// Add a +genclient:noStatus comment above the type to avoid generating UpdateStatus().
+	UpdateStatus(ctx context.Context, instanceInfo *multisharev1.InstanceInfo, opts metav1.UpdateOptions) (*multisharev1.InstanceInfo, error)
 	Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error
 	DeleteCollection(ctx context.Context, opts metav1.DeleteOptions, listOpts metav1.ListOptions) error
-	Get(ctx context.Context, name string, opts metav1.GetOptions) (*v1.InstanceInfo, error)
-	List(ctx context.Context, opts metav1.ListOptions) (*v1.InstanceInfoList, error)
+	Get(ctx context.Context, name string, opts metav1.GetOptions) (*multisharev1.InstanceInfo, error)
+	List(ctx context.Context, opts metav1.ListOptions) (*multisharev1.InstanceInfoList, error)
 	Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error)
-	Patch(ctx context.Context, name string, pt types.PatchType, data []byte, opts metav1.PatchOptions, subresources ...string) (result *v1.InstanceInfo, err error)
+	Patch(ctx context.Context, name string, pt types.PatchType, data []byte, opts metav1.PatchOptions, subresources ...string) (result *multisharev1.InstanceInfo, err error)
 	InstanceInfoExpansion
 }
 
 // instanceInfos implements InstanceInfoInterface
 type instanceInfos struct {
-	client rest.Interface
-	ns     string
+	*gentype.ClientWithList[*multisharev1.InstanceInfo, *multisharev1.InstanceInfoList]
 }
 
 // newInstanceInfos returns a InstanceInfos
 func newInstanceInfos(c *MultishareV1Client, namespace string) *instanceInfos {
 	return &instanceInfos{
-		client: c.RESTClient(),
-		ns:     namespace,
+		gentype.NewClientWithList[*multisharev1.InstanceInfo, *multisharev1.InstanceInfoList](
+			"instanceinfos",
+			c.RESTClient(),
+			scheme.ParameterCodec,
+			namespace,
+			func() *multisharev1.InstanceInfo { return &multisharev1.InstanceInfo{} },
+			func() *multisharev1.InstanceInfoList { return &multisharev1.InstanceInfoList{} },
+		),
 	}
-}
-
-// Get takes name of the instanceInfo, and returns the corresponding instanceInfo object, and an error if there is any.
-func (c *instanceInfos) Get(ctx context.Context, name string, options metav1.GetOptions) (result *v1.InstanceInfo, err error) {
-	result = &v1.InstanceInfo{}
-	err = c.client.Get().
-		Namespace(c.ns).
-		Resource("instanceinfos").
-		Name(name).
-		VersionedParams(&options, scheme.ParameterCodec).
-		Do(ctx).
-		Into(result)
-	return
-}
-
-// List takes label and field selectors, and returns the list of InstanceInfos that match those selectors.
-func (c *instanceInfos) List(ctx context.Context, opts metav1.ListOptions) (result *v1.InstanceInfoList, err error) {
-	var timeout time.Duration
-	if opts.TimeoutSeconds != nil {
-		timeout = time.Duration(*opts.TimeoutSeconds) * time.Second
-	}
-	result = &v1.InstanceInfoList{}
-	err = c.client.Get().
-		Namespace(c.ns).
-		Resource("instanceinfos").
-		VersionedParams(&opts, scheme.ParameterCodec).
-		Timeout(timeout).
-		Do(ctx).
-		Into(result)
-	return
-}
-
-// Watch returns a watch.Interface that watches the requested instanceInfos.
-func (c *instanceInfos) Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
-	var timeout time.Duration
-	if opts.TimeoutSeconds != nil {
-		timeout = time.Duration(*opts.TimeoutSeconds) * time.Second
-	}
-	opts.Watch = true
-	return c.client.Get().
-		Namespace(c.ns).
-		Resource("instanceinfos").
-		VersionedParams(&opts, scheme.ParameterCodec).
-		Timeout(timeout).
-		Watch(ctx)
-}
-
-// Create takes the representation of a instanceInfo and creates it.  Returns the server's representation of the instanceInfo, and an error, if there is any.
-func (c *instanceInfos) Create(ctx context.Context, instanceInfo *v1.InstanceInfo, opts metav1.CreateOptions) (result *v1.InstanceInfo, err error) {
-	result = &v1.InstanceInfo{}
-	err = c.client.Post().
-		Namespace(c.ns).
-		Resource("instanceinfos").
-		VersionedParams(&opts, scheme.ParameterCodec).
-		Body(instanceInfo).
-		Do(ctx).
-		Into(result)
-	return
-}
-
-// Update takes the representation of a instanceInfo and updates it. Returns the server's representation of the instanceInfo, and an error, if there is any.
-func (c *instanceInfos) Update(ctx context.Context, instanceInfo *v1.InstanceInfo, opts metav1.UpdateOptions) (result *v1.InstanceInfo, err error) {
-	result = &v1.InstanceInfo{}
-	err = c.client.Put().
-		Namespace(c.ns).
-		Resource("instanceinfos").
-		Name(instanceInfo.Name).
-		VersionedParams(&opts, scheme.ParameterCodec).
-		Body(instanceInfo).
-		Do(ctx).
-		Into(result)
-	return
-}
-
-// UpdateStatus was generated because the type contains a Status member.
-// Add a +genclient:noStatus comment above the type to avoid generating UpdateStatus().
-func (c *instanceInfos) UpdateStatus(ctx context.Context, instanceInfo *v1.InstanceInfo, opts metav1.UpdateOptions) (result *v1.InstanceInfo, err error) {
-	result = &v1.InstanceInfo{}
-	err = c.client.Put().
-		Namespace(c.ns).
-		Resource("instanceinfos").
-		Name(instanceInfo.Name).
-		SubResource("status").
-		VersionedParams(&opts, scheme.ParameterCodec).
-		Body(instanceInfo).
-		Do(ctx).
-		Into(result)
-	return
-}
-
-// Delete takes name of the instanceInfo and deletes it. Returns an error if one occurs.
-func (c *instanceInfos) Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error {
-	return c.client.Delete().
-		Namespace(c.ns).
-		Resource("instanceinfos").
-		Name(name).
-		Body(&opts).
-		Do(ctx).
-		Error()
-}
-
-// DeleteCollection deletes a collection of objects.
-func (c *instanceInfos) DeleteCollection(ctx context.Context, opts metav1.DeleteOptions, listOpts metav1.ListOptions) error {
-	var timeout time.Duration
-	if listOpts.TimeoutSeconds != nil {
-		timeout = time.Duration(*listOpts.TimeoutSeconds) * time.Second
-	}
-	return c.client.Delete().
-		Namespace(c.ns).
-		Resource("instanceinfos").
-		VersionedParams(&listOpts, scheme.ParameterCodec).
-		Timeout(timeout).
-		Body(&opts).
-		Do(ctx).
-		Error()
-}
-
-// Patch applies the patch and returns the patched instanceInfo.
-func (c *instanceInfos) Patch(ctx context.Context, name string, pt types.PatchType, data []byte, opts metav1.PatchOptions, subresources ...string) (result *v1.InstanceInfo, err error) {
-	result = &v1.InstanceInfo{}
-	err = c.client.Patch(pt).
-		Namespace(c.ns).
-		Resource("instanceinfos").
-		Name(name).
-		SubResource(subresources...).
-		VersionedParams(&opts, scheme.ParameterCodec).
-		Body(data).
-		Do(ctx).
-		Into(result)
-	return
 }

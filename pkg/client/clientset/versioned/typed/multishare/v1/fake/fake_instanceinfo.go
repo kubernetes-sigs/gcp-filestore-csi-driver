@@ -19,124 +19,32 @@ limitations under the License.
 package fake
 
 import (
-	"context"
-
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	labels "k8s.io/apimachinery/pkg/labels"
-	schema "k8s.io/apimachinery/pkg/runtime/schema"
-	types "k8s.io/apimachinery/pkg/types"
-	watch "k8s.io/apimachinery/pkg/watch"
-	testing "k8s.io/client-go/testing"
-	multisharev1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
+	gentype "k8s.io/client-go/gentype"
+	v1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/apis/multishare/v1"
+	multisharev1 "sigs.k8s.io/gcp-filestore-csi-driver/pkg/client/clientset/versioned/typed/multishare/v1"
 )
 
-// FakeInstanceInfos implements InstanceInfoInterface
-type FakeInstanceInfos struct {
+// fakeInstanceInfos implements InstanceInfoInterface
+type fakeInstanceInfos struct {
+	*gentype.FakeClientWithList[*v1.InstanceInfo, *v1.InstanceInfoList]
 	Fake *FakeMultishareV1
-	ns   string
 }
 
-var instanceinfosResource = schema.GroupVersionResource{Group: "multishare.filestore.csi.storage.gke.io", Version: "v1", Resource: "instanceinfos"}
-
-var instanceinfosKind = schema.GroupVersionKind{Group: "multishare.filestore.csi.storage.gke.io", Version: "v1", Kind: "InstanceInfo"}
-
-// Get takes name of the instanceInfo, and returns the corresponding instanceInfo object, and an error if there is any.
-func (c *FakeInstanceInfos) Get(ctx context.Context, name string, options v1.GetOptions) (result *multisharev1.InstanceInfo, err error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewGetAction(instanceinfosResource, c.ns, name), &multisharev1.InstanceInfo{})
-
-	if obj == nil {
-		return nil, err
+func newFakeInstanceInfos(fake *FakeMultishareV1, namespace string) multisharev1.InstanceInfoInterface {
+	return &fakeInstanceInfos{
+		gentype.NewFakeClientWithList[*v1.InstanceInfo, *v1.InstanceInfoList](
+			fake.Fake,
+			namespace,
+			v1.SchemeGroupVersion.WithResource("instanceinfos"),
+			v1.SchemeGroupVersion.WithKind("InstanceInfo"),
+			func() *v1.InstanceInfo { return &v1.InstanceInfo{} },
+			func() *v1.InstanceInfoList { return &v1.InstanceInfoList{} },
+			func(dst, src *v1.InstanceInfoList) { dst.ListMeta = src.ListMeta },
+			func(list *v1.InstanceInfoList) []*v1.InstanceInfo { return gentype.ToPointerSlice(list.Items) },
+			func(list *v1.InstanceInfoList, items []*v1.InstanceInfo) {
+				list.Items = gentype.FromPointerSlice(items)
+			},
+		),
+		fake,
 	}
-	return obj.(*multisharev1.InstanceInfo), err
-}
-
-// List takes label and field selectors, and returns the list of InstanceInfos that match those selectors.
-func (c *FakeInstanceInfos) List(ctx context.Context, opts v1.ListOptions) (result *multisharev1.InstanceInfoList, err error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewListAction(instanceinfosResource, instanceinfosKind, c.ns, opts), &multisharev1.InstanceInfoList{})
-
-	if obj == nil {
-		return nil, err
-	}
-
-	label, _, _ := testing.ExtractFromListOptions(opts)
-	if label == nil {
-		label = labels.Everything()
-	}
-	list := &multisharev1.InstanceInfoList{ListMeta: obj.(*multisharev1.InstanceInfoList).ListMeta}
-	for _, item := range obj.(*multisharev1.InstanceInfoList).Items {
-		if label.Matches(labels.Set(item.Labels)) {
-			list.Items = append(list.Items, item)
-		}
-	}
-	return list, err
-}
-
-// Watch returns a watch.Interface that watches the requested instanceInfos.
-func (c *FakeInstanceInfos) Watch(ctx context.Context, opts v1.ListOptions) (watch.Interface, error) {
-	return c.Fake.
-		InvokesWatch(testing.NewWatchAction(instanceinfosResource, c.ns, opts))
-
-}
-
-// Create takes the representation of a instanceInfo and creates it.  Returns the server's representation of the instanceInfo, and an error, if there is any.
-func (c *FakeInstanceInfos) Create(ctx context.Context, instanceInfo *multisharev1.InstanceInfo, opts v1.CreateOptions) (result *multisharev1.InstanceInfo, err error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewCreateAction(instanceinfosResource, c.ns, instanceInfo), &multisharev1.InstanceInfo{})
-
-	if obj == nil {
-		return nil, err
-	}
-	return obj.(*multisharev1.InstanceInfo), err
-}
-
-// Update takes the representation of a instanceInfo and updates it. Returns the server's representation of the instanceInfo, and an error, if there is any.
-func (c *FakeInstanceInfos) Update(ctx context.Context, instanceInfo *multisharev1.InstanceInfo, opts v1.UpdateOptions) (result *multisharev1.InstanceInfo, err error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewUpdateAction(instanceinfosResource, c.ns, instanceInfo), &multisharev1.InstanceInfo{})
-
-	if obj == nil {
-		return nil, err
-	}
-	return obj.(*multisharev1.InstanceInfo), err
-}
-
-// UpdateStatus was generated because the type contains a Status member.
-// Add a +genclient:noStatus comment above the type to avoid generating UpdateStatus().
-func (c *FakeInstanceInfos) UpdateStatus(ctx context.Context, instanceInfo *multisharev1.InstanceInfo, opts v1.UpdateOptions) (*multisharev1.InstanceInfo, error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewUpdateSubresourceAction(instanceinfosResource, "status", c.ns, instanceInfo), &multisharev1.InstanceInfo{})
-
-	if obj == nil {
-		return nil, err
-	}
-	return obj.(*multisharev1.InstanceInfo), err
-}
-
-// Delete takes name of the instanceInfo and deletes it. Returns an error if one occurs.
-func (c *FakeInstanceInfos) Delete(ctx context.Context, name string, opts v1.DeleteOptions) error {
-	_, err := c.Fake.
-		Invokes(testing.NewDeleteActionWithOptions(instanceinfosResource, c.ns, name, opts), &multisharev1.InstanceInfo{})
-
-	return err
-}
-
-// DeleteCollection deletes a collection of objects.
-func (c *FakeInstanceInfos) DeleteCollection(ctx context.Context, opts v1.DeleteOptions, listOpts v1.ListOptions) error {
-	action := testing.NewDeleteCollectionAction(instanceinfosResource, c.ns, listOpts)
-
-	_, err := c.Fake.Invokes(action, &multisharev1.InstanceInfoList{})
-	return err
-}
-
-// Patch applies the patch and returns the patched instanceInfo.
-func (c *FakeInstanceInfos) Patch(ctx context.Context, name string, pt types.PatchType, data []byte, opts v1.PatchOptions, subresources ...string) (result *multisharev1.InstanceInfo, err error) {
-	obj, err := c.Fake.
-		Invokes(testing.NewPatchSubresourceAction(instanceinfosResource, c.ns, name, pt, data, subresources...), &multisharev1.InstanceInfo{})
-
-	if obj == nil {
-		return nil, err
-	}
-	return obj.(*multisharev1.InstanceInfo), err
 }
