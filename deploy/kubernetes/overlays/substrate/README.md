@@ -251,3 +251,13 @@ With `--feature-volume-pool-quota=true`:
 - A volume whose capacity differs from the VolumePool's default volume quota — including a request raised to 100 MiB on a 1024 MiB pool — takes longer to create, because the pre-warmed share that it claims is resized. It also needs your GCP Project to be allowlisted for volume quota updates: without it, creating the volume fails with the message `Volume Quota Update API is not enabled` (`FailedPrecondition`). Creating the volume fails with `ResourceExhausted` when the VolumePool has no free share, when the share can't grow to the requested capacity, or when the backend is throttling requests.
 - To keep volume creation fast, ask for a VolumePool whose default volume quota matches the capacity that your volumes ask for.
 - If a volume with the requested name already exists, for example when a request is retried, the driver returns it only if its quota satisfies the requested capacity; otherwise creating it fails with `AlreadyExists`, and the existing volume is left as it is.
+
+---
+
+## 🌐 Regional Endpoints
+
+By default (`--feature-volume-pool-regional-endpoint=true`), when the controller uses the default production Filestore endpoint (`https://file.googleapis.com`, whether defaulted or passed via `--primary-filestore-service-endpoint=https://file.googleapis.com`), VolumePool API requests are routed directly to the Filestore regional endpoint for the VolumePool's region (`https://file.<region>.rep.googleapis.com`). Non-production endpoints (staging/test) and custom `--primary-filestore-service-endpoint` overrides are left unchanged.
+
+Regional endpoint routing and the `--feature-volume-pool-regional-endpoint` flag take effect once the overlay pins a driver image that includes this flag; passing the flag against an older pinned image causes the controller to exit at startup on an unknown flag.
+
+In networks that restrict egress to global `private.googleapis.com` or `restricted.googleapis.com` VIPs without Private Service Connect regional endpoint routing for `*.rep.googleapis.com`, pass `--feature-volume-pool-regional-endpoint=false` to force VolumePool requests to use the global endpoint.

@@ -2043,3 +2043,258 @@ func TestWaitForOp_ContextAndTimeout(t *testing.T) {
 		}
 	})
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestIsProdGlobalEndpoint(t *testing.T) {
+	cases := []struct {
+		name     string
+		basePath string
+		want     bool
+	}{
+		{name: "prod_with_trailing_slash", basePath: "https://file.googleapis.com/", want: true},
+		{name: "prod_without_trailing_slash", basePath: "https://file.googleapis.com", want: true},
+		{name: "prod_uppercase_host", basePath: "HTTPS://FILE.GOOGLEAPIS.COM/", want: true},
+		{name: "prod_explicit_https_port", basePath: "https://file.googleapis.com:443/", want: true},
+		{name: "prod_http_scheme", basePath: "http://file.googleapis.com/", want: false},
+		{name: "prod_custom_port", basePath: "https://file.googleapis.com:8443/", want: false},
+		{name: "prod_with_subpath", basePath: "https://file.googleapis.com/custom/", want: false},
+		{name: "prod_with_query", basePath: "https://file.googleapis.com/?alt=json", want: false},
+		{name: "prod_with_empty_query", basePath: "https://file.googleapis.com/?", want: false},
+		{name: "prod_with_userinfo", basePath: "https://user@file.googleapis.com/", want: false},
+		{name: "mtls_endpoint", basePath: "https://file.mtls.googleapis.com/", want: false},
+		{name: "explicit_regional_endpoint", basePath: "https://file.us-east4.rep.googleapis.com/", want: false},
+		{name: "staging_endpoint", basePath: "https://staging-file.sandbox.googleapis.com/", want: false},
+		{name: "test_endpoint", basePath: "https://test-file.sandbox.googleapis.com/", want: false},
+		{name: "custom_universe_endpoint", basePath: "https://file.example.com/", want: false},
+		{name: "local_httptest_server", basePath: "http://127.0.0.1:8080/", want: false},
+		{name: "empty", basePath: "", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isProdGlobalEndpoint(tc.basePath); got != tc.want {
+				t.Errorf("isProdGlobalEndpoint(%q) = %v, want %v", tc.basePath, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVolumePoolRegion(t *testing.T) {
+	cases := []struct {
+		name        string
+		endpointURI string
+		want        string
+	}{
+		{name: "create_volume_query", endpointURI: "projects/my-proj/locations/us-east4/volumePools/pool-1/volumes?volumeId=vol-1", want: "us-east4"},
+		{name: "get_or_delete_volume", endpointURI: "projects/my-proj/locations/europe-west15/volumePools/pool-1/volumes/vol-1", want: "europe-west15"},
+		{name: "leading_slash", endpointURI: "/projects/my-proj/locations/us-east4/volumePools/pool-1/volumes/vol-1", want: "us-east4"},
+		{name: "three_token_region", endpointURI: "projects/my-proj/locations/us-east-west1/volumePools/pool-1/volumes/vol-1", want: "us-east-west1"},
+		{name: "empty_project_rejected", endpointURI: "projects//locations/us-east4/volumePools/pool-1/volumes/vol-1", want: ""},
+		{name: "zonal_location_rejected", endpointURI: "projects/my-proj/locations/us-east4-a/volumePools/pool-1/volumes/vol-1", want: ""},
+		{name: "wildcard_location_rejected", endpointURI: "projects/my-proj/locations/-/volumePools/pool-1/volumes/vol-1", want: ""},
+		{name: "global_location_rejected", endpointURI: "projects/my-proj/locations/global/volumePools/pool-1/volumes/vol-1", want: ""},
+		{name: "non_volumepool_resource", endpointURI: "projects/my-proj/locations/us-east4/instances/inst-1", want: ""},
+		{name: "invalid_host_injection", endpointURI: "projects/my-proj/locations/us-east4.evil/volumePools/pool-1/volumes/vol-1", want: ""},
+		{name: "overlong_dns_label_rejected", endpointURI: "projects/my-proj/locations/" + strings.Repeat("a", 60) + "-west1/volumePools/pool-1/volumes/vol-1", want: ""},
+		{name: "short_path", endpointURI: "projects/my-proj/locations/us-east4", want: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := volumePoolRegion(tc.endpointURI); got != tc.want {
+				t.Errorf("volumePoolRegion(%q) = %q, want %q", tc.endpointURI, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVolumePoolRegionalEndpointRouting(t *testing.T) {
+	cases := []struct {
+		name            string
+		primaryEndpoint string
+		testEndpoint    string
+		opts            []ServiceOption
+		location        string
+		wantHost        string
+	}{
+		{
+			name:     "default_prod_uses_regional_endpoint",
+			location: "us-east4",
+			wantHost: "file.us-east4.rep.googleapis.com",
+		},
+		{
+			name:     "nil_service_option_ignored",
+			opts:     []ServiceOption{nil},
+			location: "us-east4",
+			wantHost: "file.us-east4.rep.googleapis.com",
+		},
+		{
+			name:            "explicit_prod_primary_without_slash_uses_regional_endpoint",
+			primaryEndpoint: "https://file.googleapis.com",
+			location:        "europe-west1",
+			wantHost:        "file.europe-west1.rep.googleapis.com",
+		},
+		{
+			name:            "explicit_prod_primary_with_slash_uses_regional_endpoint",
+			primaryEndpoint: "https://file.googleapis.com/",
+			location:        "us-east-west1",
+			wantHost:        "file.us-east-west1.rep.googleapis.com",
+		},
+		{
+			name:         "prod_test_endpoint_uses_regional_endpoint",
+			testEndpoint: prodEndpoint,
+			location:     "us-central1",
+			wantHost:     "file.us-central1.rep.googleapis.com",
+		},
+		{
+			name:     "opt_out_forces_global_endpoint",
+			opts:     []ServiceOption{WithoutVolumePoolRegionalEndpoint()},
+			location: "us-east4",
+			wantHost: "file.googleapis.com",
+		},
+		{
+			name:            "explicit_prod_primary_with_opt_out_forces_global_endpoint",
+			primaryEndpoint: "https://file.googleapis.com",
+			opts:            []ServiceOption{WithoutVolumePoolRegionalEndpoint()},
+			location:        "us-east4",
+			wantHost:        "file.googleapis.com",
+		},
+		{
+			name:         "staging_endpoint_unchanged",
+			testEndpoint: stagingEndpoint,
+			location:     "us-east4",
+			wantHost:     "staging-file.sandbox.googleapis.com",
+		},
+		{
+			name:         "test_endpoint_unchanged",
+			testEndpoint: testEndpoint,
+			location:     "us-east4",
+			wantHost:     "test-file.sandbox.googleapis.com",
+		},
+		{
+			name:            "custom_endpoint_unchanged",
+			primaryEndpoint: "https://file.example.com",
+			location:        "europe-west9",
+			wantHost:        "file.example.com",
+		},
+		{
+			name:            "mtls_endpoint_unchanged",
+			primaryEndpoint: "https://file.mtls.googleapis.com",
+			location:        "us-east4",
+			wantHost:        "file.mtls.googleapis.com",
+		},
+		{
+			name:            "explicit_regional_override_unchanged",
+			primaryEndpoint: "https://file.us-central1.rep.googleapis.com",
+			location:        "us-east4",
+			wantHost:        "file.us-central1.rep.googleapis.com",
+		},
+		{
+			name:     "zonal_location_falls_back_to_global",
+			location: "us-east4-a",
+			wantHost: "file.googleapis.com",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parentPool := fmt.Sprintf("projects/test-proj/locations/%s/volumePools/pool-1", tc.location)
+			volName := parentPool + "/volumes/vol-1"
+
+			var gotURLs []string
+			httpClient := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					gotURLs = append(gotURLs, r.URL.String())
+					body := fmt.Sprintf(`{"name": %q, "mountPoint": {"ipAddress": "10.0.0.1", "mountName": "vol_1"}, "state": "HOT", "quotaMib": "1024"}`, volName)
+					statusCode := http.StatusOK
+					if r.Method == http.MethodDelete {
+						body = ""
+						statusCode = http.StatusNoContent
+					}
+					return &http.Response{
+						StatusCode: statusCode,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				}),
+			}
+
+			svc, err := NewGCFSService("test", httpClient, tc.primaryEndpoint, tc.testEndpoint, tc.opts...)
+			if err != nil {
+				t.Fatalf("NewGCFSService(%q, %q) failed: %v", tc.primaryEndpoint, tc.testEndpoint, err)
+			}
+
+			ctx := t.Context()
+			if _, err := svc.CreateVolumePoolVolume(ctx, parentPool, "vol-1", 1024); err != nil {
+				t.Fatalf("CreateVolumePoolVolume(%q) failed: %v", parentPool, err)
+			}
+			if _, err := svc.GetVolumePoolVolume(ctx, volName); err != nil {
+				t.Fatalf("GetVolumePoolVolume(%q) failed: %v", volName, err)
+			}
+			if err := svc.DeleteVolumePoolVolume(ctx, volName); err != nil {
+				t.Fatalf("DeleteVolumePoolVolume(%q) failed: %v", volName, err)
+			}
+
+			wantURLs := []string{
+				fmt.Sprintf("https://%s/v1beta1/%s/volumes?volumeId=vol-1", tc.wantHost, parentPool),
+				fmt.Sprintf("https://%s/v1beta1/%s", tc.wantHost, volName),
+				fmt.Sprintf("https://%s/v1beta1/%s", tc.wantHost, volName),
+			}
+			if diff := cmp.Diff(wantURLs, gotURLs); diff != "" {
+				t.Errorf("VolumePool request URLs mismatch (-want +got):\n%s", diff)
+			}
+
+			// Verify non-VolumePool services retain the configured base endpoint.
+			mgr := svc.(*gcfsServiceManager)
+			if tc.primaryEndpoint == "" && tc.testEndpoint == "" {
+				if got := mgr.fileService.BasePath; got != prodBasePath {
+					t.Errorf("fileService.BasePath = %q, want %q", got, prodBasePath)
+				}
+				if got := mgr.fileMultishareService.BasePath; got != prodBasePath {
+					t.Errorf("fileMultishareService.BasePath = %q, want %q", got, prodBasePath)
+				}
+			}
+		})
+	}
+}
+
+func TestVolumePoolRegionalEndpointPerRequestRouting(t *testing.T) {
+	var gotHosts []string
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotHosts = append(gotHosts, r.URL.Host)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"name": "vol", "state": "HOT", "quotaMib": "1024"}`)),
+			}, nil
+		}),
+	}
+
+	svc, err := NewGCFSService("test", httpClient, "", "")
+	if err != nil {
+		t.Fatalf("NewGCFSService failed: %v", err)
+	}
+
+	ctx := t.Context()
+	for _, loc := range []string{"us-east4", "europe-west1", "us-east4-a"} {
+		volName := fmt.Sprintf("projects/test-proj/locations/%s/volumePools/pool-1/volumes/vol-1", loc)
+		if _, err := svc.GetVolumePoolVolume(ctx, volName); err != nil {
+			t.Fatalf("GetVolumePoolVolume(%q) failed: %v", volName, err)
+		}
+	}
+
+	wantHosts := []string{
+		"file.us-east4.rep.googleapis.com",
+		"file.europe-west1.rep.googleapis.com",
+		"file.googleapis.com",
+	}
+	if diff := cmp.Diff(wantHosts, gotHosts); diff != "" {
+		t.Errorf("per-request hosts mismatch (-want +got):\n%s", diff)
+	}
+}
