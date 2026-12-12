@@ -231,27 +231,45 @@ func getTagCreateCallOptions() []gax.CallOption {
 // getTagClientOptions returns the tag client options adding the credentials and
 // the endpoint which will be used by the client.
 func (t *tagServiceManager) getTagClientOptions(ctx context.Context, endpoint string) ([]option.ClientOption, error) {
-	opts := make([]option.ClientOption, 0)
+	opts := make([]option.ClientOption, 0, 3)
 
-	if !t.withoutAuthentication {
-		tokenSource, err := generateTokenSource(ctx, t.Config)
-		if err != nil {
-			return nil, err
-		}
-		opts = append(opts, option.WithTokenSource(tokenSource))
-	} else {
+	ep := t.httpEndpoint
+	if ep == "" {
+		ep = endpoint
+	}
+
+	if t.withoutAuthentication {
 		opts = append(opts, option.WithoutAuthentication())
+		if t.httpClient != nil {
+			opts = append(opts, option.WithHTTPClient(t.httpClient), option.WithEndpoint(ep))
+		} else {
+			opts = append(opts, option.WithEndpoint(endpoint))
+		}
+		return opts, nil
+	}
+
+	if t.Cloud == nil {
+		return nil, errors.New("tag manager requires non-nil Cloud; refusing default credential fallback")
 	}
 
 	if t.httpClient != nil {
-		if t.httpEndpoint == "" {
-			t.httpEndpoint = endpoint
-		}
-		opts = append(opts, option.WithHTTPClient(t.httpClient), option.WithEndpoint(t.httpEndpoint))
-	} else {
-		opts = append(opts, option.WithEndpoint(endpoint))
+		opts = append(opts, option.WithHTTPClient(t.httpClient), option.WithEndpoint(ep))
+		return opts, nil
 	}
 
+	tokenSource := t.TokenSource
+	if tokenSource == nil {
+		if t.Config == nil {
+			return nil, errors.New("tag manager requires explicit TokenSource or cloud Config; refusing default credential fallback")
+		}
+		var err error
+		tokenSource, err = generateTokenSource(ctx, t.Config)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	opts = append(opts, option.WithTokenSource(tokenSource), option.WithEndpoint(ep))
 	return opts, nil
 }
 

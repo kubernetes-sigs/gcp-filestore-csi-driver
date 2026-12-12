@@ -196,6 +196,72 @@ func newControllerServer(config *controllerServerConfig) csi.ControllerServer {
 	return cs
 }
 
+// NewTenantControllerServer constructs an isolated per-tenant CSI
+// ControllerServer with multishare disabled, a dedicated VolumeLocks instance,
+// no IPAllocator, and a tenant-scoped TagManager free of host --resource-tags.
+func NewTenantControllerServer(config *GCFSDriverConfig, tenantCloud *cloud.Cloud, tagManager cloud.TagService) (csi.ControllerServer, error) {
+	if config == nil {
+		return nil, fmt.Errorf("driver config must not be nil")
+	}
+	if config.Name == "" {
+		return nil, fmt.Errorf("driver name missing")
+	}
+	if tenantCloud == nil || tenantCloud.File == nil {
+		return nil, fmt.Errorf("tenantCloud and tenantCloud.File must not be nil")
+	}
+	if tagManager == nil {
+		tagManager = cloud.NewTagManager(tenantCloud)
+	}
+
+	features := &GCFSDriverFeatureOptions{
+		FeatureLockRelease:              &FeatureLockRelease{Enabled: false},
+		FeatureStateful:                 &FeatureStateful{Enabled: false},
+		FeatureMaxSharesPerInstance:     &FeatureMaxSharesPerInstance{Enabled: false},
+		FeatureMultishareBackups:        &FeatureMultishareBackups{Enabled: false},
+		FeatureVolumePools:              &FeatureVolumePools{Enabled: false},
+		FeatureNFSExportOptionsOnCreate: &FeatureNFSExportOptionsOnCreate{Enabled: false},
+		FeatureNFSv4Support:             &FeatureNFSv4Support{Enabled: false},
+	}
+	if config.FeatureOptions != nil {
+		if config.FeatureOptions.FeatureNFSExportOptionsOnCreate != nil {
+			v := *config.FeatureOptions.FeatureNFSExportOptionsOnCreate
+			features.FeatureNFSExportOptionsOnCreate = &v
+		}
+		if config.FeatureOptions.FeatureNFSv4Support != nil {
+			v := *config.FeatureOptions.FeatureNFSv4Support
+			features.FeatureNFSv4Support = &v
+		}
+	}
+
+	var extraLabels map[string]string
+	if len(config.ExtraVolumeLabels) > 0 {
+		extraLabels = make(map[string]string, len(config.ExtraVolumeLabels))
+		for k, v := range config.ExtraVolumeLabels {
+			extraLabels[k] = v
+		}
+	}
+
+	baseDriver := newBaseDriver(config)
+	baseDriver.addControllerServiceCapabilities(defaultControllerServiceCapabilities)
+
+	return &controllerServer{
+		config: &controllerServerConfig{
+			driver:            baseDriver,
+			fileService:       tenantCloud.File,
+			cloud:             tenantCloud,
+			ipAllocator:       nil,
+			volumeLocks:       util.NewVolumeLocks(),
+			enableMultishare:  false,
+			metricsManager:    config.Metrics,
+			isRegional:        config.IsRegional,
+			clusterName:       config.ClusterName,
+			features:          features,
+			extraVolumeLabels: extraLabels,
+			tagManager:        tagManager,
+		},
+	}, nil
+}
+
 func (m *controllerServer) Run(stopCh <-chan struct{}) {
 	if m.config.multiShareController == nil {
 		return
@@ -333,6 +399,9 @@ func (s *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				newFiler.Network.ReservedIpRange = reservedIPRange
 			}
 		} else if reservedIPV4CIDR, ok := param[ParamReservedIPV4CIDR]; ok {
+			if s.config.ipAllocator == nil {
+				return nil, status.Error(codes.InvalidArgument, "reserved-ipv4-cidr is not supported when IP allocator is disabled")
+			}
 			reservedIPRange, err := s.reserveIPRange(ctx, newFiler, reservedIPV4CIDR)
 
 			// Possible cases are 1) CreateInstanceAborted, 2)CreateInstance running in background
@@ -380,6 +449,9 @@ func (s *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 // reserveIPRange returns the available IP in the cidr
 func (s *controllerServer) reserveIPRange(ctx context.Context, filer *file.ServiceInstance, cidr string) (string, error) {
+	if s.config.ipAllocator == nil {
+		return "", status.Error(codes.InvalidArgument, "reserved-ipv4-cidr is not supported when IP allocator is disabled")
+	}
 	cloudInstancesReservedIPRanges, err := s.getCloudInstancesReservedIPRanges(ctx, filer)
 	if err != nil {
 		return "", err
