@@ -84,6 +84,10 @@ var (
 	leaderElectionRenewDeadline = flag.Duration("leader-election-renew-deadline", 10*time.Second, "Duration, in seconds, that the acting leader will retry refreshing leadership before giving up. Defaults to 10 seconds.")
 	leaderElectionRetryPeriod   = flag.Duration("leader-election-retry-period", 5*time.Second, "Duration, in seconds, the LeaderElector clients should wait between tries of actions. Defaults to 5 seconds.")
 
+	pscEndpointCreationMode = flag.String("psc-endpoint-creation-mode", driver.PSCEndpointModeAuto, "PSC endpoint creation mode (auto or manual).")
+	pscEndpointSubnetwork   = flag.String("psc-endpoint-subnetwork", "", "Subnetwork (short name or resource URL) for PSC endpoints in manual mode. Overrides subnetwork-name in cloud config.")
+	computeServiceEndpoint  = flag.String("compute-service-endpoint", "", "Endpoint for Compute Engine service. Overrides api-endpoint in cloud config.")
+
 	// This is set at compile time
 	version = "unknown"
 )
@@ -97,8 +101,12 @@ func main() {
 	flag.Set("stderrthreshold", "INFO")
 	flag.Parse()
 
+	validatedPSCMode, err := driver.ValidatePSCEndpointMode(*pscEndpointCreationMode)
+	if err != nil {
+		klog.Fatalf("Invalid PSC endpoint creation mode: %v", err)
+	}
+
 	var provider *cloud.Cloud
-	var err error
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var meta metadata.Service
@@ -124,7 +132,15 @@ func main() {
 			klog.Fatalf("Bad extra volume labels: %v", err.Error())
 		}
 
-		provider, err = cloud.NewCloud(ctx, version, *cloudConfigFilePath, *primaryFilestoreServiceEndpoint, *testFilestoreServiceEndpoint)
+		provider, err = cloud.NewCloud(ctx, version, *cloudConfigFilePath, *primaryFilestoreServiceEndpoint, *testFilestoreServiceEndpoint, *computeServiceEndpoint, *pscEndpointSubnetwork)
+		if err != nil {
+			klog.Fatalf("Failed to initialize cloud provider: %v", err)
+		}
+		if validatedPSCMode == driver.PSCEndpointModeManual {
+			if err := provider.ValidateEndpointSubnetwork(); err != nil {
+				klog.Warningf("No default PSC endpoint subnetwork configured for manual mode (%v); StorageClass must specify %s", err, driver.ParamPscEndpointSubnetwork)
+			}
+		}
 
 		tagMgr = cloud.NewTagManager(provider)
 		tags, err := tagMgr.ValidateResourceTags(ctx, "command line", *resourceTagsStr)
@@ -220,22 +236,23 @@ func main() {
 
 	mounter := mount.New("")
 	config := &driver.GCFSDriverConfig{
-		Name:              driverName,
-		Version:           version,
-		NodeName:          *nodeID,
-		RunController:     *runController,
-		RunNode:           *runNode,
-		Mounter:           mounter,
-		Cloud:             provider,
-		MetadataService:   meta,
-		EnableMultishare:  *enableMultishare,
-		Metrics:           mm,
-		EcfsDescription:   *ecfsDescription,
-		IsRegional:        *isRegional,
-		ClusterName:       *gkeClusterName,
-		FeatureOptions:    featureOptions,
-		ExtraVolumeLabels: extraVolumeLabels,
-		TagManager:        tagMgr,
+		Name:                    driverName,
+		Version:                 version,
+		NodeName:                *nodeID,
+		RunController:           *runController,
+		RunNode:                 *runNode,
+		Mounter:                 mounter,
+		Cloud:                   provider,
+		MetadataService:         meta,
+		EnableMultishare:        *enableMultishare,
+		Metrics:                 mm,
+		EcfsDescription:         *ecfsDescription,
+		IsRegional:              *isRegional,
+		ClusterName:             *gkeClusterName,
+		FeatureOptions:          featureOptions,
+		ExtraVolumeLabels:       extraVolumeLabels,
+		TagManager:              tagMgr,
+		PSCEndpointCreationMode: validatedPSCMode,
 	}
 
 	gcfsDriver, err := driver.NewGCFSDriver(config)

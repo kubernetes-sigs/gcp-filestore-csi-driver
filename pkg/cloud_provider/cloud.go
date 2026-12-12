@@ -18,26 +18,33 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/compute/metadata"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
-	"google.golang.org/api/compute/v1"
+	computev1 "google.golang.org/api/compute/v1"
 	"gopkg.in/gcfg.v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider/compute"
 	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider/file"
 )
 
 type Cloud struct {
-	Config  *ConfigFile
-	File    file.Service
-	Project string
-	Zone    string
+	Config                *ConfigFile
+	File                  file.Service
+	Compute               compute.Service
+	Project               string
+	Zone                  string
+	PSCEndpointSubnetwork string
 }
 
 type ConfigFile struct {
@@ -45,13 +52,17 @@ type ConfigFile struct {
 }
 
 type ConfigGlobal struct {
-	TokenURL  string `gcfg:"token-url"`
-	TokenBody string `gcfg:"token-body"`
-	ProjectId string `gcfg:"project-id"`
-	Zone      string `gcfg:"zone"`
+	TokenURL         string `gcfg:"token-url"`
+	TokenBody        string `gcfg:"token-body"`
+	ProjectId        string `gcfg:"project-id"`
+	Zone             string `gcfg:"zone"`
+	NetworkName      string `gcfg:"network-name"`
+	SubnetworkName   string `gcfg:"subnetwork-name"`
+	NetworkProjectId string `gcfg:"network-project-id"`
+	ApiEndpoint      string `gcfg:"api-endpoint"`
 }
 
-func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string) (*Cloud, error) {
+func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint, computeServiceEndpoint, pscEndpointSubnetwork string) (*Cloud, error) {
 	configFile, err := maybeReadConfig(configPath)
 	if err != nil {
 		return nil, err
@@ -72,16 +83,172 @@ func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceE
 		return nil, fmt.Errorf("failed to initialize Filestore service: %w", err)
 	}
 
+	resolvedComputeEndpoint := ResolveComputeEndpoint(computeServiceEndpoint, configFile)
+	computeSvc, err := compute.NewComputeService(version, client, resolvedComputeEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize Compute service: %w", err)
+	}
+
 	project, zone, err := getProjectAndZone(configFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize project information: %w", err)
 	}
 	return &Cloud{
-		Config:  configFile,
-		File:    file,
-		Project: project,
-		Zone:    zone,
+		Config:                configFile,
+		File:                  file,
+		Compute:               computeSvc,
+		Project:               project,
+		Zone:                  zone,
+		PSCEndpointSubnetwork: pscEndpointSubnetwork,
 	}, nil
+}
+
+// ResolveComputeEndpoint returns the Compute endpoint: CLI flag > gce.conf api-endpoint > "".
+func ResolveComputeEndpoint(flagEndpoint string, config *ConfigFile) string {
+	if ep := strings.TrimSpace(flagEndpoint); ep != "" {
+		return ep
+	}
+	if config != nil {
+		if ep := strings.TrimSpace(config.Global.ApiEndpoint); ep != "" {
+			return ep
+		}
+	}
+	return ""
+}
+
+func (c *Cloud) ValidateEndpointSubnetwork() error {
+	if c != nil && (c.PSCEndpointSubnetwork != "" || (c.Config != nil && c.Config.Global.SubnetworkName != "")) {
+		return nil
+	}
+	return fmt.Errorf("PSC endpoint subnetwork is not configured: set --psc-endpoint-subnetwork or subnetwork-name in cloud config")
+}
+
+var ErrInvalidSubnetwork = errors.New("invalid PSC endpoint subnetwork")
+
+var (
+	fullSubnetworkPathRegex = regexp.MustCompile(`^projects/([^/]+)/regions/([^/]+)/subnetworks/([^/]+)$`)
+	computeURLPrefixRegex   = regexp.MustCompile(`^/compute/[a-zA-Z0-9_-]+$`)
+)
+
+// ResolveEndpointSubnetworkWithOverride resolves the regional subnetwork path using precedence:
+// scSubnetwork > --psc-endpoint-subnetwork > gce.conf subnetwork-name.
+func (c *Cloud) ResolveEndpointSubnetworkWithOverride(region, scSubnetwork string) (string, error) {
+	if trimmed := strings.TrimSpace(scSubnetwork); trimmed != "" {
+		return c.resolveSubnetworkOverride(region, trimmed)
+	}
+	if scSubnetwork != "" {
+		return "", fmt.Errorf("%w: psc-endpoint-subnetwork must not be whitespace", ErrInvalidSubnetwork)
+	}
+	raw := ""
+	if c != nil {
+		if raw = c.PSCEndpointSubnetwork; raw == "" && c.Config != nil {
+			raw = c.Config.Global.SubnetworkName
+		}
+	}
+	if raw == "" {
+		return "", fmt.Errorf("PSC endpoint subnetwork is not configured: set StorageClass parameter psc-endpoint-subnetwork, --psc-endpoint-subnetwork flag, or subnetwork-name in cloud config")
+	}
+	return c.qualifySubnetwork(region, raw)
+}
+
+func (c *Cloud) resolveSubnetworkOverride(region, raw string) (string, error) {
+	if strings.ContainsAny(raw, " \t\n\r") {
+		return "", fmt.Errorf("%w: subnetwork %q must not contain whitespace", ErrInvalidSubnetwork, raw)
+	}
+	rel := raw
+	if strings.HasPrefix(raw, "https://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(raw, "?#") || (u.RawPath != "" && u.RawPath != u.Path) {
+			return "", fmt.Errorf("%w: invalid subnetwork URL %q", ErrInvalidSubnetwork, raw)
+		}
+		idx := strings.Index(u.Path, "/projects/")
+		if idx < 0 || (idx > 0 && !computeURLPrefixRegex.MatchString(u.Path[:idx])) {
+			return "", fmt.Errorf("%w: invalid compute subnetwork URL %q", ErrInvalidSubnetwork, raw)
+		}
+		rel = u.Path[idx+1:]
+	} else if !strings.HasPrefix(raw, "projects/") {
+		if strings.ContainsAny(raw, "/:") {
+			return "", fmt.Errorf("%w: invalid subnetwork %q", ErrInvalidSubnetwork, raw)
+		}
+		return c.qualifySubnetwork(region, raw)
+	}
+	m := fullSubnetworkPathRegex.FindStringSubmatch(rel)
+	if m == nil || strings.ContainsAny(m[1], " \t\n\r") || strings.Count(m[1], ":") > 1 ||
+		strings.HasPrefix(m[1], ":") || strings.HasSuffix(m[1], ":") ||
+		strings.ContainsAny(m[2], ": \t\n\r") || strings.ContainsAny(m[3], ": \t\n\r") {
+		return "", fmt.Errorf("%w: invalid subnetwork %q", ErrInvalidSubnetwork, raw)
+	}
+	if region != "" && m[2] != region {
+		return "", fmt.Errorf("%w: subnetwork region %q does not match instance region %q", ErrInvalidSubnetwork, m[2], region)
+	}
+	return raw, nil
+}
+
+func (c *Cloud) qualifySubnetwork(region, raw string) (string, error) {
+	if strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "projects/") {
+		return raw, nil
+	}
+	netProject := c.NetworkProjectID()
+	if netProject == "" {
+		return "", fmt.Errorf("project ID is required to resolve subnetwork %q", raw)
+	}
+	if strings.HasPrefix(raw, "regions/") {
+		return fmt.Sprintf("projects/%s/%s", netProject, raw), nil
+	}
+	if region == "" {
+		return "", fmt.Errorf("region is required to resolve short subnetwork name %q", raw)
+	}
+	return fmt.Sprintf("projects/%s/regions/%s/subnetworks/%s", netProject, region, raw), nil
+}
+
+func (c *Cloud) ResolveEndpointSubnetwork(region string) (string, error) {
+	if err := c.ValidateEndpointSubnetwork(); err != nil {
+		return "", err
+	}
+	return c.ResolveEndpointSubnetworkWithOverride(region, "")
+}
+
+func (c *Cloud) NetworkName() string {
+	if c == nil || c.Config == nil {
+		return ""
+	}
+	return c.Config.Global.NetworkName
+}
+
+func (c *Cloud) NetworkProjectID() string {
+	if c == nil {
+		return ""
+	}
+	if c.Config != nil && c.Config.Global.NetworkProjectId != "" {
+		return c.Config.Global.NetworkProjectId
+	}
+	return c.Project
+}
+
+func (c *Cloud) ResolveFilestoreNetwork(scNetwork string) string {
+	if scNetwork == "" {
+		scNetwork = "default"
+	}
+	if strings.HasPrefix(scNetwork, "https://") || strings.HasPrefix(scNetwork, "projects/") {
+		return scNetwork
+	}
+	if c != nil && c.Config != nil && c.Config.Global.NetworkProjectId != "" {
+		return fmt.Sprintf("projects/%s/global/networks/%s", c.Config.Global.NetworkProjectId, scNetwork)
+	}
+	return scNetwork
+}
+
+func (c *Cloud) ResolveComputeNetwork(scNetwork string) string {
+	if scNetwork == "" {
+		scNetwork = c.NetworkName()
+	}
+	if scNetwork == "" || strings.HasPrefix(scNetwork, "https://") || strings.HasPrefix(scNetwork, "projects/") {
+		return scNetwork
+	}
+	if netProject := c.NetworkProjectID(); netProject != "" {
+		return fmt.Sprintf("projects/%s/global/networks/%s", netProject, scNetwork)
+	}
+	return ""
 }
 
 func maybeReadConfig(configPath string) (*ConfigFile, error) {
@@ -114,7 +281,7 @@ func generateTokenSource(ctx context.Context, configFile *ConfigFile) (oauth2.To
 	// Use DefaultTokenSource
 	tokenSource, err := google.DefaultTokenSource(
 		ctx,
-		compute.CloudPlatformScope)
+		computev1.CloudPlatformScope)
 
 	// DefaultTokenSource relies on GOOGLE_APPLICATION_CREDENTIALS env var being set.
 	if gac, ok := os.LookupEnv("GOOGLE_APPLICATION_CREDENTIALS"); ok {

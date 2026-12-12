@@ -45,12 +45,18 @@ const (
 
 type fakeServiceManager struct {
 	createdInstances          map[string]*ServiceInstance
+	pscInfos                  map[string]*PscInstanceInfo
 	backups                   map[string]*Backup
 	createdMultishareInstance map[string]*MultishareInstance
 	createdMultishares        map[string]*Share
 	multishareops             []*filev1beta1multishare.Operation
 	allocatedVolumes          map[string]*PoolVolume // key: volumeURI
 	volumePoolMu              sync.Mutex             // guards allocatedVolumes
+
+	CreateInstanceErr      error
+	RegisterPscEndpointErr error
+	HasUpdateOp            bool
+	DeleteInstanceLog      []string
 }
 
 var _ Service = &fakeServiceManager{}
@@ -58,6 +64,7 @@ var _ Service = &fakeServiceManager{}
 func NewFakeService() (Service, error) {
 	return &fakeServiceManager{
 		createdInstances:          map[string]*ServiceInstance{},
+		pscInfos:                  map[string]*PscInstanceInfo{},
 		backups:                   map[string]*Backup{},
 		createdMultishareInstance: make(map[string]*MultishareInstance),
 		createdMultishares:        make(map[string]*Share),
@@ -86,34 +93,77 @@ func NewFakeServiceForMultishare(instances []*MultishareInstance, shares []*Shar
 }
 
 func (manager *fakeServiceManager) CreateInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error) {
+	if manager.CreateInstanceErr != nil {
+		return nil, manager.CreateInstanceErr
+	}
+	project := defaultProject
+	location := defaultZone
+	if obj.ManualPSC {
+		if obj.Project != "" {
+			project = obj.Project
+		}
+		if obj.Location != "" {
+			location = obj.Location
+		}
+	}
+
+	var net Network
+	if !obj.ManualPSC {
+		net = Network{
+			Name:                  obj.Network.Name,
+			Ip:                    "1.1.1.1",
+			ReservedIpRange:       obj.Network.ReservedIpRange,
+			ConnectMode:           obj.Network.ConnectMode,
+			PscEndpointProject:    obj.Network.PscEndpointProject,
+			PscRequestedIPAddress: obj.Network.PscRequestedIPAddress,
+		}
+	}
+
+	var nfsExportOpts []*NfsExportOptions
+	if !obj.ManualPSC {
+		nfsExportOpts = obj.NfsExportOptions
+	}
+
 	instance := &ServiceInstance{
-		Project:  defaultProject,
-		Location: defaultZone,
+		Project:  project,
+		Location: location,
 		Name:     obj.Name,
 		Tier:     obj.Tier,
 		Volume: Volume{
 			Name:      obj.Volume.Name,
 			SizeBytes: obj.Volume.SizeBytes,
 		},
-		Network: Network{
-			Name:               obj.Network.Name,
-			Ip:                 "1.1.1.1",
-			ReservedIpRange:    obj.Network.ReservedIpRange,
-			ConnectMode:        obj.Network.ConnectMode,
-			PscEndpointProject: obj.Network.PscEndpointProject,
-		},
+		Network:          net,
 		Labels:           obj.Labels,
 		State:            "READY",
 		BackupSource:     obj.BackupSource,
-		NfsExportOptions: obj.NfsExportOptions,
+		NfsExportOptions: nfsExportOpts,
 		Protocol:         obj.Protocol,
+		ManualPSC:        obj.ManualPSC,
 	}
 
 	manager.createdInstances[obj.Name] = instance
+	if obj.ManualPSC {
+		if manager.pscInfos == nil {
+			manager.pscInfos = make(map[string]*PscInstanceInfo)
+		}
+		region := defaultRegion
+		if parts := strings.Split(location, "-"); len(parts) == 2 || (len(parts) >= 3 && len(parts[len(parts)-1]) > 0 && parts[len(parts)-1][len(parts[len(parts)-1])-1] >= '0' && parts[len(parts)-1][len(parts[len(parts)-1])-1] <= '9') {
+			region = location
+		} else if idx := strings.LastIndex(location, "-"); idx > 0 {
+			region = location[:idx]
+		}
+		manager.pscInfos[obj.Name] = &PscInstanceInfo{
+			ServiceAttachmentURI: fmt.Sprintf("projects/123456789/regions/%s/serviceAttachments/filestore-%s", region, obj.Name),
+		}
+	}
 	return instance, nil
 }
 
 func (manager *fakeServiceManager) DeleteInstance(ctx context.Context, obj *ServiceInstance) error {
+	delete(manager.createdInstances, obj.Name)
+	delete(manager.pscInfos, obj.Name)
+	manager.DeleteInstanceLog = append(manager.DeleteInstanceLog, obj.Name)
 	return nil
 }
 
@@ -229,8 +279,74 @@ func (manager *fakeServiceManager) GetBackup(ctx context.Context, backupUri stri
 }
 
 func (m *fakeServiceManager) HasOperations(ctx context.Context, obj *ServiceInstance, operationType string, done bool) (bool, error) {
+	if operationType == "update" && !done && m.HasUpdateOp {
+		return true, nil
+	}
 	return false, nil
 }
+
+func (manager *fakeServiceManager) GetPscServiceAttachment(ctx context.Context, obj *ServiceInstance) (*PscInstanceInfo, error) {
+	if info, ok := manager.pscInfos[obj.Name]; ok {
+		cp := *info
+		cp.UserCreatedPscEndpoints = append([]UserCreatedPscEndpoint(nil), info.UserCreatedPscEndpoints...)
+		return &cp, nil
+	}
+	if inst, ok := manager.createdInstances[obj.Name]; ok {
+		return &PscInstanceInfo{Network: inst.Network.Name}, nil
+	}
+	return nil, notFoundError()
+}
+
+func (manager *fakeServiceManager) RegisterPscEndpoint(ctx context.Context, obj *ServiceInstance, network, connectionID, ipAddress string) error {
+	if manager.RegisterPscEndpointErr != nil {
+		return manager.RegisterPscEndpointErr
+	}
+	if manager.pscInfos == nil {
+		manager.pscInfos = make(map[string]*PscInstanceInfo)
+	}
+	info, ok := manager.pscInfos[obj.Name]
+	if !ok {
+		info = &PscInstanceInfo{}
+		manager.pscInfos[obj.Name] = info
+	}
+	info.Network = network
+	info.PscEndpointCreationMode = PscEndpointCreationModeUserCreated
+	info.UserCreatedPscEndpoints = []UserCreatedPscEndpoint{{ConnectionID: connectionID, IPAddress: ipAddress}}
+
+	if inst, ok := manager.createdInstances[obj.Name]; ok {
+		inst.Network.Name = network
+		inst.Network.ConnectMode = "PRIVATE_SERVICE_CONNECT"
+		inst.Network.Ip = ipAddress
+		if len(obj.NfsExportOptions) > 0 {
+			inst.NfsExportOptions = obj.NfsExportOptions
+		}
+	}
+	return nil
+}
+
+// FakeSetPscInfo sets raw PSC instance metadata on the fake service for tests.
+func (manager *fakeServiceManager) FakeSetPscInfo(name string, info *PscInstanceInfo) {
+	if manager.pscInfos == nil {
+		manager.pscInfos = make(map[string]*PscInstanceInfo)
+	}
+	manager.pscInfos[name] = info
+}
+
+// FakeSetInstance directly stores a ServiceInstance in the fake service for resume tests.
+func (manager *fakeServiceManager) FakeSetInstance(inst *ServiceInstance) {
+	if manager.createdInstances == nil {
+		manager.createdInstances = make(map[string]*ServiceInstance)
+	}
+	manager.createdInstances[inst.Name] = inst
+}
+
+// FakeGetInstance returns the stored ServiceInstance if present, or nil.
+func (manager *fakeServiceManager) FakeGetInstance(name string) *ServiceInstance {
+	return manager.createdInstances[name]
+}
+
+// FakeService exposes test helpers implemented by fakeServiceManager.
+type FakeService = fakeServiceManager
 
 func notFoundError() *googleapi.Error {
 	return &googleapi.Error{
