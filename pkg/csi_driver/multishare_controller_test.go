@@ -28,6 +28,8 @@ import (
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/go-cmp/cmp"
 	filev1beta1multishare "google.golang.org/api/file/v1beta1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/testing/protocmp"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	cloud "sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider"
@@ -956,6 +958,235 @@ func TestGenerateCSICreateVolumeResponse(t *testing.T) {
 	}
 }
 
+func TestGetShareAndGenerateCSICreateVolumeResponse(t *testing.T) {
+	tests := []struct {
+		name           string
+		storedParent   *file.MultishareInstance
+		storedShare    *file.Share
+		inputShare     *file.Share
+		wantCapacity   int64
+		wantIP         string
+		wantProtocol   string
+		wantBackupID   string
+		wantErrCode    codes.Code
+		wantStoredBack string
+	}{
+		{
+			name: "stateful or new-instance skeleton input gets live IP, protocol, capacity and preserves input BackupId without mutating fetched share",
+			storedParent: &file.MultishareInstance{
+				Project:       testProject,
+				Location:      testLocation,
+				Name:          testInstanceName,
+				Tier:          enterpriseTier,
+				CapacityBytes: util.MinMultishareInstanceSizeBytes,
+				Network: file.Network{
+					Name:        "projects/host/global/networks/vpc",
+					ConnectMode: privateServiceConnect,
+					Ip:          "10.40.0.2",
+				},
+				State:    "READY",
+				Protocol: v4_1FileProtocol,
+			},
+			storedShare: &file.Share{
+				Name:          testShareName,
+				CapacityBytes: 1 * util.Tb,
+				State:         "READY",
+			},
+			inputShare: &file.Share{
+				Name:     testShareName,
+				BackupId: "projects/test-project/locations/us-central1/backups/b1",
+				Parent: &file.MultishareInstance{
+					Project:  testProject,
+					Location: testLocation,
+					Name:     testInstanceName,
+				},
+			},
+			wantCapacity:   1 * util.Tb,
+			wantIP:         "10.40.0.2",
+			wantProtocol:   v4_1FileProtocol,
+			wantBackupID:   "projects/test-project/locations/us-central1/backups/b1",
+			wantStoredBack: "",
+		},
+		{
+			name: "non-backup NFSv3 share returns fetched IP, protocol, capacity and nil ContentSource",
+			storedParent: &file.MultishareInstance{
+				Project:       testProject,
+				Location:      testLocation,
+				Name:          testInstanceName,
+				Tier:          enterpriseTier,
+				CapacityBytes: util.MinMultishareInstanceSizeBytes,
+				Network: file.Network{
+					Name:        defaultNetwork,
+					ConnectMode: directPeering,
+					Ip:          "10.10.0.2",
+				},
+				State:    "READY",
+				Protocol: v3FileProtocol,
+			},
+			storedShare: &file.Share{
+				Name:          testShareName,
+				CapacityBytes: 200 * util.Gb,
+				State:         "READY",
+			},
+			inputShare: &file.Share{
+				Name: testShareName,
+				Parent: &file.MultishareInstance{
+					Project:  testProject,
+					Location: testLocation,
+					Name:     testInstanceName,
+				},
+			},
+			wantCapacity: 200 * util.Gb,
+			wantIP:       "10.10.0.2",
+			wantProtocol: v3FileProtocol,
+			wantBackupID: "",
+		},
+		{
+			name: "fetched share with IPv6 and BackupId already populated preserves fetched values",
+			storedParent: &file.MultishareInstance{
+				Project:       testProject,
+				Location:      testLocation,
+				Name:          testInstanceName,
+				Tier:          enterpriseTier,
+				CapacityBytes: util.MinMultishareInstanceSizeBytes,
+				Network: file.Network{
+					Name:        "projects/host/global/networks/vpc",
+					ConnectMode: privateServiceConnect,
+					Ip:          "fd20:4a4:b29f::",
+				},
+				State:    "READY",
+				Protocol: v4_1FileProtocol,
+			},
+			storedShare: &file.Share{
+				Name:          testShareName,
+				CapacityBytes: 500 * util.Gb,
+				State:         "READY",
+				BackupId:      "projects/test-project/locations/us-central1/backups/fetched-backup",
+			},
+			inputShare: &file.Share{
+				Name:     testShareName,
+				BackupId: "projects/test-project/locations/us-central1/backups/input-backup",
+				Parent: &file.MultishareInstance{
+					Project:  testProject,
+					Location: testLocation,
+					Name:     testInstanceName,
+				},
+			},
+			wantCapacity:   500 * util.Gb,
+			wantIP:         "fd20:4a4:b29f::",
+			wantProtocol:   v4_1FileProtocol,
+			wantBackupID:   "projects/test-project/locations/us-central1/backups/fetched-backup",
+			wantStoredBack: "projects/test-project/locations/us-central1/backups/fetched-backup",
+		},
+		{
+			name: "share not READY returns Aborted",
+			storedParent: &file.MultishareInstance{
+				Project:       testProject,
+				Location:      testLocation,
+				Name:          testInstanceName,
+				Tier:          enterpriseTier,
+				CapacityBytes: util.MinMultishareInstanceSizeBytes,
+				Network: file.Network{
+					Name: defaultNetwork,
+					Ip:   "10.10.0.2",
+				},
+				State:    "READY",
+				Protocol: v3FileProtocol,
+			},
+			storedShare: &file.Share{
+				Name:          testShareName,
+				CapacityBytes: 100 * util.Gb,
+				State:         "CREATING",
+			},
+			inputShare: &file.Share{
+				Name: testShareName,
+				Parent: &file.MultishareInstance{
+					Project:  testProject,
+					Location: testLocation,
+					Name:     testInstanceName,
+				},
+			},
+			wantErrCode: codes.Aborted,
+		},
+		{
+			name: "share not found in GetShare returns Unavailable",
+			inputShare: &file.Share{
+				Name: testShareName,
+				Parent: &file.MultishareInstance{
+					Project:  testProject,
+					Location: testLocation,
+					Name:     testInstanceName,
+				},
+			},
+			wantErrCode: codes.Unavailable,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var instances []*file.MultishareInstance
+			var shares []*file.Share
+			if tc.storedParent != nil {
+				instances = append(instances, tc.storedParent)
+			}
+			if tc.storedShare != nil {
+				tc.storedShare.Parent = tc.storedParent
+				shares = append(shares, tc.storedShare)
+			}
+
+			s, err := file.NewFakeServiceForMultishare(instances, shares, nil)
+			if err != nil {
+				t.Fatalf("NewFakeServiceForMultishare failed: %v", err)
+			}
+			cloudProvider, err := cloud.NewFakeCloud()
+			if err != nil {
+				t.Fatalf("NewFakeCloud failed: %v", err)
+			}
+			cloudProvider.File = s
+			m := NewMultishareController(&controllerServerConfig{
+				driver:          initTestDriver(t),
+				fileService:     s,
+				cloud:           cloudProvider,
+				volumeLocks:     util.NewVolumeLocks(),
+				ecfsDescription: "",
+			})
+
+			resp, err := m.getShareAndGenerateCSICreateVolumeResponse(context.Background(), testInstanceScPrefix, tc.inputShare, 1*util.Tb)
+			if tc.wantErrCode != codes.OK {
+				if err == nil {
+					t.Fatalf("expected error code %v, got nil", tc.wantErrCode)
+				}
+				if got := status.Code(err); got != tc.wantErrCode {
+					t.Fatalf("error code = %v, want %v (err: %v)", got, tc.wantErrCode, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("getShareAndGenerateCSICreateVolumeResponse failed: %v", err)
+			}
+			if got := resp.Volume.CapacityBytes; got != tc.wantCapacity {
+				t.Errorf("CapacityBytes = %d, want %d", got, tc.wantCapacity)
+			}
+			if got := resp.Volume.VolumeContext[attrIP]; got != tc.wantIP {
+				t.Errorf("VolumeContext[%q] = %q, want %q", attrIP, got, tc.wantIP)
+			}
+			if got := resp.Volume.VolumeContext[attrFileProtocol]; got != tc.wantProtocol {
+				t.Errorf("VolumeContext[%q] = %q, want %q", attrFileProtocol, got, tc.wantProtocol)
+			}
+			if tc.wantBackupID == "" {
+				if resp.Volume.ContentSource != nil {
+					t.Errorf("expected nil ContentSource, got %+v", resp.Volume.ContentSource)
+				}
+			} else if resp.Volume.ContentSource == nil || resp.Volume.ContentSource.GetSnapshot().GetSnapshotId() != tc.wantBackupID {
+				t.Errorf("expected ContentSource snapshot %q, got %+v", tc.wantBackupID, resp.Volume.ContentSource)
+			}
+			if tc.storedShare != nil && tc.storedShare.BackupId != tc.wantStoredBack {
+				t.Errorf("stored share BackupId was mutated to %q, want %q", tc.storedShare.BackupId, tc.wantStoredBack)
+			}
+		})
+	}
+}
+
 func TestGenerateInstanceDescFromEcfsDesc(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -1167,6 +1398,39 @@ func TestMultishareCreateVolume(t *testing.T) {
 						AccessMode: &csi.VolumeCapability_AccessMode{
 							Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
 						},
+					},
+				},
+			},
+			checkOnlyVolidFmt: true,
+		},
+		{
+			name: "no initial instances, create NFSv4.1 instance and share, success response",
+			req: &csi.CreateVolumeRequest{
+				Name: testVolName,
+				CapacityRange: &csi.CapacityRange{
+					RequiredBytes: 100 * util.Gb,
+				},
+				Parameters: map[string]string{
+					ParamMultishareInstanceScLabel: testInstanceScPrefix,
+					paramFileProtocol:              v4_1FileProtocol,
+				},
+				VolumeCapabilities: []*csi.VolumeCapability{
+					{
+						AccessType: &csi.VolumeCapability_Mount{
+							Mount: &csi.VolumeCapability_MountVolume{},
+						},
+						AccessMode: &csi.VolumeCapability_AccessMode{
+							Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+						},
+					},
+				},
+			},
+			resp: &csi.CreateVolumeResponse{
+				Volume: &csi.Volume{
+					CapacityBytes: 100 * util.Gb,
+					VolumeContext: map[string]string{
+						attrIP:           testIP,
+						attrFileProtocol: v4_1FileProtocol,
 					},
 				},
 			},
@@ -1601,6 +1865,17 @@ func TestMultishareCreateVolume(t *testing.T) {
 			if tc.checkOnlyVolidFmt {
 				if !strings.Contains(resp.Volume.VolumeId, modeMultishare) || !strings.Contains(resp.Volume.VolumeId, testShareName) {
 					t.Errorf("unexpected vol id %s", resp.Volume.VolumeId)
+				}
+				if got := resp.Volume.VolumeContext[attrIP]; got != testIP {
+					t.Errorf("test %q failed: VolumeContext[%q] = %q, want %q", tc.name, attrIP, got, testIP)
+				}
+				if tc.resp != nil {
+					if resp.Volume.CapacityBytes != tc.resp.Volume.CapacityBytes {
+						t.Errorf("test %q failed: CapacityBytes = %d, want %d", tc.name, resp.Volume.CapacityBytes, tc.resp.Volume.CapacityBytes)
+					}
+					if !reflect.DeepEqual(resp.Volume.VolumeContext, tc.resp.Volume.VolumeContext) {
+						t.Errorf("test %q failed: VolumeContext = %+v, want %+v", tc.name, resp.Volume.VolumeContext, tc.resp.Volume.VolumeContext)
+					}
 				}
 			} else {
 				if tc.resp != nil && resp == nil {
@@ -2158,6 +2433,17 @@ func TestMultishareCreateVolumeFromBackup(t *testing.T) {
 			if tc.checkOnlyVolidFmt && !tc.errorExpected {
 				if !strings.Contains(resp.Volume.VolumeId, modeMultishare) || !strings.Contains(resp.Volume.VolumeId, testShareName) {
 					t.Errorf("unexpected vol id %s", resp.Volume.VolumeId)
+				}
+				if tc.resp != nil {
+					if resp.Volume.CapacityBytes != tc.resp.Volume.CapacityBytes {
+						t.Errorf("test %q failed: CapacityBytes = %d, want %d", tc.name, resp.Volume.CapacityBytes, tc.resp.Volume.CapacityBytes)
+					}
+					if !reflect.DeepEqual(resp.Volume.VolumeContext, tc.resp.Volume.VolumeContext) {
+						t.Errorf("test %q failed: VolumeContext = %+v, want %+v", tc.name, resp.Volume.VolumeContext, tc.resp.Volume.VolumeContext)
+					}
+					if !cmp.Equal(resp.Volume.ContentSource, tc.resp.Volume.ContentSource, protocmp.Transform()) {
+						t.Errorf("test %q failed: ContentSource = %+v, want %+v", tc.name, resp.Volume.ContentSource, tc.resp.Volume.ContentSource)
+					}
 				}
 			} else {
 				if tc.resp != nil && resp == nil {
