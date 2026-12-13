@@ -57,7 +57,7 @@ type ConfigGlobal struct {
 	Zone      string `gcfg:"zone"`
 }
 
-func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string) (*Cloud, error) {
+func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string, fileOpts ...file.ServiceOption) (*Cloud, error) {
 	configFile, err := maybeReadConfig(configPath)
 	if err != nil {
 		return nil, err
@@ -73,7 +73,7 @@ func NewCloud(ctx context.Context, version, configPath, primaryFilestoreServiceE
 		return nil, err
 	}
 
-	file, err := file.NewGCFSService(version, client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint)
+	file, err := file.NewGCFSService(version, client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint, fileOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize Filestore service: %w", err)
 	}
@@ -125,7 +125,7 @@ func NewLazyOAuthHTTPClient(tokenSource oauth2.TokenSource) (*http.Client, error
 // NewCloudWithTokenSource constructs a Cloud client authenticated strictly with
 // tokenSource over the shared base HTTP transport, skipping the blocking 30s
 // initial token poll so per-tenant controllers spawn non-blockingly.
-func NewCloudWithTokenSource(version, project, zone string, tokenSource oauth2.TokenSource, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string) (*Cloud, error) {
+func NewCloudWithTokenSource(version, project, zone string, tokenSource oauth2.TokenSource, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string, fileOpts ...file.ServiceOption) (*Cloud, error) {
 	if project == "" {
 		return nil, errors.New("project must not be empty")
 	}
@@ -138,7 +138,7 @@ func NewCloudWithTokenSource(version, project, zone string, tokenSource oauth2.T
 		return nil, err
 	}
 
-	fs, err := file.NewGCFSService(version, client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint)
+	fs, err := file.NewGCFSService(version, client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint, fileOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize Filestore service: %w", err)
 	}
