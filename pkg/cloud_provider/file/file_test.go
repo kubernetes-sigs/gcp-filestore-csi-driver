@@ -1088,7 +1088,7 @@ func TestCreateVolumePoolVolume(t *testing.T) {
 				// when no quota is sent, so the body is the same as before
 				// quotas were sent.
 				if tc.quotaMib == 0 {
-					if want := `{"description":"Provisioned by GCP Filestore CSI driver"}`; string(raw) != want {
+					if want := `{"description":"Provisioned by GCP Filestore CSI driver"}`; strings.TrimSpace(string(raw)) != want {
 						t.Errorf("request body = %s, want %s", raw, want)
 					}
 				} else if keys := slices.Sorted(maps.Keys(body)); !slices.Equal(keys, []string{"description", "quotaMib"}) {
@@ -1120,7 +1120,6 @@ func TestCreateVolumePoolVolume(t *testing.T) {
 
 			manager := &gcfsServiceManager{
 				fileService: fileService,
-				httpClient:  server.Client(),
 			}
 
 			callCtx := ctx
@@ -1199,6 +1198,11 @@ func TestDeleteVolumePoolVolume(t *testing.T) {
 		{
 			testName:     "successful release",
 			responseCode: http.StatusOK,
+			responseBody: "{}",
+		},
+		{
+			testName:     "successful release with 204",
+			responseCode: http.StatusNoContent,
 		},
 		{
 			testName:     "api error response",
@@ -1241,7 +1245,6 @@ func TestDeleteVolumePoolVolume(t *testing.T) {
 
 			manager := &gcfsServiceManager{
 				fileService: fileService,
-				httpClient:  server.Client(),
 			}
 
 			err = manager.DeleteVolumePoolVolume(ctx, name)
@@ -1594,7 +1597,6 @@ func TestVolumePoolVolumeHTTPErrors(t *testing.T) {
 			fileService.BasePath = server.URL + "/"
 			manager := &gcfsServiceManager{
 				fileService: fileService,
-				httpClient:  server.Client(),
 			}
 
 			calls := map[string]func() error{
@@ -1845,7 +1847,6 @@ func TestGetVolumePoolVolume(t *testing.T) {
 			fileService.BasePath = server.URL + "/"
 			manager := &gcfsServiceManager{
 				fileService: fileService,
-				httpClient:  server.Client(),
 			}
 
 			got, err := manager.GetVolumePoolVolume(ctx, name)
@@ -1883,13 +1884,13 @@ func TestVolumePoolRequestEscaping(t *testing.T) {
 		t.Fatalf("failed to create service client: %v", err)
 	}
 	fileService.BasePath = server.URL + "/"
-	manager := &gcfsServiceManager{fileService: fileService, httpClient: server.Client()}
+	manager := &gcfsServiceManager{fileService: fileService}
 
 	if _, err := manager.GetVolumePoolVolume(ctx, parentPool+"/volumes/?x#y"); !IsHTTPNotFoundErr(err) {
 		t.Fatalf("GetVolumePoolVolume error = %v, want HTTP 404", err)
 	}
-	if want := "/v1beta1/" + parentPool + "/volumes/%3Fx%23y"; gotPath != want || gotRawQuery != "" {
-		t.Errorf("GET path %q query %q, want %q and no query", gotPath, gotRawQuery, want)
+	if wantPath, wantQuery := "/v1beta1/"+parentPool+"/volumes/%3Fx%23y", "alt=json&prettyPrint=false"; gotPath != wantPath || gotRawQuery != wantQuery {
+		t.Errorf("GET path %q query %q, want %q and %q", gotPath, gotRawQuery, wantPath, wantQuery)
 	}
 	if _, err := manager.CreateVolumePoolVolume(ctx, parentPool, "a&b=c", 0); err == nil {
 		t.Fatal("CreateVolumePoolVolume succeeded, want an error")
@@ -1900,33 +1901,33 @@ func TestVolumePoolRequestEscaping(t *testing.T) {
 	if _, err := manager.CreateVolumePoolVolume(ctx, parentPool+"?z", "vol-1", 0); err == nil {
 		t.Fatal("CreateVolumePoolVolume succeeded, want an error")
 	}
-	if want := "/v1beta1/" + parentPool + "%3Fz/volumes"; gotPath != want || gotRawQuery != "volumeId=vol-1" {
-		t.Errorf("POST path %q query %q, want %q and only volumeId", gotPath, gotRawQuery, want)
+	if wantPath, wantQuery := "/v1beta1/"+parentPool+"%3Fz/volumes", "alt=json&prettyPrint=false&volumeId=vol-1"; gotPath != wantPath || gotRawQuery != wantQuery {
+		t.Errorf("POST path %q query %q, want %q and %q", gotPath, gotRawQuery, wantPath, wantQuery)
 	}
 	// DeleteVolumePoolVolume returns HTTP 404 as an error.
 	if err := manager.DeleteVolumePoolVolume(ctx, parentPool+"/volumes/?x#y"); !IsHTTPNotFoundErr(err) {
 		t.Fatalf("DeleteVolumePoolVolume error = %v, want HTTP 404", err)
 	}
-	if want := "/v1beta1/" + parentPool + "/volumes/%3Fx%23y"; gotPath != want || gotRawQuery != "" {
-		t.Errorf("DELETE path %q query %q, want %q and no query", gotPath, gotRawQuery, want)
+	if wantPath, wantQuery := "/v1beta1/"+parentPool+"/volumes/%3Fx%23y", "alt=json&prettyPrint=false"; gotPath != wantPath || gotRawQuery != wantQuery {
+		t.Errorf("DELETE path %q query %q, want %q and %q", gotPath, gotRawQuery, wantPath, wantQuery)
 	}
 	if _, err := manager.UpdateVolumePoolVolumeIpAcls(ctx, parentPool+"/volumes/?x#y", nil); !IsHTTPNotFoundErr(err) {
 		t.Fatalf("UpdateVolumePoolVolumeIpAcls error = %v, want HTTP 404", err)
 	}
-	if want := "/v1beta1/" + parentPool + "/volumes/%3Fx%23y"; gotPath != want || gotRawQuery != "updateMask=ipAcls" {
-		t.Errorf("PATCH path %q query %q, want %q and only updateMask=ipAcls", gotPath, gotRawQuery, want)
+	if wantPath, wantQuery := "/v1beta1/"+parentPool+"/volumes/%3Fx%23y", "alt=json&prettyPrint=false&updateMask=ipAcls"; gotPath != wantPath || gotRawQuery != wantQuery {
+		t.Errorf("PATCH path %q query %q, want %q and %q", gotPath, gotRawQuery, wantPath, wantQuery)
 	}
 	if _, err := manager.UpdateVolumePoolVolumeState(ctx, parentPool+"/volumes/?x#y", VolumePoolVolumeStateCold, nil); !IsHTTPNotFoundErr(err) {
 		t.Fatalf("UpdateVolumePoolVolumeState error = %v, want HTTP 404", err)
 	}
-	if want := "/v1beta1/" + parentPool + "/volumes/%3Fx%23y"; gotPath != want || gotRawQuery != "updateMask=state,ipAcls" {
-		t.Errorf("PATCH path %q query %q, want %q and only updateMask=state,ipAcls", gotPath, gotRawQuery, want)
+	if wantPath, wantQuery := "/v1beta1/"+parentPool+"/volumes/%3Fx%23y", "alt=json&prettyPrint=false&updateMask=state%2CipAcls"; gotPath != wantPath || gotRawQuery != wantQuery {
+		t.Errorf("PATCH path %q query %q, want %q and %q", gotPath, gotRawQuery, wantPath, wantQuery)
 	}
 	if _, err := manager.UnfreezeVolumePoolVolume(ctx, parentPool+"/volumes/?x#y", []VolumePoolNfsExportOptions{testVolumePoolNodeACL}); !IsHTTPNotFoundErr(err) {
 		t.Fatalf("UnfreezeVolumePoolVolume error = %v, want HTTP 404", err)
 	}
-	if want := "/v1beta1/" + parentPool + "/volumes/%3Fx%23y:unfreeze"; gotPath != want || gotRawQuery != "" {
-		t.Errorf("POST path %q query %q, want %q and no query", gotPath, gotRawQuery, want)
+	if wantPath, wantQuery := "/v1beta1/"+parentPool+"/volumes/%3Fx%23y:unfreeze", "alt=json&prettyPrint=false"; gotPath != wantPath || gotRawQuery != wantQuery {
+		t.Errorf("POST path %q query %q, want %q and %q", gotPath, gotRawQuery, wantPath, wantQuery)
 	}
 }
 
@@ -1944,7 +1945,7 @@ func TestVolumePoolUnexpectedSuccessStatus(t *testing.T) {
 			t.Fatalf("failed to create service client: %v", err)
 		}
 		fileService.BasePath = server.URL + "/"
-		manager := &gcfsServiceManager{fileService: fileService, httpClient: server.Client()}
+		manager := &gcfsServiceManager{fileService: fileService}
 		if vol, err := manager.GetVolumePoolVolume(ctx, name); err == nil || vol != nil {
 			t.Errorf("GetVolumePoolVolume with HTTP %d = %v, %v; want nil and an error", code, vol, err)
 		}
@@ -2100,17 +2101,11 @@ func newVolumePoolTestManager(t *testing.T, server *httptest.Server) *gcfsServic
 // manager, sending its requests to server with client.
 func newVolumePoolTestManagerWithClient(t *testing.T, server *httptest.Server, client *http.Client) *gcfsServiceManager {
 	t.Helper()
-	fileService, err := filev1beta1.NewService(context.Background(), option.WithHTTPClient(client))
+	svc, err := newGCFSService("test", client, server.URL+"/", "", withVolumePoolPollOpts(volumePoolPollOpts{interval: time.Millisecond, timeout: 5 * time.Second}))
 	if err != nil {
 		t.Fatalf("failed to create service client: %v", err)
 	}
-	fileService.BasePath = server.URL + "/"
-	return &gcfsServiceManager{
-		fileService:       fileService,
-		httpClient:        client,
-		operationsService: filev1beta1.NewProjectsLocationsOperationsService(fileService),
-		volumePoolPoll:    volumePoolPollOpts{interval: time.Millisecond, timeout: 5 * time.Second},
-	}
+	return svc.(*gcfsServiceManager)
 }
 
 func TestUpdateVolumePoolVolumeIpAcls(t *testing.T) {
@@ -2136,7 +2131,7 @@ func TestUpdateVolumePoolVolumeIpAcls(t *testing.T) {
 			acls:         []VolumePoolNfsExportOptions{nodeACL},
 			responseCode: http.StatusOK,
 			responseBody: fmt.Sprintf(`{"name": %q, "mountPoint": {"ipAddress": "10.0.0.2", "mountName": "vol_123"}, "state": "HOT", "quotaMib": "1024", "ipAcls": [{"ipRanges": ["10.128.0.11"], "accessMode": "READ_WRITE", "squashMode": "NO_ROOT_SQUASH"}]}`, name),
-			wantBodyACLs: `[{"ipRanges":["10.128.0.11"],"accessMode":"READ_WRITE","squashMode":"NO_ROOT_SQUASH"}]`,
+			wantBodyACLs: `[{"accessMode":"READ_WRITE","ipRanges":["10.128.0.11"],"squashMode":"NO_ROOT_SQUASH"}]`,
 			want:         &PoolVolume{Name: name, IpAddress: "10.0.0.2", MountName: "vol_123", State: VolumePoolVolumeStateHot, QuotaMib: 1024, IpAcls: []VolumePoolNfsExportOptions{nodeACL}},
 		},
 		{
@@ -2152,7 +2147,7 @@ func TestUpdateVolumePoolVolumeIpAcls(t *testing.T) {
 			acls:         []VolumePoolNfsExportOptions{nodeACL},
 			responseCode: http.StatusBadRequest,
 			responseBody: FakeVolumePoolError(http.StatusBadRequest, "FAILED_PRECONDITION", "another operation is in progress").Body,
-			wantBodyACLs: `[{"ipRanges":["10.128.0.11"],"accessMode":"READ_WRITE","squashMode":"NO_ROOT_SQUASH"}]`,
+			wantBodyACLs: `[{"accessMode":"READ_WRITE","ipRanges":["10.128.0.11"],"squashMode":"NO_ROOT_SQUASH"}]`,
 			wantErr:      IsFailedPreconditionErr,
 		},
 		{
@@ -2160,7 +2155,7 @@ func TestUpdateVolumePoolVolumeIpAcls(t *testing.T) {
 			acls:         []VolumePoolNfsExportOptions{nodeACL},
 			responseCode: http.StatusNotFound,
 			responseBody: FakeVolumePoolError(http.StatusNotFound, "NOT_FOUND", "volume not found").Body,
-			wantBodyACLs: `[{"ipRanges":["10.128.0.11"],"accessMode":"READ_WRITE","squashMode":"NO_ROOT_SQUASH"}]`,
+			wantBodyACLs: `[{"accessMode":"READ_WRITE","ipRanges":["10.128.0.11"],"squashMode":"NO_ROOT_SQUASH"}]`,
 			wantErr:      IsHTTPNotFoundErr,
 		},
 	}
@@ -2415,7 +2410,7 @@ var (
 		SquashMode:      VolumePoolSquashModeNoRoot,
 		SecurityFlavors: []string{VolumePoolSecurityFlavorAuthSys},
 	}
-	testVolumePoolNodeACLJSON = `[{"ipRanges":["10.128.0.11"],"accessMode":"READ_WRITE","squashMode":"NO_ROOT_SQUASH","securityFlavors":["AUTH_SYS"]}]`
+	testVolumePoolNodeACLJSON = `[{"accessMode":"READ_WRITE","ipRanges":["10.128.0.11"],"securityFlavors":["AUTH_SYS"],"squashMode":"NO_ROOT_SQUASH"}]`
 )
 
 func TestUpdateVolumePoolVolumeState(t *testing.T) {
@@ -2506,7 +2501,8 @@ func TestUpdateVolumePoolVolumeState(t *testing.T) {
 			responseBody: `{not json`,
 			wantBodyACLs: `[]`,
 			wantErr: func(err error) bool {
-				return err != nil && strings.Contains(err.Error(), "failed to decode UpdateVolume response")
+				var syntaxErr *json.SyntaxError
+				return errors.As(err, &syntaxErr)
 			},
 		},
 		{
@@ -2923,7 +2919,8 @@ func TestUnfreezeVolumePoolVolume(t *testing.T) {
 			unfreezeCode: http.StatusOK,
 			unfreezeBody: `{not json`,
 			wantErr: func(err error) bool {
-				return err != nil && strings.Contains(err.Error(), "failed to decode UnfreezeVolume response")
+				var syntaxErr *json.SyntaxError
+				return errors.As(err, &syntaxErr)
 			},
 		},
 		{
@@ -3994,15 +3991,14 @@ func TestVolumePoolStateErrors_FakeMatchesRealClient(t *testing.T) {
 	}
 }
 
-func TestEscapeResourceName(t *testing.T) {
+func TestValidateVolumePoolResourceName(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		input   string
-		want    string
 		wantErr bool
 	}{
-		{name: "valid volume name", input: "projects/p1/locations/us-central1/volumePools/pool-1/volumes/vol-1", want: "projects/p1/locations/us-central1/volumePools/pool-1/volumes/vol-1"},
-		{name: "escapes special non-control chars", input: "projects/p1/locations/us-central1/volumePools/pool?1", want: "projects/p1/locations/us-central1/volumePools/pool%3F1"},
+		{name: "valid volume name", input: "projects/p1/locations/us-central1/volumePools/pool-1/volumes/vol-1"},
+		{name: "allows special non-control chars for client escaping", input: "projects/p1/locations/us-central1/volumePools/pool?1"},
 		{name: "empty string", input: "", wantErr: true},
 		{name: "empty segment double slash", input: "projects//locations/us-central1", wantErr: true},
 		{name: "leading slash", input: "/projects/p1", wantErr: true},
@@ -4015,12 +4011,9 @@ func TestEscapeResourceName(t *testing.T) {
 		{name: "control char del", input: "projects/p1/locations/us-central1\x7f/volumePools/pool-1", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := escapeResourceName(tc.input)
+			err := validateVolumePoolResourceName(tc.input)
 			if (err != nil) != tc.wantErr {
-				t.Fatalf("escapeResourceName(%q) = %q, %v; wantErr %v", tc.input, got, err, tc.wantErr)
-			}
-			if !tc.wantErr && got != tc.want {
-				t.Errorf("escapeResourceName(%q) = %q, want %q", tc.input, got, tc.want)
+				t.Fatalf("validateVolumePoolResourceName(%q) = %v; wantErr %v", tc.input, err, tc.wantErr)
 			}
 		})
 	}
