@@ -301,6 +301,30 @@ func TestVolumePoolWarmOnlyInSubstrateController(t *testing.T) {
 	})
 }
 
+// TestVolumePoolOverlaysLeaveRegionalEndpointOff checks that neither base
+// controller/node manifests nor any overlay YAML (including volumepool and
+// substrate controller_patch.yaml) sets --feature-volume-pool-regional-endpoint,
+// keeping regional endpoints strictly opt-in for worker-node overlays.
+func TestVolumePoolOverlaysLeaveRegionalEndpointOff(t *testing.T) {
+	const flagName = "feature-volume-pool-regional-endpoint"
+	checkedPatches := map[string]bool{}
+	for _, f := range append([]string{baseControllerFile, baseNodeFile}, mustGlob(t, "../*/*.yaml")...) {
+		if filepath.Base(f) == "controller_patch.yaml" {
+			checkedPatches[filepath.Base(filepath.Dir(f))] = true
+		}
+		if slices.ContainsFunc(findStrings(decodeYAMLFile(t, f), flagName), func(arg string) bool {
+			return stringMentionsFlag(arg, flagName)
+		}) {
+			t.Errorf("%s sets --%s; overlays must leave regional endpoints strictly opt-in", f, flagName)
+		}
+	}
+	for _, overlay := range []string{"volumepool", "substrate"} {
+		if !checkedPatches[overlay] {
+			t.Errorf("expected %s/controller_patch.yaml to be checked for --%s", overlay, flagName)
+		}
+	}
+}
+
 func runKustomizeBuildChecks(t *testing.T) {
 	t.Helper()
 	bin, err := exec.LookPath("kustomize")
@@ -349,10 +373,19 @@ func runKustomizeBuildChecks(t *testing.T) {
 			t.Errorf("%s rendered manifests mention --feature-volume-pool-warm", overlay)
 		}
 	}
+	checkNoRegionalEndpointFlag := func(t *testing.T, overlay string, docs []any) {
+		t.Helper()
+		if slices.ContainsFunc(findStrings(docs, "feature-volume-pool-regional-endpoint"), func(arg string) bool {
+			return stringMentionsFlag(arg, "feature-volume-pool-regional-endpoint")
+		}) {
+			t.Errorf("%s rendered manifests mention --feature-volume-pool-regional-endpoint", overlay)
+		}
+	}
 
 	t.Run("stable-master_omits_volumeattachments", func(t *testing.T) {
 		docs := render(t, "stable-master")
 		checkNoWarmFlag(t, "stable-master", docs)
+		checkNoRegionalEndpointFlag(t, "stable-master", docs)
 		rules := getList(t, findDoc(t, docs, "ClusterRole", provisionerRoleName), "rules")
 		if diff := cmp.Diff(baseRules, rules); diff != "" {
 			t.Errorf("stable-master ClusterRole rules mismatch (-base +rendered):\n%s", diff)
@@ -373,6 +406,7 @@ func runKustomizeBuildChecks(t *testing.T) {
 		overlay := tc.overlay
 		t.Run(overlay, func(t *testing.T) {
 			docs := render(t, overlay)
+			checkNoRegionalEndpointFlag(t, overlay, docs)
 			deploy := findDoc(t, docs, "Deployment", controllerName)
 			if diff := cmp.Diff(tc.wantControllerWarm, warmFlagArgs(driverArgs(t, overlay, deploy))); diff != "" {
 				t.Errorf("%s controller --feature-volume-pool-warm args mismatch (-want +got):\n%s", overlay, diff)

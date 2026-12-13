@@ -17,6 +17,7 @@ limitations under the License.
 package file
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -349,6 +351,12 @@ type gcfsServiceManager struct {
 	volumePoolsVolumesService    *filev1beta1.ProjectsLocationsVolumePoolsVolumesService
 	volumePoolsOperationsService *filev1beta1.ProjectsLocationsOperationsService
 
+	useRegionalVolumePoolEndpoint bool
+	baseClientOpts                []option.ClientOption
+	regionalFileServicesMu        sync.Mutex
+	regionalFileServices          map[string]*list.Element
+	regionalFileServicesOrder     *list.List
+
 	// multishare definitions
 	fileMultishareService            *filev1beta1multishare.Service
 	multishareInstancesService       *filev1beta1multishare.ProjectsLocationsInstancesService
@@ -372,7 +380,41 @@ const (
 	fileShareUpdateMask          = "file_shares"
 	multishareCapacityUpdateMask = "capacity_gb"
 	prodBasePath                 = "https://file.googleapis.com/"
+	regionalHostFmt              = "file.%s.rep.googleapis.com"
+	regionalEndpointFmt          = "https://" + regionalHostFmt + "/"
+	maxRegionalFileServices      = 128
 )
+
+type regionalFileServiceEntry struct {
+	region string
+	svc    *filev1beta1.Service
+}
+
+// ServiceOption configures optional behavior of NewGCFSService.
+type ServiceOption func(*serviceConfig)
+
+type serviceConfig struct {
+	useRegionalVolumePoolEndpoint bool
+	volumePoolPoll                volumePoolPollOpts
+}
+
+// WithVolumePoolRegionalEndpoint enables automatic routing of production
+// Volume Pool API requests to Filestore regional endpoints
+// (https://file.<region>.rep.googleapis.com/).
+func WithVolumePoolRegionalEndpoint() ServiceOption {
+	return func(cfg *serviceConfig) {
+		cfg.useRegionalVolumePoolEndpoint = true
+	}
+}
+
+// withVolumePoolPollOpts configures how often, and for how long, Volume Pool
+// operations are polled, as well as the per-request HTTP timeout. Non-positive
+// values keep the defaults.
+func withVolumePoolPollOpts(opts volumePoolPollOpts) ServiceOption {
+	return func(cfg *serviceConfig) {
+		cfg.volumePoolPoll = opts
+	}
+}
 
 var _ Service = &gcfsServiceManager{}
 
@@ -389,35 +431,30 @@ var userErrorCodeMap = map[int]codes.Code{
 	http.StatusNotFound:        codes.NotFound,
 }
 
-// serviceOption configures optional settings on a Service created by
-// newGCFSService.
-type serviceOption func(*gcfsServiceManager)
-
-// withVolumePoolPollOpts configures how often, and for how long, Volume Pool
-// operations are polled, as well as the per-request HTTP timeout. Non-positive
-// values keep the defaults.
-func withVolumePoolPollOpts(opts volumePoolPollOpts) serviceOption {
-	return func(manager *gcfsServiceManager) {
-		manager.volumePoolPoll = opts
-	}
+func NewGCFSService(version string, client *http.Client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string, opts ...ServiceOption) (Service, error) {
+	return newGCFSService(version, client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint, opts...)
 }
 
-func NewGCFSService(version string, client *http.Client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string) (Service, error) {
-	return newGCFSService(version, client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint)
-}
-
-func newGCFSService(version string, client *http.Client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string, opts ...serviceOption) (Service, error) {
+func newGCFSService(version string, client *http.Client, primaryFilestoreServiceEndpoint, testFilestoreServiceEndpoint string, opts ...ServiceOption) (Service, error) {
 	ctx := context.Background()
+
+	var cfg serviceConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 
 	userAgent := fmt.Sprintf("Google Cloud Filestore CSI Driver/%s (%s %s)", version, runtime.GOOS, runtime.GOARCH)
 	fsOpts := []option.ClientOption{
 		option.WithHTTPClient(client),
 		option.WithUserAgent(userAgent),
 	}
-	vpOpts := []option.ClientOption{
+	vpBaseOpts := []option.ClientOption{
 		option.WithHTTPClient(limitResponseBodyClient(client, maxVolumePoolResponseBytes)),
 		option.WithUserAgent(userAgent),
 	}
+	vpOpts := append([]option.ClientOption(nil), vpBaseOpts...)
 
 	if primaryFilestoreServiceEndpoint != "" {
 		fsOpts = append(fsOpts, option.WithEndpoint(primaryFilestoreServiceEndpoint))
@@ -450,24 +487,32 @@ func newGCFSService(version string, client *http.Client, primaryFilestoreService
 
 	klog.Infof("Using endpoint %q for multishare filestore", fileMultishareService.BasePath)
 
-	manager := &gcfsServiceManager{
+	useRegionalVP := cfg.useRegionalVolumePoolEndpoint && isProdGlobalEndpoint(fileService.BasePath)
+	if useRegionalVP {
+		klog.Infof("Using Filestore regional endpoints (https://file.<region>.rep.googleapis.com/) for volume pool requests")
+	} else if cfg.useRegionalVolumePoolEndpoint {
+		klog.Warningf("Regional volume pool endpoints requested, but base endpoint %q is not the default production global endpoint (%s); using %q for volume pool requests", fileService.BasePath, prodBasePath, fileService.BasePath)
+	} else {
+		klog.Infof("Using endpoint %q for volume pool requests", fileService.BasePath)
+	}
+
+	return &gcfsServiceManager{
 		fileService:                      fileService,
 		instancesService:                 filev1beta1.NewProjectsLocationsInstancesService(fileService),
 		operationsService:                filev1beta1.NewProjectsLocationsOperationsService(fileService),
 		backupService:                    filev1beta1.NewProjectsLocationsBackupsService(fileService),
 		volumePoolsVolumesService:        filev1beta1.NewProjectsLocationsVolumePoolsVolumesService(volumePoolFileService),
 		volumePoolsOperationsService:     filev1beta1.NewProjectsLocationsOperationsService(volumePoolFileService),
+		useRegionalVolumePoolEndpoint:    useRegionalVP,
+		baseClientOpts:                   vpBaseOpts,
+		regionalFileServices:             make(map[string]*list.Element),
+		regionalFileServicesOrder:        list.New(),
 		fileMultishareService:            fileMultishareService,
 		multishareInstancesService:       filev1beta1multishare.NewProjectsLocationsInstancesService(fileMultishareService),
 		multishareInstancesSharesService: filev1beta1multishare.NewProjectsLocationsInstancesSharesService(fileMultishareService),
 		multishareOperationsServices:     filev1beta1multishare.NewProjectsLocationsOperationsService(fileMultishareService),
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(manager)
-		}
-	}
-	return manager, nil
+		volumePoolPoll:                   cfg.volumePoolPoll,
+	}, nil
 }
 
 func (manager *gcfsServiceManager) CreateInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error) {
@@ -1885,6 +1930,142 @@ func validateVolumePoolResourceName(name string) error {
 	return nil
 }
 
+// isProdGlobalEndpoint reports whether basePath points to the default
+// production global Filestore API endpoint (https://file.googleapis.com[/]).
+func isProdGlobalEndpoint(basePath string) bool {
+	u, err := url.Parse(basePath)
+	if err != nil {
+		return false
+	}
+	port := u.Port()
+	return strings.EqualFold(u.Scheme, "https") &&
+		u.User == nil &&
+		strings.EqualFold(u.Hostname(), prodEndpoint) &&
+		(port == "" || port == "443") &&
+		(u.Path == "" || u.Path == "/") &&
+		!u.ForceQuery &&
+		u.RawQuery == "" &&
+		u.Fragment == ""
+}
+
+// volumePoolRegion extracts the GCP region from a Volume Pool resource name
+// (projects/{project}/locations/{region}/volumePools/{pool}...). It returns ""
+// if resourceName does not match a regional Volume Pool path.
+func volumePoolRegion(resourceName string) string {
+	parts := strings.Split(strings.TrimPrefix(resourceName, "/"), "/")
+	if len(parts) < 6 || parts[0] != "projects" || parts[1] == "" || parts[2] != "locations" || parts[4] != "volumePools" || parts[5] == "" {
+		return ""
+	}
+	location := parts[3]
+	if len(location) > 63 || !hasRegionPattern(location) {
+		return ""
+	}
+	return location
+}
+
+// volumePoolOperationRegion extracts the GCP region from a Volume Pool
+// operation resource name (projects/{project}/locations/{region}/operations/{op}).
+// It returns "" if opName does not match a regional operation path.
+func volumePoolOperationRegion(opName string) string {
+	parts := strings.Split(strings.TrimPrefix(opName, "/"), "/")
+	if len(parts) != 6 || parts[0] != "projects" || parts[1] == "" || parts[2] != "locations" || parts[4] != "operations" || parts[5] == "" {
+		return ""
+	}
+	location := parts[3]
+	if len(location) > 63 || !hasRegionPattern(location) {
+		return ""
+	}
+	return location
+}
+
+func (manager *gcfsServiceManager) regionalFileService(region string) (*filev1beta1.Service, error) {
+	manager.regionalFileServicesMu.Lock()
+	defer manager.regionalFileServicesMu.Unlock()
+
+	if el, ok := manager.regionalFileServices[region]; ok {
+		manager.regionalFileServicesOrder.MoveToFront(el)
+		return el.Value.(*regionalFileServiceEntry).svc, nil
+	}
+
+	endpoint := fmt.Sprintf(regionalEndpointFmt, region)
+	opts := make([]option.ClientOption, 0, len(manager.baseClientOpts)+1)
+	opts = append(opts, manager.baseClientOpts...)
+	opts = append(opts, option.WithEndpoint(endpoint))
+
+	svc, err := filev1beta1.NewService(context.Background(), opts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create regional Filestore service for %q: %w", region, err)
+	}
+	klog.Infof("Created regional Filestore client for region %q using endpoint %q", region, svc.BasePath)
+	if manager.regionalFileServices == nil {
+		manager.regionalFileServices = make(map[string]*list.Element)
+	}
+	if manager.regionalFileServicesOrder == nil {
+		manager.regionalFileServicesOrder = list.New()
+	}
+	if manager.regionalFileServicesOrder.Len() >= maxRegionalFileServices {
+		if back := manager.regionalFileServicesOrder.Back(); back != nil {
+			manager.regionalFileServicesOrder.Remove(back)
+			delete(manager.regionalFileServices, back.Value.(*regionalFileServiceEntry).region)
+		}
+	}
+	el := manager.regionalFileServicesOrder.PushFront(&regionalFileServiceEntry{
+		region: region,
+		svc:    svc,
+	})
+	manager.regionalFileServices[region] = el
+	return svc, nil
+}
+
+// wrapRegionalVolumePoolErr annotates non-*googleapi.Error failures from
+// regional Volume Pool requests (such as bare context.DeadlineExceeded returned
+// by gensupport.SendRequest on TCP blackhole timeouts or other transport
+// failures) with the target regional host and flag hint while preserving %w so
+// errors.Is, errors.As, context error codes, and poll error classification stay
+// intact.
+func wrapRegionalVolumePoolErr(regionalHost string, err error) error {
+	if err == nil || regionalHost == "" {
+		return err
+	}
+	var googleErr *googleapi.Error
+	if errors.As(err, &googleErr) {
+		return err
+	}
+	return fmt.Errorf("request to Filestore regional endpoint %s (enabled by --feature-volume-pool-regional-endpoint) failed: %w", regionalHost, err)
+}
+
+func (manager *gcfsServiceManager) volumePoolVolumesService(resourceName string) (*filev1beta1.ProjectsLocationsVolumePoolsVolumesService, string, error) {
+	if !manager.useRegionalVolumePoolEndpoint {
+		return manager.volumePoolsVolumesService, "", nil
+	}
+	region := volumePoolRegion(resourceName)
+	if region == "" {
+		klog.V(4).Infof("Falling back to base endpoint %q for non-regional volume pool resource %q", manager.fileService.BasePath, resourceName)
+		return manager.volumePoolsVolumesService, "", nil
+	}
+	svc, err := manager.regionalFileService(region)
+	if err != nil {
+		return nil, "", err
+	}
+	return svc.Projects.Locations.VolumePools.Volumes, fmt.Sprintf(regionalHostFmt, region), nil
+}
+
+func (manager *gcfsServiceManager) volumePoolOperationsService(opName string) (*filev1beta1.ProjectsLocationsOperationsService, string, error) {
+	if !manager.useRegionalVolumePoolEndpoint {
+		return manager.volumePoolsOperationsService, "", nil
+	}
+	region := volumePoolOperationRegion(opName)
+	if region == "" {
+		klog.V(4).Infof("Falling back to base endpoint %q for non-regional volume pool operation %q", manager.fileService.BasePath, opName)
+		return manager.volumePoolsOperationsService, "", nil
+	}
+	svc, err := manager.regionalFileService(region)
+	if err != nil {
+		return nil, "", err
+	}
+	return svc.Projects.Locations.Operations, fmt.Sprintf(regionalHostFmt, region), nil
+}
+
 // CreateVolumePoolVolume creates the volume volumeID in the volume pool
 // parentPool, with a quota of quotaMib MiB. If quotaMib is 0, no quota is sent,
 // and the volume gets the volume pool's default volume quota.
@@ -1906,9 +2087,13 @@ func (manager *gcfsServiceManager) CreateVolumePoolVolume(ctx context.Context, p
 		QuotaMib:    quotaMib,
 	}
 
-	vol, err := manager.volumePoolsVolumesService.Create(parentPool, reqBody).VolumeId(volumeID).Context(ctx).Do()
+	svc, regionalHost, err := manager.volumePoolVolumesService(parentPool)
 	if err != nil {
 		return nil, err
+	}
+	vol, err := svc.Create(parentPool, reqBody).VolumeId(volumeID).Context(ctx).Do()
+	if err != nil {
+		return nil, wrapRegionalVolumePoolErr(regionalHost, err)
 	}
 	if vol == nil {
 		return nil, fmt.Errorf("CreateVolume: nil response body")
@@ -1928,9 +2113,13 @@ func (manager *gcfsServiceManager) GetVolumePoolVolume(ctx context.Context, name
 	if err := validateVolumePoolResourceName(name); err != nil {
 		return nil, err
 	}
-	vol, err := manager.volumePoolsVolumesService.Get(name).Context(ctx).Do()
+	svc, regionalHost, err := manager.volumePoolVolumesService(name)
 	if err != nil {
 		return nil, err
+	}
+	vol, err := svc.Get(name).Context(ctx).Do()
+	if err != nil {
+		return nil, wrapRegionalVolumePoolErr(regionalHost, err)
 	}
 	if vol == nil {
 		return nil, fmt.Errorf("GetVolume: nil response body")
@@ -1950,9 +2139,13 @@ func (manager *gcfsServiceManager) DeleteVolumePoolVolume(ctx context.Context, n
 	if err := validateVolumePoolResourceName(name); err != nil {
 		return err
 	}
-	resp, err := manager.volumePoolsVolumesService.Delete(name).Context(ctx).Do()
+	svc, regionalHost, err := manager.volumePoolVolumesService(name)
 	if err != nil {
 		return err
+	}
+	resp, err := svc.Delete(name).Context(ctx).Do()
+	if err != nil {
+		return wrapRegionalVolumePoolErr(regionalHost, err)
 	}
 	if resp == nil {
 		return fmt.Errorf("DeleteVolume: nil response body")
@@ -2014,9 +2207,13 @@ func (manager *gcfsServiceManager) UpdateVolumePoolVolumeIpAcls(ctx context.Cont
 		IpAcls:          nfsExportOptionsToAPI(acls),
 		ForceSendFields: []string{"Name", "IpAcls"},
 	}
-	vol, err := manager.volumePoolsVolumesService.Patch(name, reqBody).UpdateMask("ipAcls").Context(ctx).Do()
+	svc, regionalHost, err := manager.volumePoolVolumesService(name)
 	if err != nil {
 		return nil, err
+	}
+	vol, err := svc.Patch(name, reqBody).UpdateMask("ipAcls").Context(ctx).Do()
+	if err != nil {
+		return nil, wrapRegionalVolumePoolErr(regionalHost, err)
 	}
 	if vol == nil {
 		return nil, fmt.Errorf("UpdateVolume: nil response body")
@@ -2048,9 +2245,13 @@ func (manager *gcfsServiceManager) UpdateVolumePoolVolumeState(ctx context.Conte
 		IpAcls:          nfsExportOptionsToAPI(acls),
 		ForceSendFields: []string{"Name", "State", "IpAcls"},
 	}
-	vol, err := manager.volumePoolsVolumesService.Patch(name, reqBody).UpdateMask("state,ipAcls").Context(ctx).Do()
+	svc, regionalHost, err := manager.volumePoolVolumesService(name)
 	if err != nil {
 		return nil, err
+	}
+	vol, err := svc.Patch(name, reqBody).UpdateMask("state,ipAcls").Context(ctx).Do()
+	if err != nil {
+		return nil, wrapRegionalVolumePoolErr(regionalHost, err)
 	}
 	if vol == nil {
 		return nil, fmt.Errorf("UpdateVolume: nil response body")
@@ -2110,9 +2311,13 @@ func (manager *gcfsServiceManager) startVolumePoolUnfreeze(ctx context.Context, 
 		RequestId:       uuid.New().String(),
 		ForceSendFields: []string{"IpAcls", "RequestId"},
 	}
-	op, err := manager.volumePoolsVolumesService.Unfreeze(name, reqBody).Context(ctx).Do()
+	svc, regionalHost, err := manager.volumePoolVolumesService(name)
 	if err != nil {
 		return nil, err
+	}
+	op, err := svc.Unfreeze(name, reqBody).Context(ctx).Do()
+	if err != nil {
+		return nil, wrapRegionalVolumePoolErr(regionalHost, err)
 	}
 	if op == nil {
 		return nil, fmt.Errorf("UnfreezeVolume: nil response body")
@@ -2245,14 +2450,20 @@ func (manager *gcfsServiceManager) waitForVolumePoolOp(ctx context.Context, op *
 	if done, err := isVolumePoolOpDone(op); done || err != nil {
 		return err
 	}
+	opsSvc, regionalHost, err := manager.volumePoolOperationsService(op.Name)
+	if err != nil {
+		return err
+	}
 	opts := manager.resolveVolumePoolPollOpts()
 	var lastPollErr error
-	err := wait.PollUntilContextTimeout(ctx, opts.interval, opts.timeout, false, func(pollCtx context.Context) (bool, error) {
+	err = wait.PollUntilContextTimeout(ctx, opts.interval, opts.timeout, false, func(pollCtx context.Context) (bool, error) {
 		reqCtx, reqCancel := context.WithTimeout(pollCtx, opts.requestTimeout)
-		pollOp, pollErr := manager.volumePoolsOperationsService.Get(op.Name).Context(reqCtx).Do()
+		pollOp, pollErr := opsSvc.Get(op.Name).Context(reqCtx).Do()
 		reqTimedOut := reqCtx.Err() == context.DeadlineExceeded && pollCtx.Err() == nil
 		reqCancel()
-		if pollErr == nil && pollOp == nil {
+		if pollErr != nil {
+			pollErr = wrapRegionalVolumePoolErr(regionalHost, pollErr)
+		} else if pollOp == nil {
 			pollErr = fmt.Errorf("GetOperation %s: nil response body", op.Name)
 		}
 		if pollErr != nil {
@@ -2262,10 +2473,13 @@ func (manager *gcfsServiceManager) waitForVolumePoolOp(ctx context.Context, op *
 				return false, nil
 			}
 			if pollCtx.Err() != nil && isTransientVolumePoolPollError(pollErr) {
-				if !errors.Is(pollErr, pollCtx.Err()) {
+				if !errors.Is(pollErr, pollCtx.Err()) || (lastPollErr == nil && regionalHost != "" && errors.Is(pollCtx.Err(), context.DeadlineExceeded)) {
 					lastPollErr = pollErr
 				}
 				return false, pollCtx.Err()
+			}
+			if lastPollErr == nil && regionalHost != "" && errors.Is(pollErr, context.DeadlineExceeded) && !errors.Is(pollCtx.Err(), context.Canceled) {
+				lastPollErr = pollErr
 			}
 			return false, pollErr
 		}
