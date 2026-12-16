@@ -1213,6 +1213,12 @@ func TestShouldApplyVolumePoolNFSv3DefaultMountOptions(t *testing.T) {
 			attr:     map[string]string{attrFileProtocol: v3FileProtocol},
 			want:     false,
 		},
+		{
+			name:     "VolumePool mixed-case scheme prefix",
+			volumeID: "VolumePool://test-project/us-central1/my-pool/volumes/test-vol?ip=10.1.1.1",
+			attr:     map[string]string{attrFileProtocol: v3FileProtocol},
+			want:     false,
+		},
 	}
 
 	for _, tc := range tests {

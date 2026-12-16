@@ -110,6 +110,11 @@ type GCFSDriverFeatureOptions struct {
 type FeatureVolumePools struct {
 	Enabled      bool
 	QuotaEnabled bool
+	// KubeClient lets the controller look up Kubernetes Nodes, to find the IP
+	// address that volume pool volumes are published to. NewGCFSDriver requires
+	// it when RunController and Enabled are both set. The driver's main always
+	// sets it.
+	KubeClient kubernetes.Interface
 }
 
 type FeatureMultishareBackups struct {
@@ -195,15 +200,27 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 		driver.addNodeServiceCapabilities(nscap)
 	}
 	if config.RunController {
+		var nodes *volumePoolNodes
 		csc := []csi.ControllerServiceCapability_RPC_Type{
 			csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
 			csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
 			csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
 			csi.ControllerServiceCapability_RPC_MODIFY_VOLUME,
 		}
+		if config.FeatureOptions != nil && config.FeatureOptions.FeatureVolumePools != nil && config.FeatureOptions.FeatureVolumePools.Enabled {
+			if config.FeatureOptions.FeatureVolumePools.KubeClient == nil {
+				return nil, fmt.Errorf("volume pools feature requires a Kubernetes client when running controller service")
+			}
+			nodes = newVolumePoolNodes(config.FeatureOptions.FeatureVolumePools.KubeClient)
+			// Volume pool volumes are published to nodes through their IP ACLs,
+			// read-only if the request asks for it.
+			csc = append(csc,
+				csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME,
+				csi.ControllerServiceCapability_RPC_PUBLISH_READONLY)
+		}
 		driver.addControllerServiceCapabilities(csc)
 
-		if config.FeatureOptions.FeatureStateful != nil && config.FeatureOptions.FeatureStateful.Enabled {
+		if config.FeatureOptions != nil && config.FeatureOptions.FeatureStateful != nil && config.FeatureOptions.FeatureStateful.Enabled {
 			driver.recon, driver.factory, driver.coreFactory, driver.driverFactory = initMultishareReconciler(config)
 		}
 		// Configure controller server
@@ -221,6 +238,7 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 			features:          config.FeatureOptions,
 			extraVolumeLabels: config.ExtraVolumeLabels,
 			tagManager:        config.TagManager,
+			volumePoolNodes:   nodes,
 		})
 	}
 

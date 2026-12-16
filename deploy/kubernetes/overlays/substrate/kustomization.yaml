@@ -17,6 +17,7 @@
 # - Controller Workload Identity, role label, and envoy mTLS proxy patch (controller_patch.yaml)
 # - Node DaemonSet role label and bidirectional mount propagation patch (node_patch.yaml)
 # - ServiceAccount Workload Identity annotation patch (serviceaccount_patch.yaml)
+# - Provisioner ClusterRole VolumeAttachments RBAC patch (rbac_patch.yaml)
 
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -29,6 +30,12 @@ patches:
 - path: controller_patch.yaml
 - path: node_patch.yaml
 - path: serviceaccount_patch.yaml
+- path: rbac_patch.yaml
+  target:
+    group: rbac.authorization.k8s.io
+    version: v1
+    kind: ClusterRole
+    name: gcp-filestore-csi-provisioner-role
 namespace: gcp-filestore-csi-driver
 
 images:

@@ -43,6 +43,13 @@ const (
 	// NFS lock release metrics.
 	kubeAPIDurationMetricName  = "kube_api_duration_seconds"
 	lockReleaseCountMetricName = "lock_release_count"
+	// volumePoolPublishEvictionCountMetricName counts volume pool volume
+	// publishes that removed stale node entries from the volume's IP ACLs.
+	volumePoolPublishEvictionCountMetricName = "volume_pool_publish_eviction_total"
+	// volumePoolUnpublishUnknownNodeCountMetricName counts volume pool volume
+	// unpublishes that left the volume's IP ACLs unchanged because the node's
+	// address or ownership of its previous address is unknown.
+	volumePoolUnpublishUnknownNodeCountMetricName = "volume_pool_unpublish_unknown_node_total"
 	// Label op_status_code indicates whether the k8s API operation succeeds or not.
 	labelOpStatusCode = "op_status_code"
 	successStatusCode = "success"
@@ -103,6 +110,22 @@ var (
 		},
 		[]string{labelOpStatusCode, labelResourceType, labelOpType, labelOpSource},
 	)
+
+	volumePoolPublishEvictionCount = metrics.NewCounter(
+		&metrics.CounterOpts{
+			Subsystem: subSystem,
+			Name:      volumePoolPublishEvictionCountMetricName,
+			Help:      "Total number of volume pool volume publishes that removed stale node entries from the volume's IP ACLs.",
+		},
+	)
+
+	volumePoolUnpublishUnknownNodeCount = metrics.NewCounter(
+		&metrics.CounterOpts{
+			Subsystem: subSystem,
+			Name:      volumePoolUnpublishUnknownNodeCountMetricName,
+			Help:      "Total number of volume pool volume unpublishes that left the volume's IP ACLs unchanged because the node's address or ownership of its previous address is unknown.",
+		},
+	)
 )
 
 type MetricsManager struct {
@@ -131,6 +154,27 @@ func (mm *MetricsManager) RegisterLockReleaseCountnMetric() {
 
 func (mm *MetricsManager) RegisterKubeAPIDurationMetric() {
 	mm.registry.MustRegister(kubeAPIDurationMilliseconds)
+}
+
+func (mm *MetricsManager) RegisterVolumePoolPublishEvictionCountMetric() {
+	mm.registry.MustRegister(volumePoolPublishEvictionCount)
+}
+
+// RecordVolumePoolPublishEviction counts a volume pool volume publish that
+// removed stale node entries from the volume's IP ACLs.
+func (mm *MetricsManager) RecordVolumePoolPublishEviction() {
+	volumePoolPublishEvictionCount.Inc()
+}
+
+func (mm *MetricsManager) RegisterVolumePoolUnpublishUnknownNodeCountMetric() {
+	mm.registry.MustRegister(volumePoolUnpublishUnknownNodeCount)
+}
+
+// RecordVolumePoolUnpublishUnknownNode counts a volume pool volume unpublish
+// that left the volume's IP ACLs unchanged because the node's address or
+// ownership of its previous address is unknown.
+func (mm *MetricsManager) RecordVolumePoolUnpublishUnknownNode() {
+	volumePoolUnpublishUnknownNodeCount.Inc()
 }
 
 func (mm *MetricsManager) registerComponentVersionMetric() {
