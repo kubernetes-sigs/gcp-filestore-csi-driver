@@ -110,6 +110,16 @@ type GCFSDriverFeatureOptions struct {
 type FeatureVolumePools struct {
 	Enabled      bool
 	QuotaEnabled bool
+	// WarmEnabled lets CreateVolume return WARM and COLD volume pool volumes
+	// without a mount point, makes ControllerPublishVolume transition WARM
+	// volumes to HOT and unfreeze COLD volumes, and makes
+	// ControllerUnpublishVolume move volume pool volumes to WARM when their
+	// last IP ACL entry is removed (or when their IP ACLs are already empty),
+	// so idle volumes can be automatically frozen after the pool's
+	// auto_freeze_delay. It takes effect only with Enabled; when disabled,
+	// ControllerPublishVolume returns FailedPrecondition for WARM and COLD
+	// volumes without mutating them.
+	WarmEnabled bool
 	// KubeClient lets the controller look up Kubernetes Nodes, to find the IP
 	// address that volume pool volumes are published to. NewGCFSDriver requires
 	// it when RunController and Enabled are both set. The driver's main always
