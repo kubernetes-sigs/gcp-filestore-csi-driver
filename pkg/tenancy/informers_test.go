@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func makePV(name, driver, handle string, labels map[string]string, phase corev1.PersistentVolumePhase) *corev1.PersistentVolume {
@@ -49,7 +50,10 @@ func startTestInformers(t *testing.T, objs ...runtime.Object) *SharedInformers {
 		t.Fatalf("NewSharedInformers: %v", err)
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	t.Cleanup(func() {
+		cancel()
+		si.Shutdown()
+	})
 	syncCtx, syncCancel := context.WithTimeout(runCtx, 5*time.Second)
 	defer syncCancel()
 	if err := si.Start(runCtx, syncCtx); err != nil {
@@ -108,9 +112,22 @@ func TestSharedInformersTransformAndListers(t *testing.T) {
 	if got, err := si.GetStorageClassLive(ctx, "sc-a"); err != nil || got.Name != "sc-a" {
 		t.Fatalf("GetStorageClassLive = (%v, %v); want sc-a", got, err)
 	}
+
+	if _, err := si.GetNamespaceLive(ctx, ""); err == nil {
+		t.Fatal("GetNamespaceLive empty name succeeded; want error")
+	}
+	if _, err := si.GetPVCLive(ctx, "", "claim-a"); err == nil {
+		t.Fatal("GetPVCLive empty namespace succeeded; want error")
+	}
+	if _, err := si.GetPVCLive(ctx, "ns-a", ""); err == nil {
+		t.Fatal("GetPVCLive empty name succeeded; want error")
+	}
+	if _, err := si.GetStorageClassLive(ctx, ""); err == nil {
+		t.Fatal("GetStorageClassLive empty name succeeded; want error")
+	}
 }
 
-func TestSharedInformersValidationAndCanceledStart(t *testing.T) {
+func TestSharedInformersLifecycleAndValidation(t *testing.T) {
 	if _, err := NewSharedInformers(nil, 0); err == nil {
 		t.Fatal("NewSharedInformers(nil, 0) succeeded; want error")
 	}
@@ -119,13 +136,63 @@ func TestSharedInformersValidationAndCanceledStart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSharedInformers: %v", err)
 	}
+	if _, err := si.GetPVByVolumeHandle("handle-a"); !errors.Is(err, ErrInformerNotSynced) || apierrors.IsNotFound(err) {
+		t.Fatalf("GetPVByVolumeHandle before Start err = %v; want ErrInformerNotSynced (not NotFound)", err)
+	}
+
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
+	if err := si.Start(canceledCtx, context.Background()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start with canceled runCtx err = %v; want context.Canceled", err)
+	}
 	if err := si.Start(context.Background(), canceledCtx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Start with canceled syncCtx err = %v; want context.Canceled", err)
 	}
 	if si.HasSynced() {
 		t.Fatal("expected HasSynced() == false after canceled Start")
+	}
+
+	// Fail Namespace list (e.g. missing RBAC) so WaitForCacheSync times out mid-sync and runs Shutdown.
+	client := fake.NewSimpleClientset()
+	client.PrependReactor("list", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("simulated namespaces list forbidden")
+	})
+	timeoutSI, err := NewSharedInformers(client, 0)
+	if err != nil {
+		t.Fatalf("NewSharedInformers: %v", err)
+	}
+	syncCtx, syncCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer syncCancel()
+	startErr := timeoutSI.Start(context.Background(), syncCtx)
+	if !errors.Is(startErr, context.DeadlineExceeded) {
+		t.Fatalf("Start mid-sync timeout err = %v; want DeadlineExceeded", startErr)
+	}
+	if !strings.Contains(startErr.Error(), "namespace") {
+		t.Fatalf("Start mid-sync timeout err = %q; want unsynced resource 'namespace'", startErr.Error())
+	}
+	if err := timeoutSI.Start(context.Background(), context.Background()); err == nil {
+		t.Fatal("repeated Start after failed sync succeeded; want error")
+	}
+
+	// Verify repeated Start rejection and HasSynced/GetPVByVolumeHandle after stop.
+	activeSI, err := NewSharedInformers(fake.NewSimpleClientset(), 0)
+	if err != nil {
+		t.Fatalf("NewSharedInformers: %v", err)
+	}
+	runCtx, runCancel := context.WithCancel(context.Background())
+	if err := activeSI.Start(runCtx, runCtx); err != nil {
+		t.Fatalf("activeSI.Start: %v", err)
+	}
+	if err := activeSI.Start(runCtx, runCtx); err == nil {
+		t.Fatal("repeated Start on running SharedInformers succeeded; want error")
+	}
+	runCancel()
+	activeSI.Shutdown()
+	if activeSI.HasSynced() {
+		t.Fatal("expected HasSynced() == false after Shutdown")
+	}
+	if _, err := activeSI.GetPVByVolumeHandle("handle-a"); !errors.Is(err, ErrInformerNotSynced) {
+		t.Fatalf("GetPVByVolumeHandle after Shutdown err = %v; want ErrInformerNotSynced", err)
 	}
 }
 

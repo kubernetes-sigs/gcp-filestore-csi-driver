@@ -48,13 +48,16 @@ const (
 	TenantLabelKey         = "tenancy.gke.io/tenant"
 	ProjectLabelKey        = "tenancy.gke.io/project"
 	TenantUIDLabelKey      = "tenancy.gke.io/tenant-uid"
-
-	defaultResyncPeriod = 15 * time.Minute
 )
 
-// ErrAmbiguousVolumeHandle indicates multiple PVs share one volumeHandle across
-// conflicting tenancy identities.
-var ErrAmbiguousVolumeHandle = errors.New("ambiguous volumeHandle shared across conflicting tenancy identities")
+var (
+	// ErrAmbiguousVolumeHandle indicates multiple PVs share one volumeHandle across
+	// conflicting tenancy identities.
+	ErrAmbiguousVolumeHandle = errors.New("ambiguous volumeHandle shared across conflicting tenancy identities")
+	// ErrInformerNotSynced indicates a cache lookup was attempted before initial
+	// informer sync completed or after shutdown.
+	ErrInformerNotSynced = errors.New("shared multi-tenant informer cache is not synced")
+)
 
 var preservedAnnotationPrefixes = []string{
 	TenancyLabelPrefix, "volume.kubernetes.io/", "volume.beta.kubernetes.io/",
@@ -115,16 +118,26 @@ type SharedInformers struct {
 	storageClassLister   storagev1listers.StorageClassLister
 	namespaceInformer    cache.SharedIndexInformer
 	namespaceLister      corev1listers.NamespaceLister
+
+	mu           sync.Mutex
+	started      bool
+	stopped      bool
+	stopCh       chan struct{}
+	unregister   func() bool
+	cancelSync   context.CancelFunc
+	shutdownOnce sync.Once
 }
 
 // NewSharedInformers constructs Namespace, PVC, StorageClass, and PV informers
 // with metadata stripping and a Filestore-filtered PV volumeHandle index.
+// Passing resyncPeriod <= 0 disables periodic resync (these informers have no
+// event handlers).
 func NewSharedInformers(kubeClient kubernetes.Interface, resyncPeriod time.Duration) (*SharedInformers, error) {
 	if kubeClient == nil {
 		return nil, fmt.Errorf("kubeClient must not be nil")
 	}
-	if resyncPeriod <= 0 {
-		resyncPeriod = defaultResyncPeriod
+	if resyncPeriod < 0 {
+		resyncPeriod = 0
 	}
 	factory := informers.NewSharedInformerFactoryWithOptions(kubeClient, resyncPeriod, informers.WithTransform(stripLargeMetadata))
 	pvcInf := factory.Core().V1().PersistentVolumeClaims()
@@ -139,10 +152,52 @@ func NewSharedInformers(kubeClient kubernetes.Interface, resyncPeriod time.Durat
 		pvInformer:           pvInf.Informer(),
 		storageClassInformer: scInf.Informer(), storageClassLister: scInf.Lister(),
 		namespaceInformer: nsInf.Informer(), namespaceLister: nsInf.Lister(),
+		stopCh: make(chan struct{}),
 	}, nil
 }
 
-// Start runs shared informers until runCtx cancels and waits for initial sync.
+func (s *SharedInformers) stopLocked() {
+	if s.stopped {
+		return
+	}
+	s.stopped = true
+	if s.unregister != nil {
+		s.unregister()
+		s.unregister = nil
+	}
+	if s.cancelSync != nil {
+		s.cancelSync()
+		s.cancelSync = nil
+	}
+	close(s.stopCh)
+}
+
+func (s *SharedInformers) isStopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped
+}
+
+func (s *SharedInformers) unsyncedInformers() []string {
+	var unsynced []string
+	if !s.pvcInformer.HasSynced() {
+		unsynced = append(unsynced, "pvc")
+	}
+	if !s.pvInformer.HasSynced() {
+		unsynced = append(unsynced, "pv")
+	}
+	if !s.storageClassInformer.HasSynced() {
+		unsynced = append(unsynced, "storageclass")
+	}
+	if !s.namespaceInformer.HasSynced() {
+		unsynced = append(unsynced, "namespace")
+	}
+	return unsynced
+}
+
+// Start runs shared informers until runCtx cancels or Shutdown is called, and
+// waits for initial cache sync. Start is single-use and rejects concurrent or
+// repeated calls.
 func (s *SharedInformers) Start(runCtx, syncCtx context.Context) error {
 	if runCtx == nil {
 		runCtx = context.Background()
@@ -150,36 +205,68 @@ func (s *SharedInformers) Start(runCtx, syncCtx context.Context) error {
 	if syncCtx == nil {
 		syncCtx = runCtx
 	}
+
+	s.mu.Lock()
+	if s.started || s.stopped {
+		s.mu.Unlock()
+		return fmt.Errorf("shared multi-tenant informers already started or stopped")
+	}
 	if err := runCtx.Err(); err != nil {
+		s.mu.Unlock()
 		return fmt.Errorf("waiting for shared multi-tenant informer caches to sync: %w", err)
 	}
 	if err := syncCtx.Err(); err != nil {
+		s.mu.Unlock()
 		return fmt.Errorf("waiting for shared multi-tenant informer caches to sync: %w", err)
 	}
 	waitCtx, waitCancel := context.WithCancel(syncCtx)
-	defer waitCancel()
-	defer context.AfterFunc(runCtx, waitCancel)()
+	s.started = true
+	s.cancelSync = waitCancel
+	s.unregister = context.AfterFunc(runCtx, func() {
+		s.mu.Lock()
+		s.stopLocked()
+		s.mu.Unlock()
+	})
+	s.factory.Start(s.stopCh)
+	s.mu.Unlock()
 
-	stopCh := make(chan struct{})
-	var stopOnce sync.Once
-	stopInformers := func() { stopOnce.Do(func() { close(stopCh) }) }
-	unregister := context.AfterFunc(runCtx, stopInformers)
+	defer func() {
+		s.mu.Lock()
+		s.cancelSync = nil
+		s.mu.Unlock()
+		waitCancel()
+	}()
 
-	s.factory.Start(stopCh)
 	if !cache.WaitForCacheSync(waitCtx.Done(), s.pvcInformer.HasSynced, s.pvInformer.HasSynced, s.storageClassInformer.HasSynced, s.namespaceInformer.HasSynced) {
-		unregister()
-		stopInformers()
-		s.factory.Shutdown()
+		unsynced := s.unsyncedInformers()
+		s.Shutdown()
 		cause := waitCtx.Err()
 		if runCtx.Err() != nil {
 			cause = runCtx.Err()
+		}
+		if len(unsynced) > 0 {
+			return fmt.Errorf("waiting for shared multi-tenant informer caches to sync (unsynced: %s): %w", strings.Join(unsynced, ", "), cause)
 		}
 		return fmt.Errorf("waiting for shared multi-tenant informer caches to sync: %w", cause)
 	}
 	return nil
 }
 
+// Shutdown stops all shared informers and waits for their goroutines to exit.
+func (s *SharedInformers) Shutdown() {
+	s.mu.Lock()
+	s.stopLocked()
+	started := s.started
+	s.mu.Unlock()
+	if started {
+		s.shutdownOnce.Do(s.factory.Shutdown)
+	}
+}
+
 func (s *SharedInformers) HasSynced() bool {
+	if s.isStopped() {
+		return false
+	}
 	return s.pvcInformer.HasSynced() && s.pvInformer.HasSynced() && s.storageClassInformer.HasSynced() && s.namespaceInformer.HasSynced()
 }
 
@@ -189,15 +276,31 @@ func (s *SharedInformers) StorageClassLister() storagev1listers.StorageClassList
 	return s.storageClassLister
 }
 
+// GetNamespaceLive fetches a Namespace directly from the API server (unstripped,
+// unlike NamespaceLister which strips managed fields and non-essential annotations).
 func (s *SharedInformers) GetNamespaceLive(ctx context.Context, name string) (*corev1.Namespace, error) {
+	if name == "" {
+		return nil, fmt.Errorf("namespace name must not be empty")
+	}
 	return s.kubeClient.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
 }
 
+// GetPVCLive fetches a PVC directly from the API server (unstripped, unlike
+// PVCLister which strips managed fields and non-essential annotations).
 func (s *SharedInformers) GetPVCLive(ctx context.Context, namespace, name string) (*corev1.PersistentVolumeClaim, error) {
+	if namespace == "" || name == "" {
+		return nil, fmt.Errorf("PVC namespace and name must not be empty")
+	}
 	return s.kubeClient.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
 }
 
+// GetStorageClassLive fetches a StorageClass directly from the API server
+// (unstripped, unlike StorageClassLister which strips managed fields and
+// non-essential annotations).
 func (s *SharedInformers) GetStorageClassLive(ctx context.Context, name string) (*storagev1.StorageClass, error) {
+	if name == "" {
+		return nil, fmt.Errorf("storageClass name must not be empty")
+	}
 	return s.kubeClient.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
 }
 
@@ -242,7 +345,18 @@ func (s *SharedInformers) getPVsByVolumeHandle(volumeHandle string) ([]*corev1.P
 	return pvs, nil
 }
 
+// GetPVByVolumeHandle returns the cached Filestore PersistentVolume matching
+// volumeHandle. The returned object comes directly from the shared informer
+// cache and must be DeepCopy'd before mutation.
+//
+// Returns ErrInformerNotSynced if the PV informer is unsynced or shut down,
+// apierrors.IsNotFound if no matching Filestore PV exists, or
+// ErrAmbiguousVolumeHandle if multiple PVs share the handle with conflicting
+// tenancy.gke.io/* labels.
 func (s *SharedInformers) GetPVByVolumeHandle(volumeHandle string) (*corev1.PersistentVolume, error) {
+	if s.isStopped() || !s.pvInformer.HasSynced() {
+		return nil, ErrInformerNotSynced
+	}
 	pvs, err := s.getPVsByVolumeHandle(volumeHandle)
 	if err != nil {
 		return nil, err
