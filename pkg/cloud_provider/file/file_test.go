@@ -1083,7 +1083,7 @@ func TestCreateVolumePoolVolume(t *testing.T) {
 				// when no quota is sent, so the body is the same as before
 				// quotas were sent.
 				if tc.quotaMib == 0 {
-					if want := `{"description":"Provisioned by GCP Filestore CSI driver"}`; string(raw) != want {
+					if want := `{"description":"Provisioned by GCP Filestore CSI driver"}`; strings.TrimSpace(string(raw)) != want {
 						t.Errorf("request body = %s, want %s", raw, want)
 					}
 				} else if keys := slices.Sorted(maps.Keys(body)); !slices.Equal(keys, []string{"description", "quotaMib"}) {
@@ -1115,7 +1115,6 @@ func TestCreateVolumePoolVolume(t *testing.T) {
 
 			manager := &gcfsServiceManager{
 				fileService: fileService,
-				httpClient:  server.Client(),
 			}
 
 			callCtx := ctx
@@ -1194,6 +1193,11 @@ func TestDeleteVolumePoolVolume(t *testing.T) {
 		{
 			testName:     "successful release",
 			responseCode: http.StatusOK,
+			responseBody: "{}",
+		},
+		{
+			testName:     "successful release with 204",
+			responseCode: http.StatusNoContent,
 		},
 		{
 			testName:     "api error response",
@@ -1236,7 +1240,6 @@ func TestDeleteVolumePoolVolume(t *testing.T) {
 
 			manager := &gcfsServiceManager{
 				fileService: fileService,
-				httpClient:  server.Client(),
 			}
 
 			err = manager.DeleteVolumePoolVolume(ctx, name)
@@ -1589,7 +1592,6 @@ func TestVolumePoolVolumeHTTPErrors(t *testing.T) {
 			fileService.BasePath = server.URL + "/"
 			manager := &gcfsServiceManager{
 				fileService: fileService,
-				httpClient:  server.Client(),
 			}
 
 			calls := map[string]func() error{
@@ -1828,7 +1830,6 @@ func TestGetVolumePoolVolume(t *testing.T) {
 			fileService.BasePath = server.URL + "/"
 			manager := &gcfsServiceManager{
 				fileService: fileService,
-				httpClient:  server.Client(),
 			}
 
 			got, err := manager.GetVolumePoolVolume(ctx, name)
@@ -1866,13 +1867,13 @@ func TestVolumePoolRequestEscaping(t *testing.T) {
 		t.Fatalf("failed to create service client: %v", err)
 	}
 	fileService.BasePath = server.URL + "/"
-	manager := &gcfsServiceManager{fileService: fileService, httpClient: server.Client()}
+	manager := &gcfsServiceManager{fileService: fileService}
 
 	if _, err := manager.GetVolumePoolVolume(ctx, parentPool+"/volumes/?x#y"); !IsHTTPNotFoundErr(err) {
 		t.Fatalf("GetVolumePoolVolume error = %v, want HTTP 404", err)
 	}
-	if want := "/v1beta1/" + parentPool + "/volumes/%3Fx%23y"; gotPath != want || gotRawQuery != "" {
-		t.Errorf("GET path %q query %q, want %q and no query", gotPath, gotRawQuery, want)
+	if wantPath, wantQuery := "/v1beta1/"+parentPool+"/volumes/%3Fx%23y", "alt=json&prettyPrint=false"; gotPath != wantPath || gotRawQuery != wantQuery {
+		t.Errorf("GET path %q query %q, want %q and %q", gotPath, gotRawQuery, wantPath, wantQuery)
 	}
 	if _, err := manager.CreateVolumePoolVolume(ctx, parentPool, "a&b=c", 0); err == nil {
 		t.Fatal("CreateVolumePoolVolume succeeded, want an error")
@@ -1883,15 +1884,15 @@ func TestVolumePoolRequestEscaping(t *testing.T) {
 	if _, err := manager.CreateVolumePoolVolume(ctx, parentPool+"?z", "vol-1", 0); err == nil {
 		t.Fatal("CreateVolumePoolVolume succeeded, want an error")
 	}
-	if want := "/v1beta1/" + parentPool + "%3Fz/volumes"; gotPath != want || gotRawQuery != "volumeId=vol-1" {
-		t.Errorf("POST path %q query %q, want %q and only volumeId", gotPath, gotRawQuery, want)
+	if wantPath, wantQuery := "/v1beta1/"+parentPool+"%3Fz/volumes", "alt=json&prettyPrint=false&volumeId=vol-1"; gotPath != wantPath || gotRawQuery != wantQuery {
+		t.Errorf("POST path %q query %q, want %q and %q", gotPath, gotRawQuery, wantPath, wantQuery)
 	}
 	// DeleteVolumePoolVolume returns HTTP 404 as an error.
 	if err := manager.DeleteVolumePoolVolume(ctx, parentPool+"/volumes/?x#y"); !IsHTTPNotFoundErr(err) {
 		t.Fatalf("DeleteVolumePoolVolume error = %v, want HTTP 404", err)
 	}
-	if want := "/v1beta1/" + parentPool + "/volumes/%3Fx%23y"; gotPath != want || gotRawQuery != "" {
-		t.Errorf("DELETE path %q query %q, want %q and no query", gotPath, gotRawQuery, want)
+	if wantPath, wantQuery := "/v1beta1/"+parentPool+"/volumes/%3Fx%23y", "alt=json&prettyPrint=false"; gotPath != wantPath || gotRawQuery != wantQuery {
+		t.Errorf("DELETE path %q query %q, want %q and %q", gotPath, gotRawQuery, wantPath, wantQuery)
 	}
 }
 
@@ -1909,7 +1910,7 @@ func TestVolumePoolUnexpectedSuccessStatus(t *testing.T) {
 			t.Fatalf("failed to create service client: %v", err)
 		}
 		fileService.BasePath = server.URL + "/"
-		manager := &gcfsServiceManager{fileService: fileService, httpClient: server.Client()}
+		manager := &gcfsServiceManager{fileService: fileService}
 		if vol, err := manager.GetVolumePoolVolume(ctx, name); err == nil || vol != nil {
 			t.Errorf("GetVolumePoolVolume with HTTP %d = %v, %v; want nil and an error", code, vol, err)
 		}
