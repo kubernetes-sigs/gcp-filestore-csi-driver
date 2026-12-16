@@ -5,6 +5,12 @@ resources:
 patches:
 - path: controller_patch.yaml
 - path: node_patch.yaml
+- path: rbac_patch.yaml
+  target:
+    group: rbac.authorization.k8s.io
+    version: v1
+    kind: ClusterRole
+    name: gcp-filestore-csi-provisioner-role
 namespace: gcp-filestore-csi-driver
 
 images:

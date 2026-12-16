@@ -4,6 +4,15 @@ metadata:
   name: gcp-filestore-csi-controller
   namespace: gcp-filestore-csi-driver
 spec:
+  # Publishing VolumePool volumes serializes IP ACL read-modify-write changes
+  # in-process, so disable surge pods during rollouts (note RollingUpdate does
+  # not wait for terminating pods to exit; Recreate breaks kubectl apply on
+  # existing Deployments because kustomize drops rollingUpdate: null).
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   template:
     spec:
       hostNetwork: false

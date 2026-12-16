@@ -332,6 +332,38 @@ func TestDriverControllerServerOverride(t *testing.T) {
 	}
 }
 
+func TestDriverControllerServerOverrideSkipsVolumePoolPublishCapabilities(t *testing.T) {
+	stub := &stubControllerServer{}
+	d, err := NewGCFSDriver(&GCFSDriverConfig{
+		Name:             "test-driver",
+		Version:          "test-version",
+		RunController:    true,
+		ControllerServer: stub,
+		FeatureOptions: &GCFSDriverFeatureOptions{
+			FeatureVolumePools: &FeatureVolumePools{Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGCFSDriver with ControllerServer override and FeatureVolumePools failed: %v", err)
+	}
+	if d.cs != stub {
+		t.Fatalf("driver.cs = %T; want stubControllerServer", d.cs)
+	}
+	for _, unexpected := range []csi.ControllerServiceCapability_RPC_Type{
+		csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME,
+		csi.ControllerServiceCapability_RPC_PUBLISH_READONLY,
+	} {
+		if err := d.ValidateControllerServiceRequest(unexpected); err == nil {
+			t.Errorf("ValidateControllerServiceRequest(%v) = nil; want error when custom ControllerServer overrides default", unexpected)
+		}
+		for _, cap := range d.cscap {
+			if cap.GetRpc().GetType() == unexpected {
+				t.Errorf("driver.cscap unexpectedly contains %v", unexpected)
+			}
+		}
+	}
+}
+
 func TestDriverRunShutdownHookWiring(t *testing.T) {
 	stub := &runnableStubControllerServer{
 		started: make(chan struct{}),
