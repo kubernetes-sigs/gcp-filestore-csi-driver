@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/google/go-cmp/cmp"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -36,6 +37,7 @@ import (
 
 const (
 	baseControllerFile   = "../../base/controller/controller.yaml"
+	baseNodeFile         = "../../base/node_linux/node.yaml"
 	baseSetupClusterFile = "../../base/controller/setup_cluster.yaml"
 	baseCSIDriverFile    = "../../base/controller/csi_driver.yaml"
 	controllerName       = "gcp-filestore-csi-controller"
@@ -225,6 +227,67 @@ func TestCSIDriverAttachRequiredFalse(t *testing.T) {
 	})
 }
 
+// TestVolumePoolOverlaysLeaveWarmOff checks that neither base controller/node
+// manifests nor any overlay YAML (including multi-line inline patch strings)
+// mentions --feature-volume-pool-warm (not even =false, which fails startup on
+// older pinned images).
+func TestVolumePoolOverlaysLeaveWarmOff(t *testing.T) {
+	for _, f := range append([]string{baseControllerFile, baseNodeFile}, mustGlob(t, "../*/*.yaml")...) {
+		if slices.ContainsFunc(findStrings(decodeYAMLFile(t, f), "feature-volume-pool-warm"), func(arg string) bool {
+			return stringMentionsFlag(arg, "feature-volume-pool-warm")
+		}) {
+			t.Errorf("%s mentions --feature-volume-pool-warm, which breaks overlays pinned to images predating the flag", f)
+		}
+	}
+	t.Run("static_guard_catches_multiline_and_inline_patches", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			yaml string
+			want bool
+		}{
+			{
+				name: "multiline YAML inline patch",
+				yaml: "kind: Kustomization\npatches:\n- patch: |-\n    apiVersion: apps/v1\n    kind: Deployment\n    spec:\n      template:\n        spec:\n          containers:\n          - name: gcp-filestore-driver\n            args:\n            - --feature-volume-pool-warm=true\n",
+				want: true,
+			},
+			{
+				name: "inline YAML flow array with quotes",
+				yaml: "kind: Kustomization\npatches:\n- patch: |-\n    args: [\"--feature-volume-pool-warm=false\", \"--v=5\"]\n",
+				want: true,
+			},
+			{
+				name: "compact JSON6902 inline patch",
+				yaml: "kind: Kustomization\npatches:\n- patch: '[{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--feature-volume-pool-warm=true\"}]'\n",
+				want: true,
+			},
+			{
+				name: "single-dash flag in inline patch",
+				yaml: "kind: Kustomization\npatches:\n- patch: 'args: [-feature-volume-pool-warm]'\n",
+				want: true,
+			},
+			{
+				name: "plain prose without leading dash",
+				yaml: "note: enable feature-volume-pool-warm only after upgrading nodes\n",
+				want: false,
+			},
+			{
+				name: "different flag name prefix",
+				yaml: "args: ['--feature-volume-pool-warm-extra=true']\n",
+				want: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := slices.ContainsFunc(findStrings(decodeYAML(t, tc.name, []byte(tc.yaml)), "feature-volume-pool-warm"), func(arg string) bool {
+					return stringMentionsFlag(arg, "feature-volume-pool-warm")
+				})
+				if got != tc.want {
+					t.Errorf("stringMentionsFlag(%s) = %v, want %v", tc.name, got, tc.want)
+				}
+			})
+		}
+	})
+}
+
 func runKustomizeBuildChecks(t *testing.T) {
 	t.Helper()
 	bin, err := exec.LookPath("kustomize")
@@ -265,8 +328,18 @@ func runKustomizeBuildChecks(t *testing.T) {
 	}
 
 	baseRules := readBaseProvisionerRoleRules(t)
+	checkNoWarmFlag := func(t *testing.T, overlay string, docs []any) {
+		t.Helper()
+		if slices.ContainsFunc(findStrings(docs, "feature-volume-pool-warm"), func(arg string) bool {
+			return stringMentionsFlag(arg, "feature-volume-pool-warm")
+		}) {
+			t.Errorf("%s rendered manifests mention --feature-volume-pool-warm", overlay)
+		}
+	}
+
 	t.Run("stable-master_omits_volumeattachments", func(t *testing.T) {
 		docs := render(t, "stable-master")
+		checkNoWarmFlag(t, "stable-master", docs)
 		rules := getList(t, findDoc(t, docs, "ClusterRole", provisionerRoleName), "rules")
 		if diff := cmp.Diff(baseRules, rules); diff != "" {
 			t.Errorf("stable-master ClusterRole rules mismatch (-base +rendered):\n%s", diff)
@@ -279,6 +352,7 @@ func runKustomizeBuildChecks(t *testing.T) {
 	for _, overlay := range []string{"volumepool", "substrate"} {
 		t.Run(overlay, func(t *testing.T) {
 			docs := render(t, overlay)
+			checkNoWarmFlag(t, overlay, docs)
 			deploy := findDoc(t, docs, "Deployment", controllerName)
 			if got := get(t, deploy, "spec", "replicas"); got != float64(1) {
 				t.Errorf("%s Deployment replicas = %v, want 1", overlay, got)
@@ -508,6 +582,28 @@ func isVolumePoolsFlag(arg string) bool {
 	val, ok := strings.CutPrefix(flag, "feature-volume-pools=")
 	b, err := strconv.ParseBool(val)
 	return ok && err == nil && b
+}
+
+func mentionsFlag(arg, name string) bool {
+	if !strings.HasPrefix(arg, "-") {
+		return false
+	}
+	flag := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+	return flag == name || strings.HasPrefix(flag, name+"=")
+}
+
+func stringMentionsFlag(s, name string) bool {
+	if mentionsFlag(s, name) {
+		return true
+	}
+	for _, tok := range strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(`[]{},;"'`, r)
+	}) {
+		if mentionsFlag(tok, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func mustGlob(t *testing.T, pattern string) []string {

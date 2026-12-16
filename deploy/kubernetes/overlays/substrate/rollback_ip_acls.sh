@@ -15,8 +15,13 @@
 # limitations under the License.
 
 # Restore read-write IP ACLs on mountable volumes in a Filestore VolumePool
-# when rolling back to a CSI driver version that does not publish volumes to
-# individual nodes. Defaults to dry-run; pass --yes to apply changes.
+# when rolling back to a CSI driver version without ControllerPublishVolume.
+#
+# If --feature-volume-pool-warm was ever enabled on a cluster, rolling back
+# either the controller or the node plugin past this release is unsupported.
+# This script scans all targeted volumes first and aborts (exit 2, 0 PATCHes)
+# in both dry-run and --yes modes if any targeted volume is WARM or COLD.
+# Defaults to dry-run; pass --yes to apply changes.
 
 set -euo pipefail
 
@@ -30,8 +35,14 @@ Restores read-write IP ACLs on mountable volumes (HOT or unspecified state with
 a mount point) when rolling back to a driver without ControllerPublishVolume.
 Defaults to dry-run; pass --yes to send PATCH requests.
 
-WARNING: Without --volumes, this overwrites IP ACLs on EVERY mountable volume
-in the VolumePool (including volumes owned by other clusters sharing the pool).
+UNSUPPORTED FOR WARM/COLD CLUSTERS: If --feature-volume-pool-warm was ever
+enabled on a cluster, rolling back either the controller or the node plugin
+past this release is unsupported. Before sending any PATCH, this script scans
+all targeted volumes and exits 2 (zero PATCHes) if any volume is WARM or COLD.
+
+WARNING: Without --volumes, this scans and overwrites IP ACLs on EVERY
+mountable volume in the VolumePool (including volumes owned by other clusters
+sharing the pool). Use --volumes to target specific HOT volumes in a shared pool.
 
 Required Options:
   -p, --project <PROJECT_ID>     GCP project ID hosting the VolumePool.
@@ -295,25 +306,7 @@ api_curl() {
   printf '%s' "${body}"
 }
 
-patch_volume() {
-  local vol="$1"
-  if [[ ! "${vol}" =~ ${VOL_PATTERN} ]]; then
-    echo "Error: refusing unexpected volume resource name from API: ${vol}" >&2
-    FAILED=1
-    return 0
-  fi
-  if [[ "${APPLY}" != "true" ]]; then
-    echo "[DRY-RUN] Would restore the IP ACLs of ${vol} with ${BODY}"
-    return 0
-  fi
-  if api_curl -X PATCH -H "Content-Type: application/json" -d "${BODY}" -- "${API}/${vol}?updateMask=ipAcls" >/dev/null; then
-    echo "Restored the IP ACLs of ${vol}"
-  else
-    echo "FAILED to restore the IP ACLs of ${vol}" >&2
-    FAILED=1
-  fi
-}
-
+WARM_COLD_VOLS=()
 TARGET_VOLS=()
 SKIPPED_VOLS=()
 INVALID_VOLS=()
@@ -321,7 +314,9 @@ INVALID_VOLS=()
 classify_volume_record() {
   local vol_state="$1" has_mp="$2" vol_name="$3" fallback_name="${4:-}"
   local display="${vol_name:-${fallback_name}}"
-  if [[ ("${vol_state}" == "HOT" || "${vol_state}" == "STATE_UNSPECIFIED") && "${has_mp}" == "true" ]]; then
+  if [[ "${vol_state}" == "WARM" || "${vol_state}" == "COLD" ]]; then
+    WARM_COLD_VOLS+=("${display} (${vol_state})")
+  elif [[ ("${vol_state}" == "HOT" || "${vol_state}" == "STATE_UNSPECIFIED") && "${has_mp}" == "true" ]]; then
     if [[ ! "${vol_name}" =~ ${VOL_PATTERN} ]]; then
       INVALID_VOLS+=("${vol_name}")
       return 0
@@ -385,6 +380,16 @@ else
   done
 fi
 
+# Preflight: abort before any PATCH if any targeted volume is WARM or COLD.
+if [[ "${#WARM_COLD_VOLS[@]}" -gt 0 ]]; then
+  echo "Error: found ${#WARM_COLD_VOLS[@]} WARM/COLD volume(s); rolling back either the controller or the node plugin past this release is unsupported if --feature-volume-pool-warm was ever enabled:" >&2
+  for v in "${WARM_COLD_VOLS[@]}"; do
+    echo "  - ${v}" >&2
+  done
+  echo "Zero volumes were patched. If multiple clusters share this VolumePool and only other clusters have WARM/COLD volumes, re-run with --volumes <vol1,vol2,...> to target only this cluster's HOT volumes." >&2
+  exit 2
+fi
+
 if [[ "${#INVALID_VOLS[@]}" -gt 0 ]]; then
   for bad_vol in "${INVALID_VOLS[@]}"; do
     echo "Error: refusing unexpected volume resource name from API: ${bad_vol}" >&2
@@ -392,7 +397,7 @@ if [[ "${#INVALID_VOLS[@]}" -gt 0 ]]; then
   exit 1
 fi
 
-# Phase 2: Warn on non-mountable volumes and preview/patch mountable volumes.
+# Phase 2: Warn on non-mountable transitional volumes and preview/patch HOT volumes.
 if [[ "${#SKIPPED_VOLS[@]}" -gt 0 ]]; then
   for skipped in "${SKIPPED_VOLS[@]}"; do
     echo "Warning: skipping non-mountable volume ${skipped}" >&2
@@ -403,11 +408,25 @@ FAILED=0
 IDX=0
 if [[ "${#TARGET_VOLS[@]}" -gt 0 ]]; then
   for vol in "${TARGET_VOLS[@]}"; do
-    if [[ "${APPLY}" == "true" ]] && (( IDX % 100 == 0 )); then
+    if [[ ! "${vol}" =~ ${VOL_PATTERN} ]]; then
+      echo "Error: refusing unexpected volume resource name from API: ${vol}" >&2
+      FAILED=1
+      continue
+    fi
+    if [[ "${APPLY}" != "true" ]]; then
+      echo "[DRY-RUN] Would restore the IP ACLs of ${vol} with ${BODY}"
+      continue
+    fi
+    if (( IDX % 100 == 0 )); then
       refresh_token
     fi
     IDX=$((IDX + 1))
-    patch_volume "${vol}"
+    if api_curl -X PATCH -H "Content-Type: application/json" -d "${BODY}" -- "${API}/${vol}?updateMask=ipAcls" >/dev/null; then
+      echo "Restored the IP ACLs of ${vol}"
+    else
+      echo "FAILED to restore the IP ACLs of ${vol}" >&2
+      FAILED=1
+    fi
   done
 fi
 
