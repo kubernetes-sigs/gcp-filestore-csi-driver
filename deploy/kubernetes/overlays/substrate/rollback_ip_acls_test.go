@@ -18,6 +18,7 @@ package substrate
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,10 +31,12 @@ const rollbackScriptFile = "rollback_ip_acls.sh"
 
 // TestRollbackIpAclsScript validates rollback_ip_acls.sh syntax (bash and zsh
 // if present), strict CLI argument/range/volume/endpoint validation with
-// expected error messages, default dry-run + --yes apply, --volumes direct GETs
-// (0 LISTs), paginated LIST, failed PATCH handling, unexpected resource name
-// rejection, cyclic pagination detection, malformed token rejection, and
-// passing the auth token only via curl stdin (-K -) with -g and --.
+// expected stderr assertions, default dry-run + --yes apply, two-phase
+// WARM/COLD preflight aborting with exit 2 and 0 PATCHes in both dry-run and
+// --yes modes, --volumes direct GETs (0 LISTs) scoping around WARM/COLD
+// volumes in a shared pool, paginated LIST, failed PATCH handling, unexpected
+// resource name rejection, cyclic pagination detection, malformed token
+// rejection, and passing the auth token only via curl stdin (-K -).
 func TestRollbackIpAclsScript(t *testing.T) {
 	info, err := os.Stat(rollbackScriptFile)
 	if err != nil {
@@ -64,7 +67,7 @@ func TestRollbackIpAclsScript(t *testing.T) {
 		if err != nil {
 			t.Fatalf("--help failed: %v\n%s", err, out)
 		}
-		for _, want := range []string{"--ranges", "--volumes", "--yes", "--dry-run"} {
+		for _, want := range []string{"--ranges", "--volumes", "--yes", "--dry-run", "--feature-volume-pool-warm"} {
 			if !strings.Contains(string(out), want) {
 				t.Errorf("--help output missing %q:\n%s", want, out)
 			}
@@ -85,6 +88,7 @@ func TestRollbackIpAclsScript(t *testing.T) {
 			{name: "missing pool", args: []string{"--project", "p1", "--location", "us-central1", "--ranges", "10.0.0.0/8"}, wantErr: "--project, --location, --pool, and --ranges are required"},
 			{name: "missing ranges", args: []string{"--project", "p1", "--location", "us-central1", "--pool", "pool1"}, wantErr: "--project, --location, --pool, and --ranges are required"},
 			{name: "yes and dry-run together", args: baseArgs("--yes", "--dry-run"), wantErr: "--yes and --dry-run cannot be used together"},
+			{name: "removed fail-on-skipped option", args: baseArgs("--fail-on-skipped"), wantErr: "Unknown option: --fail-on-skipped"},
 			{name: "unknown option", args: baseArgs("--bogus"), wantErr: "Unknown option: --bogus"},
 			{name: "slash in project", args: []string{"--project", "p1/bad", "--location", "us-central1", "--pool", "pool1", "--ranges", "10.0.0.0/8"}, wantErr: "invalid project: p1/bad"},
 			{name: "dotdot in project", args: []string{"--project", "..", "--location", "us-central1", "--pool", "pool1", "--ranges", "10.0.0.0/8"}, wantErr: "invalid project: .."},
@@ -219,10 +223,10 @@ elif [[ "$*" == *"pageToken=page-2"* ]]; then
     printf '{"error":{"code":500,"message":"internal backend error","status":"INTERNAL"}}\n500'
     exit 0
   fi
-  cat "${STUB_DIR}/page2.json"
+  cat "${STUB_DIR}/${STUB_PAGE2_FILE:-page2.json}"
   printf '\n200'
 else
-  cat "${STUB_DIR}/page1.json"
+  cat "${STUB_DIR}/${STUB_PAGE1_FILE:-page1.json}"
   printf '\n200'
 fi
 `
@@ -231,8 +235,7 @@ fi
 	page1 := `{
   "volumes": [
     {"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-hot-1", "state": "HOT", "mountPoint": {"ipAddress": "10.0.0.1", "mountName": "vol_hot_1"}},
-    {"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-cold", "state": "COLD", "mountPoint": {"ipAddress": "10.0.0.2", "mountName": "vol_cold"}},
-    {"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-warm", "state": "WARM"},
+    {"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-creating", "state": "CREATING"},
     {"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-no-mp", "state": "HOT"},
     {"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-no-mountname", "state": "HOT", "mountPoint": {"ipAddress": "10.0.0.5"}}
   ],
@@ -242,6 +245,16 @@ fi
   "volumes": [
     {"name": "projects/123456789/locations/us-central1/volumePools/pool1/volumes/vol-unspec-2", "state": "STATE_UNSPECIFIED", "mountPoint": {"ipAddress": "10.0.0.3", "mountName": "vol_unspec_2"}},
     {"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-null-3", "mountPoint": {"ipAddress": "10.0.0.4", "mountName": "vol_null_3"}}
+  ]
+}`
+	page2WithWarm := `{
+  "volumes": [
+    {"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-warm-p2", "state": "WARM"}
+  ]
+}`
+	page2WithCold := `{
+  "volumes": [
+    {"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-cold-p2", "state": "COLD", "mountPoint": {"ipAddress": "10.0.0.9", "mountName": "vol_cold"}}
   ]
 }`
 
@@ -258,9 +271,13 @@ fi
 		for name, content := range map[string]string{
 			"page1.json":            page1,
 			"page2.json":            page2,
+			"page2_warm.json":       page2WithWarm,
+			"page2_cold.json":       page2WithCold,
 			"vol_vol-hot-1.json":    `{"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-hot-1", "state": "HOT", "mountPoint": {"ipAddress": "10.0.0.1", "mountName": "vol_hot_1"}}`,
 			"vol_vol-unspec-2.json": `{"name": "projects/123456789/locations/us-central1/volumePools/pool1/volumes/vol-unspec-2", "state": "STATE_UNSPECIFIED", "mountPoint": {"ipAddress": "10.0.0.3", "mountName": "vol_unspec_2"}}`,
 			"vol_vol-no-mp.json":    `{"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-no-mp", "state": "HOT"}`,
+			"vol_vol-warm.json":     `{"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-warm", "state": "WARM"}`,
+			"vol_vol-cold.json":     `{"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-cold", "state": "COLD"}`,
 		} {
 			if err := os.WriteFile(filepath.Join(stubDir, name), []byte(content), 0644); err != nil {
 				t.Fatalf("write %s: %v", name, err)
@@ -269,7 +286,7 @@ fi
 		return binDir, stubDir
 	}
 
-	runScriptStreams := func(t *testing.T, binDir, stubDir string, extraEnv, args []string) (stdout, stderr string, err error) {
+	runScriptStreams := func(t *testing.T, binDir, stubDir string, extraEnv, args []string) (stdout, stderr string, exitCode int, err error) {
 		t.Helper()
 		cmd := exec.Command("bash", append([]string{rollbackScriptFile}, args...)...)
 		env := append(os.Environ(),
@@ -282,13 +299,20 @@ fi
 		cmd.Stdout = &outBuf
 		cmd.Stderr = &errBuf
 		err = cmd.Run()
-		return outBuf.String(), errBuf.String(), err
+		if err == nil {
+			return outBuf.String(), errBuf.String(), 0, nil
+		}
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return outBuf.String(), errBuf.String(), ee.ExitCode(), err
+		}
+		return outBuf.String(), errBuf.String(), -1, err
 	}
 
-	runScript := func(t *testing.T, binDir, stubDir string, extraEnv, args []string) (string, error) {
+	runScript := func(t *testing.T, binDir, stubDir string, extraEnv, args []string) (string, int, error) {
 		t.Helper()
-		stdout, stderr, err := runScriptStreams(t, binDir, stubDir, extraEnv, args)
-		return stdout + stderr, err
+		stdout, stderr, code, err := runScriptStreams(t, binDir, stubDir, extraEnv, args)
+		return stdout + stderr, code, err
 	}
 
 	t.Run("static_bash32_empty_array_guards", func(t *testing.T) {
@@ -297,7 +321,7 @@ fi
 			t.Fatalf("read %s: %v", rollbackScriptFile, err)
 		}
 		lines := strings.Split(string(data), "\n")
-		for _, arr := range []string{"TARGET_VOLS", "SKIPPED_VOLS", "INVALID_VOLS", "PARSED_VOLUMES"} {
+		for _, arr := range []string{"WARM_COLD_VOLS", "TARGET_VOLS", "SKIPPED_VOLS", "INVALID_VOLS", "PARSED_VOLUMES"} {
 			needle := `"${` + arr + `[@]}"`
 			guard := `"${#` + arr + `[@]}" -gt 0`
 			var ifStack []bool
@@ -358,18 +382,217 @@ fi
 		}
 	})
 
+	t.Run("preflight_aborts_exit_2_with_zero_patches_on_warm_or_cold_on_page_2", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			page2File string
+			wantVol   string
+			wantState string
+		}{
+			{name: "warm_on_page_2", page2File: "page2_warm.json", wantVol: "vol-warm-p2", wantState: "WARM"},
+			{name: "cold_on_page_2", page2File: "page2_cold.json", wantVol: "vol-cold-p2", wantState: "COLD"},
+		} {
+			for _, applyMode := range []struct {
+				name string
+				args []string
+			}{
+				{name: "dry_run", args: nil},
+				{name: "yes", args: []string{"--yes"}},
+			} {
+				t.Run(tc.name+"/"+applyMode.name, func(t *testing.T) {
+					binDir, stubDir := setupStubs(t)
+					args := append([]string{
+						"--project", "p1",
+						"--location", "us-central1",
+						"--pool", "pool1",
+						"--ranges", "10.128.0.0/20",
+					}, applyMode.args...)
+					out, code, err := runScript(t, binDir, stubDir, []string{"STUB_PAGE2_FILE=" + tc.page2File}, args)
+					if err == nil || code != 2 {
+						t.Fatalf("exit code = %d (err=%v), want 2:\n%s", code, err, out)
+					}
+					if !strings.Contains(out, tc.wantVol) || !strings.Contains(out, tc.wantState) {
+						t.Errorf("stderr missing %s (%s):\n%s", tc.wantVol, tc.wantState, out)
+					}
+					if !strings.Contains(out, "--volumes") {
+						t.Errorf("stderr missing --volumes guidance for shared pools:\n%s", out)
+					}
+					if _, statErr := os.Stat(filepath.Join(stubDir, "patch_calls")); !os.IsNotExist(statErr) {
+						data, _ := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
+						t.Errorf("preflight abort unexpectedly sent PATCH calls (page-1 HOT volume must not be patched):\n%s", data)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("healthy_pool_with_zero_skipped_volumes_succeeds_in_dry_run_and_yes", func(t *testing.T) {
+		healthyJSON := `{"volumes": [
+			{"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-hot-1", "state": "HOT", "mountPoint": {"ipAddress": "10.0.0.1", "mountName": "vol_hot_1"}},
+			{"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-hot-2", "state": "HOT", "mountPoint": {"ipAddress": "10.0.0.2", "mountName": "vol_hot_2"}}
+		]}`
+		for _, tc := range []struct {
+			name        string
+			extraArgs   []string
+			wantPatches int
+		}{
+			{name: "dry_run", extraArgs: nil, wantPatches: 0},
+			{name: "yes", extraArgs: []string{"--yes"}, wantPatches: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				binDir, stubDir := setupStubs(t)
+				listFile := filepath.Join(stubDir, "healthy.json")
+				if err := os.WriteFile(listFile, []byte(healthyJSON), 0644); err != nil {
+					t.Fatalf("write healthy.json: %v", err)
+				}
+				args := append([]string{
+					"--project", "p1",
+					"--location", "us-central1",
+					"--pool", "pool1",
+					"--ranges", "10.128.0.0/20",
+				}, tc.extraArgs...)
+				stdout, stderr, code, err := runScriptStreams(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + listFile}, args)
+				if err != nil || code != 0 {
+					t.Fatalf("healthy pool %s failed (code=%d, err=%v)\nstdout:\n%s\nstderr:\n%s", tc.name, code, err, stdout, stderr)
+				}
+				if strings.Contains(stderr, "Warning: skipping") {
+					t.Errorf("healthy pool unexpectedly warned about skipped volumes:\n%s", stderr)
+				}
+				if tc.wantPatches == 0 {
+					if _, statErr := os.Stat(filepath.Join(stubDir, "patch_calls")); !os.IsNotExist(statErr) {
+						data, _ := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
+						t.Errorf("dry-run unexpectedly sent PATCH calls:\n%s", data)
+					}
+					if !strings.Contains(stdout, "Dry-run complete") {
+						t.Errorf("dry-run missing completion line:\n%s", stdout)
+					}
+				} else {
+					patchBytes, err := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
+					if err != nil {
+						t.Fatalf("read patch_calls: %v", err)
+					}
+					patches := strings.Split(strings.TrimSpace(string(patchBytes)), "\n")
+					if len(patches) != tc.wantPatches {
+						t.Errorf("got %d PATCH calls, want %d:\n%s", len(patches), tc.wantPatches, patchBytes)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("volumes_targets_only_hot_volumes_on_pool_with_warm_and_cold", func(t *testing.T) {
+		binDir, stubDir := setupStubs(t)
+		// Pool LIST would return WARM/COLD volumes if called, but --volumes
+		// uses direct GETs and never calls LIST.
+		out, code, err := runScript(t, binDir, stubDir, []string{"STUB_PAGE2_FILE=page2_cold.json"}, []string{
+			"--project", "p1",
+			"--location", "us-central1",
+			"--pool", "pool1",
+			"--ranges", "10.128.0.0/20",
+			"--volumes", "vol-hot-1, vol-unspec-2, vol-hot-1",
+			"--yes",
+		})
+		if err != nil || code != 0 {
+			t.Fatalf("--volumes --yes failed (code=%d, err=%v):\n%s", code, err, out)
+		}
+		if _, statErr := os.Stat(filepath.Join(stubDir, "list_calls")); !os.IsNotExist(statErr) {
+			data, _ := os.ReadFile(filepath.Join(stubDir, "list_calls"))
+			t.Errorf("--volumes unexpectedly issued LIST calls:\n%s", data)
+		}
+		getBytes, err := os.ReadFile(filepath.Join(stubDir, "get_calls"))
+		if err != nil {
+			t.Fatalf("read get_calls: %v", err)
+		}
+		gets := strings.Split(strings.TrimSpace(string(getBytes)), "\n")
+		if len(gets) != 2 {
+			t.Fatalf("got %d GET calls, want 2 (deduplicated):\n%s", len(gets), getBytes)
+		}
+		patchBytes, err := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
+		if err != nil {
+			t.Fatalf("read patch_calls: %v", err)
+		}
+		patches := strings.Split(strings.TrimSpace(string(patchBytes)), "\n")
+		if len(patches) != 2 || !strings.Contains(patches[0], "/volumes/vol-hot-1?") || !strings.Contains(patches[1], "/volumes/vol-unspec-2?") {
+			t.Errorf("PATCH calls mismatch:\n%s", patchBytes)
+		}
+	})
+
+	t.Run("volumes_aborts_exit_2_with_zero_patches_when_targeted_volume_is_warm_or_cold", func(t *testing.T) {
+		for _, target := range []string{"vol-warm", "vol-cold"} {
+			t.Run(target, func(t *testing.T) {
+				binDir, stubDir := setupStubs(t)
+				out, code, err := runScript(t, binDir, stubDir, nil, []string{
+					"--project", "p1",
+					"--location", "us-central1",
+					"--pool", "pool1",
+					"--ranges", "10.128.0.0/20",
+					"--volumes", "vol-hot-1," + target,
+					"--yes",
+				})
+				if err == nil || code != 2 {
+					t.Fatalf("exit code = %d (err=%v), want 2:\n%s", code, err, out)
+				}
+				if !strings.Contains(out, target) {
+					t.Errorf("stderr missing %s:\n%s", target, out)
+				}
+				if _, statErr := os.Stat(filepath.Join(stubDir, "patch_calls")); !os.IsNotExist(statErr) {
+					data, _ := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
+					t.Errorf("unexpected PATCH sent before preflight abort:\n%s", data)
+				}
+			})
+		}
+	})
+
+	t.Run("warm_cold_exit_2_takes_precedence_over_malformed_name_with_zero_patches", func(t *testing.T) {
+		mixedJSON := `{"volumes": [
+			{"name": "projects/other-project/locations/us-central1/volumePools/pool1/volumes/vol-bad", "state": "HOT", "mountPoint": {"ipAddress": "10.0.0.1", "mountName": "vol_bad"}},
+			{"name": "projects/p1/locations/us-central1/volumePools/pool1/volumes/vol-warm", "state": "WARM"}
+		]}`
+		for _, mode := range []struct {
+			name string
+			args []string
+		}{
+			{name: "dry_run", args: nil},
+			{name: "yes", args: []string{"--yes"}},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				binDir, stubDir := setupStubs(t)
+				mixedList := filepath.Join(stubDir, "mixed_warm_bad.json")
+				if err := os.WriteFile(mixedList, []byte(mixedJSON), 0644); err != nil {
+					t.Fatalf("write mixed_warm_bad.json: %v", err)
+				}
+				args := append([]string{
+					"--project", "p1",
+					"--location", "us-central1",
+					"--pool", "pool1",
+					"--ranges", "10.128.0.0/20",
+				}, mode.args...)
+				stdout, stderr, code, err := runScriptStreams(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + mixedList}, args)
+				if err == nil || code != 2 {
+					t.Fatalf("exit code = %d (err=%v), want 2\nstdout:\n%s\nstderr:\n%s", code, err, stdout, stderr)
+				}
+				if !strings.Contains(stderr, "WARM") || !strings.Contains(stderr, "vol-warm") {
+					t.Errorf("stderr missing WARM / vol-warm details:\n%s", stderr)
+				}
+				if _, statErr := os.Stat(filepath.Join(stubDir, "patch_calls")); !os.IsNotExist(statErr) {
+					data, _ := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
+					t.Errorf("mixed WARM+malformed list unexpectedly sent PATCH calls:\n%s", data)
+				}
+			})
+		}
+	})
 	t.Run("default_dry_run_sends_zero_patches_and_prints_hint", func(t *testing.T) {
 		binDir, stubDir := setupStubs(t)
-		out, err := runScript(t, binDir, stubDir, nil, []string{
+		out, code, err := runScript(t, binDir, stubDir, nil, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
 			"--ranges", "10.128.0.0/20",
 		})
-		if err != nil {
-			t.Fatalf("default dry-run failed: %v\n%s", err, out)
+		if err != nil || code != 0 {
+			t.Fatalf("default dry-run failed (code=%d, err=%v):\n%s", code, err, out)
 		}
-		if _, err := os.Stat(filepath.Join(stubDir, "patch_calls")); !os.IsNotExist(err) {
+		if _, statErr := os.Stat(filepath.Join(stubDir, "patch_calls")); !os.IsNotExist(statErr) {
 			data, _ := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
 			t.Errorf("default dry-run unexpectedly sent PATCH calls:\n%s", data)
 		}
@@ -378,14 +601,19 @@ fi
 				t.Errorf("default dry-run output missing %s:\n%s", wantVol, out)
 			}
 		}
+		for _, skipped := range []string{"vol-creating", "vol-no-mp", "vol-no-mountname"} {
+			if !strings.Contains(out, "Warning: skipping non-mountable volume") || !strings.Contains(out, skipped) {
+				t.Errorf("default dry-run output missing skip warning for %s:\n%s", skipped, out)
+			}
+		}
 		if !strings.Contains(out, "Re-run with --yes to apply.") {
 			t.Errorf("default dry-run output missing --yes hint:\n%s", out)
 		}
 	})
 
-	t.Run("explicit_dry_run_sends_zero_patches_and_allows_loopback_http", func(t *testing.T) {
+	t.Run("explicit_dry_run_allows_loopback_http", func(t *testing.T) {
 		binDir, stubDir := setupStubs(t)
-		stdout, stderr, err := runScriptStreams(t, binDir, stubDir, nil, []string{
+		stdout, stderr, code, err := runScriptStreams(t, binDir, stubDir, nil, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -393,14 +621,14 @@ fi
 			"--ranges", "10.128.0.0/20",
 			"--dry-run",
 		})
-		if err != nil {
-			t.Fatalf("--dry-run failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		if err != nil || code != 0 {
+			t.Fatalf("--dry-run failed (code=%d, err=%v)\nstdout:\n%s\nstderr:\n%s", code, err, stdout, stderr)
 		}
-		if _, err := os.Stat(filepath.Join(stubDir, "patch_calls")); !os.IsNotExist(err) {
+		if _, statErr := os.Stat(filepath.Join(stubDir, "patch_calls")); !os.IsNotExist(statErr) {
 			data, _ := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
 			t.Errorf("--dry-run unexpectedly sent PATCH calls:\n%s", data)
 		}
-		for _, skipped := range []string{"vol-cold", "vol-warm", "vol-no-mp", "vol-no-mountname"} {
+		for _, skipped := range []string{"vol-creating", "vol-no-mp", "vol-no-mountname"} {
 			if strings.Contains(stdout, skipped) {
 				t.Errorf("--dry-run stdout unexpectedly included non-mountable volume %s:\n%s", skipped, stdout)
 			}
@@ -415,7 +643,7 @@ fi
 
 	t.Run("yes_applies_paginated_patches", func(t *testing.T) {
 		binDir, stubDir := setupStubs(t)
-		stdout, stderr, err := runScriptStreams(t, binDir, stubDir, nil, []string{
+		stdout, stderr, code, err := runScriptStreams(t, binDir, stubDir, nil, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -424,13 +652,13 @@ fi
 			"--yes",
 		})
 		out := stdout + stderr
-		if err != nil {
-			t.Fatalf("rollback script failed: %v\n%s", err, out)
+		if err != nil || code != 0 {
+			t.Fatalf("rollback script failed (code=%d, err=%v):\n%s", code, err, out)
 		}
 		if strings.Contains(out, "Re-run with --yes") {
 			t.Errorf("--yes output unexpectedly printed dry-run hint:\n%s", out)
 		}
-		for _, skipped := range []string{"vol-cold", "vol-warm", "vol-no-mp", "vol-no-mountname"} {
+		for _, skipped := range []string{"vol-creating", "vol-no-mp", "vol-no-mountname"} {
 			if !strings.Contains(stderr, "Warning: skipping non-mountable volume") || !strings.Contains(stderr, skipped) {
 				t.Errorf("--yes LIST stderr missing skip warning for non-mountable volume %s:\n%s", skipped, stderr)
 			}
@@ -484,47 +712,9 @@ fi
 		}
 	})
 
-	t.Run("volumes_happy_path_uses_direct_gets_and_zero_lists", func(t *testing.T) {
-		binDir, stubDir := setupStubs(t)
-		out, err := runScript(t, binDir, stubDir, nil, []string{
-			"--project", "p1",
-			"--location", "us-central1",
-			"--pool", "pool1",
-			"--ranges", "10.128.0.0/20",
-			"--volumes", "vol-hot-1, vol-unspec-2, vol-hot-1",
-			"--yes",
-		})
-		if err != nil {
-			t.Fatalf("--volumes --yes failed: %v\n%s", err, out)
-		}
-		if _, err := os.Stat(filepath.Join(stubDir, "list_calls")); !os.IsNotExist(err) {
-			data, _ := os.ReadFile(filepath.Join(stubDir, "list_calls"))
-			t.Errorf("--volumes unexpectedly issued LIST calls:\n%s", data)
-		}
-		getBytes, err := os.ReadFile(filepath.Join(stubDir, "get_calls"))
-		if err != nil {
-			t.Fatalf("read get_calls: %v", err)
-		}
-		gets := strings.Split(strings.TrimSpace(string(getBytes)), "\n")
-		if len(gets) != 2 {
-			t.Fatalf("got %d GET calls, want 2 (deduplicated):\n%s", len(gets), getBytes)
-		}
-		patchBytes, err := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
-		if err != nil {
-			t.Fatalf("read patch_calls: %v", err)
-		}
-		patches := strings.Split(strings.TrimSpace(string(patchBytes)), "\n")
-		if len(patches) != 2 {
-			t.Fatalf("got %d PATCH calls, want 2:\n%s", len(patches), patchBytes)
-		}
-		if !strings.Contains(patches[0], "/volumes/vol-hot-1?") || !strings.Contains(patches[1], "/volumes/vol-unspec-2?") {
-			t.Errorf("PATCH order mismatch:\n%s", patchBytes)
-		}
-	})
-
 	t.Run("volumes_404_fails_loudly_with_zero_patches", func(t *testing.T) {
 		binDir, stubDir := setupStubs(t)
-		out, err := runScript(t, binDir, stubDir, nil, []string{
+		out, _, err := runScript(t, binDir, stubDir, nil, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -538,41 +728,15 @@ fi
 		if !strings.Contains(out, "HTTP 404") || !strings.Contains(out, "vol-does-not-exist") {
 			t.Errorf("output missing HTTP 404 error for vol-does-not-exist:\n%s", out)
 		}
-		if _, err := os.Stat(filepath.Join(stubDir, "patch_calls")); !os.IsNotExist(err) {
+		if _, statErr := os.Stat(filepath.Join(stubDir, "patch_calls")); !os.IsNotExist(statErr) {
 			data, _ := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
 			t.Errorf("404 in --volumes unexpectedly patched sibling volume:\n%s", data)
 		}
 	})
 
-	t.Run("volumes_skips_non_mountable_with_warning", func(t *testing.T) {
-		binDir, stubDir := setupStubs(t)
-		out, err := runScript(t, binDir, stubDir, nil, []string{
-			"--project", "p1",
-			"--location", "us-central1",
-			"--pool", "pool1",
-			"--ranges", "10.128.0.0/20",
-			"--volumes", "vol-hot-1,vol-no-mp",
-			"--yes",
-		})
-		if err != nil {
-			t.Fatalf("--volumes with non-mountable failed: %v\n%s", err, out)
-		}
-		if !strings.Contains(out, "skipping non-mountable volume") || !strings.Contains(out, "vol-no-mp") {
-			t.Errorf("output missing warning for vol-no-mp:\n%s", out)
-		}
-		patchBytes, err := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
-		if err != nil {
-			t.Fatalf("read patch_calls: %v", err)
-		}
-		patches := strings.Split(strings.TrimSpace(string(patchBytes)), "\n")
-		if len(patches) != 1 || !strings.Contains(patches[0], "/volumes/vol-hot-1?") {
-			t.Errorf("got patches %v, want only vol-hot-1", patches)
-		}
-	})
-
 	t.Run("failed_patch_exits_nonzero_after_remaining_volumes", func(t *testing.T) {
 		binDir, stubDir := setupStubs(t)
-		out, err := runScript(t, binDir, stubDir, []string{"STUB_FAIL_VOL=vol-hot-1"}, []string{
+		out, _, err := runScript(t, binDir, stubDir, []string{"STUB_FAIL_VOL=vol-hot-1"}, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -595,9 +759,35 @@ fi
 		}
 	})
 
+	t.Run("volumes_skips_non_mountable_with_warning", func(t *testing.T) {
+		binDir, stubDir := setupStubs(t)
+		stdout, stderr, code, err := runScriptStreams(t, binDir, stubDir, nil, []string{
+			"--project", "p1",
+			"--location", "us-central1",
+			"--pool", "pool1",
+			"--ranges", "10.128.0.0/20",
+			"--volumes", "vol-hot-1,vol-no-mp",
+			"--yes",
+		})
+		if err != nil || code != 0 {
+			t.Fatalf("--volumes with mixed mountable/non-mountable failed (code=%d, err=%v)\nstdout:\n%s\nstderr:\n%s", code, err, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "Warning: skipping non-mountable volume") || !strings.Contains(stderr, "vol-no-mp") {
+			t.Errorf("stderr missing warning for vol-no-mp:\n%s", stderr)
+		}
+		patchBytes, err := os.ReadFile(filepath.Join(stubDir, "patch_calls"))
+		if err != nil {
+			t.Fatalf("read patch_calls: %v", err)
+		}
+		patches := strings.Split(strings.TrimSpace(string(patchBytes)), "\n")
+		if len(patches) != 1 || !strings.Contains(patches[0], "/volumes/vol-hot-1?") {
+			t.Errorf("got patches %v, want only vol-hot-1", patches)
+		}
+	})
+
 	t.Run("volumes_only_non_mountable_empty_target_vols_exits_cleanly", func(t *testing.T) {
 		binDir, stubDir := setupStubs(t)
-		stdout, stderr, err := runScriptStreams(t, binDir, stubDir, nil, []string{
+		stdout, stderr, code, err := runScriptStreams(t, binDir, stubDir, nil, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -605,8 +795,8 @@ fi
 			"--volumes", "vol-no-mp",
 			"--yes",
 		})
-		if err != nil {
-			t.Fatalf("--volumes with only non-mountable failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		if err != nil || code != 0 {
+			t.Fatalf("--volumes with only non-mountable failed (code=%d, err=%v)\nstdout:\n%s\nstderr:\n%s", code, err, stdout, stderr)
 		}
 		if !strings.Contains(stderr, "Warning: skipping non-mountable volume") || !strings.Contains(stderr, "vol-no-mp") {
 			t.Errorf("stderr missing warning for vol-no-mp:\n%s", stderr)
@@ -623,7 +813,7 @@ fi
 		if err := os.WriteFile(filepath.Join(stubDir, "vol_vol-bad.json"), []byte(badVol), 0644); err != nil {
 			t.Fatalf("write vol_vol-bad.json: %v", err)
 		}
-		stdout, stderr, err := runScriptStreams(t, binDir, stubDir, nil, []string{
+		stdout, stderr, code, err := runScriptStreams(t, binDir, stubDir, nil, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -631,8 +821,8 @@ fi
 			"--volumes", "vol-hot-1,vol-bad",
 			"--yes",
 		})
-		if err == nil {
-			t.Fatalf("expected non-zero exit for malformed .name on volume 2, got 0\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+		if err == nil || code != 1 {
+			t.Fatalf("expected exit 1 for malformed .name on volume 2, got code=%d err=%v\nstdout:\n%s\nstderr:\n%s", code, err, stdout, stderr)
 		}
 		if !strings.Contains(stderr, "refusing unexpected volume resource name") {
 			t.Errorf("stderr missing refusal message:\n%s", stderr)
@@ -655,15 +845,15 @@ fi
 		if err := os.WriteFile(badList, []byte(badJSON), 0644); err != nil {
 			t.Fatalf("write bad_vol.json: %v", err)
 		}
-		stdout, stderr, err := runScriptStreams(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + badList}, []string{
+		stdout, stderr, code, err := runScriptStreams(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + badList}, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
 			"--ranges", "10.0.0.0/8",
 			"--yes",
 		})
-		if err == nil {
-			t.Fatalf("expected non-zero exit for unexpected volume name, got 0\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+		if err == nil || code != 1 {
+			t.Fatalf("expected exit 1 for unexpected volume name, got code=%d err=%v\nstdout:\n%s\nstderr:\n%s", code, err, stdout, stderr)
 		}
 		for _, bad := range []string{"vol-wrong", "vol-cross-proj", "/volumes/.."} {
 			if !strings.Contains(stderr, "refusing unexpected volume resource name") || !strings.Contains(stderr, bad) {
@@ -686,7 +876,7 @@ fi
 		if err := os.WriteFile(listFile, []byte(listJSON), 0644); err != nil {
 			t.Fatalf("write domain_proj.json: %v", err)
 		}
-		out, err := runScript(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + listFile}, []string{
+		out, _, err := runScript(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + listFile}, []string{
 			"--project", "example.com:p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -713,15 +903,15 @@ fi
 		if err := os.WriteFile(cleanFile, []byte(cleanJSON), 0644); err != nil {
 			t.Fatalf("write domain_proj_clean.json: %v", err)
 		}
-		out2, err2 := runScript(t, binDir2, stubDir2, []string{"STUB_LIST_FILE=" + cleanFile}, []string{
+		out2, code2, err2 := runScript(t, binDir2, stubDir2, []string{"STUB_LIST_FILE=" + cleanFile}, []string{
 			"--project", "example.com:p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
 			"--ranges", "10.0.0.0/8",
 			"--yes",
 		})
-		if err2 != nil {
-			t.Fatalf("clean domain-scoped project failed: %v\n%s", err2, out2)
+		if err2 != nil || code2 != 0 {
+			t.Fatalf("clean domain-scoped project failed (code=%d, err=%v):\n%s", code2, err2, out2)
 		}
 		patchBytes, err := os.ReadFile(filepath.Join(stubDir2, "patch_calls"))
 		if err != nil {
@@ -734,7 +924,7 @@ fi
 
 	t.Run("list_page2_http_error_sends_zero_patches", func(t *testing.T) {
 		binDir, stubDir := setupStubs(t)
-		out, err := runScript(t, binDir, stubDir, []string{"STUB_LIST_PAGE2_HTTP_ERR=1"}, []string{
+		out, _, err := runScript(t, binDir, stubDir, []string{"STUB_LIST_PAGE2_HTTP_ERR=1"}, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -793,7 +983,7 @@ fi
 				if err := os.WriteFile(badList, []byte(tc.jsonBody), 0644); err != nil {
 					t.Fatalf("write %s: %v", badList, err)
 				}
-				out, err := runScript(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + badList}, []string{
+				out, _, err := runScript(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + badList}, []string{
 					"--project", "p1",
 					"--location", "us-central1",
 					"--pool", "pool1",
@@ -823,15 +1013,15 @@ fi
 		if err := os.WriteFile(pipeList, []byte(pipeJSON), 0644); err != nil {
 			t.Fatalf("write pipe.json: %v", err)
 		}
-		stdout, stderr, err := runScriptStreams(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + pipeList}, []string{
+		stdout, stderr, code, err := runScriptStreams(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + pipeList}, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
 			"--ranges", "10.0.0.0/8",
 			"--yes",
 		})
-		if err != nil {
-			t.Fatalf("pipe-containing skipped volume failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		if err != nil || code != 0 {
+			t.Fatalf("pipe-containing skipped volume failed (code=%d, err=%v)\nstdout:\n%s\nstderr:\n%s", code, err, stdout, stderr)
 		}
 		if !strings.Contains(stderr, "vol|pipe (state=CREATING|PENDING)") {
 			t.Errorf("stderr did not preserve pipe characters intact:\n%s", stderr)
@@ -840,7 +1030,7 @@ fi
 
 	t.Run("surfaces_api_error_body_without_leaking_token", func(t *testing.T) {
 		binDir, stubDir := setupStubs(t)
-		out, err := runScript(t, binDir, stubDir, []string{"STUB_HTTP_ERR_VOL=vol-hot-1"}, []string{
+		out, _, err := runScript(t, binDir, stubDir, []string{"STUB_HTTP_ERR_VOL=vol-hot-1"}, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -857,7 +1047,7 @@ fi
 			t.Errorf("output leaked auth token:\n%s", out)
 		}
 
-		outList, errList := runScript(t, binDir, stubDir, []string{"STUB_LIST_HTTP_ERR=1"}, []string{
+		outList, _, errList := runScript(t, binDir, stubDir, []string{"STUB_LIST_HTTP_ERR=1"}, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -876,7 +1066,7 @@ fi
 
 	t.Run("rejects_2_page_cyclic_next_page_token", func(t *testing.T) {
 		binDir, stubDir := setupStubs(t)
-		out, err := runScript(t, binDir, stubDir, []string{"STUB_CYCLE_2PAGE=1"}, []string{
+		out, _, err := runScript(t, binDir, stubDir, []string{"STUB_CYCLE_2PAGE=1"}, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -901,7 +1091,7 @@ fi
 		if err := os.WriteFile(cyclicList, []byte(`{"volumes": [], "nextPageToken": "stuck-token"}`), 0644); err != nil {
 			t.Fatalf("write cyclic.json: %v", err)
 		}
-		out, err := runScript(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + cyclicList}, []string{
+		out, _, err := runScript(t, binDir, stubDir, []string{"STUB_LIST_FILE=" + cyclicList}, []string{
 			"--project", "p1",
 			"--location", "us-central1",
 			"--pool", "pool1",
@@ -927,7 +1117,7 @@ fi
 			{name: "contains space", token: "bad token"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				out, err := runScript(t, binDir, stubDir, []string{"STUB_TOKEN_OVERRIDE=" + tc.token}, []string{
+				out, _, err := runScript(t, binDir, stubDir, []string{"STUB_TOKEN_OVERRIDE=" + tc.token}, []string{
 					"--project", "p1",
 					"--location", "us-central1",
 					"--pool", "pool1",

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
@@ -159,6 +160,10 @@ type controllerServer struct {
 	// and publish can distinguish a deleted node's reused IP from an IP
 	// legitimately published to the new node.
 	published volumePoolPublishedTracker
+	// unfreezeWg is an unexported test seam tracking detached unfreeze
+	// goroutines so unit tests can wait deterministically for them to exit
+	// after RPC calls finish (GCFSDriver.Run has no graceful shutdown drain).
+	unfreezeWg sync.WaitGroup
 }
 
 type controllerServerConfig struct {
