@@ -71,7 +71,7 @@ func NewNodeServiceCapability(cap csi.NodeServiceCapability_RPC_Type) *csi.NodeS
 }
 
 func logGRPC(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-	klog.V(5).Infof("GRPC call: %s, GRPC request: %+v", info.FullMethod, pbSanitizer.StripSecretsCSI03(req).String())
+	klog.V(5).Infof("GRPC call: %s, GRPC request: %s", info.FullMethod, sanitizeGRPCRequest(req))
 	resp, err := handler(ctx, req)
 	if err != nil {
 		klog.Errorf("GRPC call: %s, GRPC error: %v", info.FullMethod, err.Error())
@@ -79,6 +79,15 @@ func logGRPC(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, h
 		klog.V(5).Infof("GRPC call: %s, GRPC response: %+v", info.FullMethod, resp)
 	}
 	return resp, err
+}
+
+// sanitizeGRPCRequest wraps req in a lazy fmt.Stringer using
+// pbSanitizer.StripSecrets, which formats req as one-line JSON with the value
+// of every CSI secret field (marked with the csi_secret option) replaced by
+// "***stripped***". Returning fmt.Stringer instead of string defers JSON
+// serialization until klog.V(5) is active.
+func sanitizeGRPCRequest(req interface{}) fmt.Stringer {
+	return pbSanitizer.StripSecrets(req)
 }
 
 // IsIpWithinRange checks if an ip address is within the given ip range.
