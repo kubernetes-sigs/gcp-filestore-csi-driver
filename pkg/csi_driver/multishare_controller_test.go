@@ -797,6 +797,66 @@ func TestGenerateNewMultishareInstance(t *testing.T) {
 			},
 			expectErr: true,
 		},
+		{
+			name:         "valid private service connect params with MODE_IPV6",
+			instanceName: testInstanceName,
+			req: &csi.CreateVolumeRequest{
+				Parameters: map[string]string{
+					ParamConnectMode:               privateServiceConnect,
+					ParamPscEndpointProject:        "service-project",
+					ParamAddressMode:               file.AddressModeIPv6,
+					ParameterKeyLabels:             "a=b,c=d",
+					ParamMultishareInstanceScLabel: testInstanceScPrefix,
+				},
+			},
+			expectedInstance: &file.MultishareInstance{
+				Project:       "test-project",
+				Location:      "us-central1",
+				Name:          testInstanceName,
+				CapacityBytes: util.MinMultishareInstanceSizeBytes,
+				Network: file.Network{
+					Name:               "default",
+					ConnectMode:        privateServiceConnect,
+					PscEndpointProject: "service-project",
+					AddressMode:        file.AddressModeIPv6,
+				},
+				Tier:       enterpriseTier,
+				KmsKeyName: "",
+				Labels: map[string]string{
+					"a":                                    "b",
+					"c":                                    "d",
+					tagKeyCreatedBy:                        "test-driver",
+					TagKeyClusterLocation:                  testRegion,
+					TagKeyClusterName:                      testClusterName,
+					util.ParamMultishareInstanceScLabelKey: testInstanceScPrefix,
+				},
+				Protocol: v3FileProtocol,
+			},
+		},
+		{
+			name:         "MODE_IPV6 without private service connect",
+			instanceName: testInstanceName,
+			req: &csi.CreateVolumeRequest{
+				Parameters: map[string]string{
+					ParamConnectMode:               privateServiceAccess,
+					ParamAddressMode:               file.AddressModeIPv6,
+					ParamMultishareInstanceScLabel: testInstanceScPrefix,
+				},
+			},
+			expectErr: true,
+		},
+		{
+			name:         "invalid address mode",
+			instanceName: testInstanceName,
+			req: &csi.CreateVolumeRequest{
+				Parameters: map[string]string{
+					ParamConnectMode:               privateServiceConnect,
+					ParamAddressMode:               "INVALID",
+					ParamMultishareInstanceScLabel: testInstanceScPrefix,
+				},
+			},
+			expectErr: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -951,6 +1011,61 @@ func TestGenerateCSICreateVolumeResponse(t *testing.T) {
 			}
 			if !cmp.Equal(resp, tc.expectedResp, protocmp.Transform()) {
 				t.Errorf("test %q failed: got resp %+v, expected %+v, diff: %s", tc.name, resp, tc.expectedResp, cmp.Diff(resp, tc.expectedResp, protocmp.Transform()))
+			}
+		})
+	}
+}
+
+func TestGenerateCSICreateVolumeResponse_LockReleaseIPv6(t *testing.T) {
+	tests := []struct {
+		name              string
+		network           file.Network
+		expectLockRelease bool
+	}{
+		{
+			name:              "IPv4 enables lock release",
+			network:           file.Network{Ip: "1.1.1.1", AddressMode: file.AddressModeIPv4},
+			expectLockRelease: true,
+		},
+		{
+			name:              "IPv6 by IP omits lock release",
+			network:           file.Network{Ip: "fd20::1"},
+			expectLockRelease: false,
+		},
+		{
+			name:              "IPv6 by AddressMode with empty IP omits lock release",
+			network:           file.Network{Ip: "", AddressMode: file.AddressModeIPv6},
+			expectLockRelease: false,
+		},
+		{
+			name:              "IPv6 by AddressMode omits lock release",
+			network:           file.Network{Ip: "fd20::1", AddressMode: file.AddressModeIPv6},
+			expectLockRelease: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := initTestMultishareController(t)
+			m.driver.config.FeatureOptions.FeatureLockRelease.Enabled = true
+			share := &file.Share{
+				Name: testShareName,
+				Parent: &file.MultishareInstance{
+					Name:     testInstanceName,
+					Project:  testProject,
+					Location: testLocation,
+					Network:  tc.network,
+					Protocol: v3FileProtocol,
+				},
+				CapacityBytes: 1 * util.Tb,
+			}
+			resp, err := m.generateCSICreateVolumeResponse(testInstanceScPrefix, share, 1*util.Tb)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			_, gotLockRelease := resp.Volume.VolumeContext[attrSupportLockRelease]
+			if gotLockRelease != tc.expectLockRelease {
+				t.Errorf("VolumeContext[%q] present = %v, want %v", attrSupportLockRelease, gotLockRelease, tc.expectLockRelease)
 			}
 		})
 	}

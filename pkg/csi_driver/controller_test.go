@@ -669,6 +669,158 @@ func TestCreateVolume(t *testing.T) {
 			expectErr: true,
 		},
 		{
+			name: "private service connect with MODE_IPV6",
+			req: &csi.CreateVolumeRequest{
+				Name: testCSIVolume,
+				VolumeCapabilities: []*csi.VolumeCapability{
+					{
+						AccessType: &csi.VolumeCapability_Mount{
+							Mount: &csi.VolumeCapability_MountVolume{},
+						},
+						AccessMode: &csi.VolumeCapability_AccessMode{
+							Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+						},
+					},
+				},
+				Parameters: map[string]string{
+					ParamConnectMode:        privateServiceConnect,
+					ParamAddressMode:        file.AddressModeIPv6,
+					ParamPscEndpointProject: "service-project",
+				},
+			},
+			resp: &csi.CreateVolumeResponse{
+				Volume: &csi.Volume{
+					CapacityBytes: 100 * util.Gb,
+					VolumeId:      testVolumeID,
+					VolumeContext: map[string]string{
+						attrIP:           "fd20::1",
+						attrVolume:       newInstanceVolume,
+						attrFileProtocol: v3FileProtocol,
+					},
+				},
+			},
+			features: features,
+		},
+		{
+			name: "private service connect with MODE_IPV6 enterprise omits lock release",
+			req: &csi.CreateVolumeRequest{
+				Name: testCSIVolume,
+				VolumeCapabilities: []*csi.VolumeCapability{
+					{
+						AccessType: &csi.VolumeCapability_Mount{
+							Mount: &csi.VolumeCapability_MountVolume{},
+						},
+						AccessMode: &csi.VolumeCapability_AccessMode{
+							Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+						},
+					},
+				},
+				Parameters: map[string]string{
+					paramTier:        enterpriseTier,
+					ParamConnectMode: privateServiceConnect,
+					ParamAddressMode: file.AddressModeIPv6,
+				},
+			},
+			resp: &csi.CreateVolumeResponse{
+				Volume: &csi.Volume{
+					CapacityBytes: enterpriseTierMinSize,
+					VolumeId:      testVolumeID,
+					VolumeContext: map[string]string{
+						attrIP:           "fd20::1",
+						attrVolume:       newInstanceVolume,
+						attrFileProtocol: v3FileProtocol,
+					},
+				},
+			},
+			features: &GCFSDriverFeatureOptions{
+				FeatureLockRelease:  &FeatureLockRelease{Enabled: true},
+				FeatureNFSv4Support: &FeatureNFSv4Support{Enabled: true},
+			},
+		},
+		{
+			name: "MODE_IPV6 without private service connect",
+			req: &csi.CreateVolumeRequest{
+				Name: testCSIVolume,
+				VolumeCapabilities: []*csi.VolumeCapability{
+					{
+						AccessType: &csi.VolumeCapability_Mount{
+							Mount: &csi.VolumeCapability_MountVolume{},
+						},
+						AccessMode: &csi.VolumeCapability_AccessMode{
+							Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+						},
+					},
+				},
+				Parameters: map[string]string{
+					ParamConnectMode: privateServiceAccess,
+					ParamAddressMode: file.AddressModeIPv6,
+				},
+			},
+			expectErr: true,
+		},
+		{
+			name: "private service connect with MODE_IPV6 and NFSv4.1 and IPv6 nfs-export-options",
+			req: &csi.CreateVolumeRequest{
+				Name: testCSIVolume,
+				VolumeCapabilities: []*csi.VolumeCapability{
+					{
+						AccessType: &csi.VolumeCapability_Mount{
+							Mount: &csi.VolumeCapability_MountVolume{},
+						},
+						AccessMode: &csi.VolumeCapability_AccessMode{
+							Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+						},
+					},
+				},
+				Parameters: map[string]string{
+					paramTier:             zonalTier,
+					ParamConnectMode:      privateServiceConnect,
+					ParamAddressMode:      file.AddressModeIPv6,
+					paramFileProtocol:     v4_1FileProtocol,
+					ParamNfsExportOptions: `[{"ipRanges":["fd20::/20"],"accessMode":"READ_WRITE"}]`,
+				},
+			},
+			resp: &csi.CreateVolumeResponse{
+				Volume: &csi.Volume{
+					CapacityBytes: zonalSmallTierMinSize,
+					VolumeId:      testVolumeID,
+					VolumeContext: map[string]string{
+						attrIP:           "fd20::1",
+						attrVolume:       newInstanceVolume,
+						attrFileProtocol: v4_1FileProtocol,
+					},
+				},
+			},
+			expectedOptions: []*file.NfsExportOptions{
+				{
+					IpRanges:   []string{"fd20::/20"},
+					AccessMode: "READ_WRITE",
+				},
+			},
+			features: features,
+		},
+		{
+			name: "invalid address-mode",
+			req: &csi.CreateVolumeRequest{
+				Name: testCSIVolume,
+				VolumeCapabilities: []*csi.VolumeCapability{
+					{
+						AccessType: &csi.VolumeCapability_Mount{
+							Mount: &csi.VolumeCapability_MountVolume{},
+						},
+						AccessMode: &csi.VolumeCapability_AccessMode{
+							Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+						},
+					},
+				},
+				Parameters: map[string]string{
+					ParamConnectMode: privateServiceConnect,
+					ParamAddressMode: "INVALID_MODE",
+				},
+			},
+			expectErr: true,
+		},
+		{
 			name: "adding tags to filestore instance fails(failure scenario mocked)",
 			req: &csi.CreateVolumeRequest{
 				Name: testCSIVolume2,
@@ -1054,6 +1206,16 @@ func TestCreateVolume(t *testing.T) {
 				t.Errorf("test %q failed: got psc endpoint project %q, expected %q", test.name, instance.Network.PscEndpointProject, test.req.Parameters[ParamPscEndpointProject])
 			}
 		}
+		if !test.expectErr && test.req.Parameters[ParamAddressMode] != "" {
+			instance, err := cs.config.fileService.GetInstance(context.TODO(), &file.ServiceInstance{Name: test.req.Name})
+			if err != nil {
+				t.Errorf("test %q failed: couldn't get instance %v: %v", test.name, test.req.Name, err)
+				continue
+			}
+			if instance.Network.AddressMode != test.req.Parameters[ParamAddressMode] {
+				t.Errorf("test %q failed: got address mode %q, expected %q", test.name, instance.Network.AddressMode, test.req.Parameters[ParamAddressMode])
+			}
+		}
 		if !test.expectErr && test.req.Parameters[ParamReservedIPV4CIDR] != "" {
 			expectedReservedIpRange := "10.0.0.0/26"
 			instance, err := cs.config.fileService.GetInstance(context.TODO(), &file.ServiceInstance{Name: test.req.Name})
@@ -1065,6 +1227,58 @@ func TestCreateVolume(t *testing.T) {
 				t.Errorf("test %q failed; ReservedIpRange = %v; want %v", test.name, instance.Network.ReservedIpRange, expectedReservedIpRange)
 			}
 		}
+	}
+}
+
+func TestCreateVolume_IPv6Idempotency(t *testing.T) {
+	cs := initTestController(t).(*controllerServer)
+	baseCap := []*csi.VolumeCapability{
+		{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+		},
+	}
+
+	ipv6Req := &csi.CreateVolumeRequest{
+		Name:               testCSIVolume,
+		VolumeCapabilities: baseCap,
+		Parameters: map[string]string{
+			ParamConnectMode: privateServiceConnect,
+			ParamAddressMode: file.AddressModeIPv6,
+		},
+	}
+	cs.config.tagManager.(*cloud.FakeTagServiceManager).
+		On("AttachResourceTags", context.Background(), cloud.FilestoreInstance, testCSIVolume, testLocation, testCSIVolume, ipv6Req.GetParameters()).
+		Return(nil)
+	resp1, err := cs.CreateVolume(context.Background(), ipv6Req)
+	if err != nil {
+		t.Fatalf("initial IPv6 CreateVolume failed: %v", err)
+	}
+	if resp1.Volume.VolumeContext[attrIP] != "fd20::1" {
+		t.Fatalf("got IP %q, want %q", resp1.Volume.VolumeContext[attrIP], "fd20::1")
+	}
+
+	// Idempotent retry with the same MODE_IPV6 must succeed.
+	resp2, err := cs.CreateVolume(context.Background(), ipv6Req)
+	if err != nil {
+		t.Fatalf("idempotent IPv6 CreateVolume retry failed: %v", err)
+	}
+	if resp2.Volume.VolumeContext[attrIP] != "fd20::1" {
+		t.Fatalf("retry got IP %q, want %q", resp2.Volume.VolumeContext[attrIP], "fd20::1")
+	}
+
+	// Retrying with mismatched address mode (IPv4) must fail with AlreadyExists.
+	ipv4Req := &csi.CreateVolumeRequest{
+		Name:               testCSIVolume,
+		VolumeCapabilities: baseCap,
+		Parameters: map[string]string{
+			ParamConnectMode: privateServiceConnect,
+			ParamAddressMode: file.AddressModeIPv4,
+		},
+	}
+	_, err = cs.CreateVolume(context.Background(), ipv4Req)
+	if status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("mismatched address-mode retry got err=%v (code=%v), want AlreadyExists", err, status.Code(err))
 	}
 }
 
@@ -2199,6 +2413,72 @@ func TestGenerateNewFileInstance(t *testing.T) {
 			name: "invalid connect mode",
 			params: map[string]string{
 				ParamConnectMode: "CONNECT_MODE_UNSPECIFIED",
+			},
+			expectErr: true,
+		},
+		{
+			name: "private service connect with MODE_IPV6 and psc-endpoint-project",
+			params: map[string]string{
+				paramTier:               zonalTier,
+				paramNetwork:            "projects/host/global/networks/vpc",
+				ParamConnectMode:        privateServiceConnect,
+				ParamPscEndpointProject: "service-project",
+				ParamAddressMode:        file.AddressModeIPv6,
+			},
+			instance: &file.ServiceInstance{
+				Project:  testProject,
+				Name:     testCSIVolume,
+				Location: testLocation,
+				Tier:     zonalTier,
+				Network: file.Network{
+					Name:               "projects/host/global/networks/vpc",
+					ConnectMode:        privateServiceConnect,
+					PscEndpointProject: "service-project",
+					AddressMode:        file.AddressModeIPv6,
+				},
+				Volume: file.Volume{
+					Name:      newInstanceVolume,
+					SizeBytes: testBytes,
+				},
+				Protocol: v3FileProtocol,
+			},
+		},
+		{
+			name: "direct peering with MODE_IPV4",
+			params: map[string]string{
+				ParamConnectMode: directPeering,
+				ParamAddressMode: file.AddressModeIPv4,
+			},
+			instance: &file.ServiceInstance{
+				Project:  testProject,
+				Name:     testCSIVolume,
+				Location: testLocation,
+				Tier:     defaultTier,
+				Network: file.Network{
+					Name:        defaultNetwork,
+					ConnectMode: directPeering,
+					AddressMode: file.AddressModeIPv4,
+				},
+				Volume: file.Volume{
+					Name:      newInstanceVolume,
+					SizeBytes: testBytes,
+				},
+				Protocol: v3FileProtocol,
+			},
+		},
+		{
+			name: "MODE_IPV6 without private service connect",
+			params: map[string]string{
+				ParamConnectMode: directPeering,
+				ParamAddressMode: file.AddressModeIPv6,
+			},
+			expectErr: true,
+		},
+		{
+			name: "invalid address mode",
+			params: map[string]string{
+				ParamConnectMode: privateServiceConnect,
+				ParamAddressMode: "MODE_UNSPECIFIED",
 			},
 			expectErr: true,
 		},

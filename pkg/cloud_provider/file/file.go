@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -197,7 +198,17 @@ type Network struct {
 	ReservedIpRange    string
 	Ip                 string
 	PscEndpointProject string
+	AddressMode        string
 }
+
+const (
+	// AddressModeIPv4 configures the Filestore instance with an IPv4 address (default).
+	AddressModeIPv4 = "MODE_IPV4"
+	// AddressModeIPv6 configures the Filestore instance with an IPv6 address (PSC only).
+	AddressModeIPv6 = "MODE_IPV6"
+
+	addressModeUnspecified = "ADDRESS_MODE_UNSPECIFIED"
+)
 
 type Backup struct {
 	Backup            *filev1beta1.Backup
@@ -353,7 +364,7 @@ func NewGCFSService(version string, client *http.Client, primaryFilestoreService
 	}, nil
 }
 
-func (manager *gcfsServiceManager) CreateInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error) {
+func buildCreateInstanceRequest(obj *ServiceInstance) (*filev1beta1.Instance, error) {
 	instance := &filev1beta1.Instance{
 		Tier: obj.Tier,
 		FileShares: []*filev1beta1.FileShareConfig{
@@ -367,7 +378,7 @@ func (manager *gcfsServiceManager) CreateInstance(ctx context.Context, obj *Serv
 		Networks: []*filev1beta1.NetworkConfig{
 			{
 				Network:         obj.Network.Name,
-				Modes:           []string{"MODE_IPV4"},
+				Modes:           buildNetworkModes(obj.Network.AddressMode),
 				ReservedIpRange: obj.Network.ReservedIpRange,
 				ConnectMode:     obj.Network.ConnectMode,
 				PscConfig:       buildPscConfig(obj.Network.PscEndpointProject),
@@ -398,12 +409,22 @@ func (manager *gcfsServiceManager) CreateInstance(ctx context.Context, obj *Serv
 		}
 	}
 
-	klog.V(4).Infof("Creating instance %q: location %v, tier %q, capacity %v, network %q, ipRange %q, connectMode %q, KmsKeyName %q, labels %v, backup source %q, protocol %v, performance config %+v",
+	return instance, nil
+}
+
+func (manager *gcfsServiceManager) CreateInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error) {
+	instance, err := buildCreateInstanceRequest(obj)
+	if err != nil {
+		return nil, err
+	}
+
+	klog.V(4).Infof("Creating instance %q: location %v, tier %q, capacity %v, network %q, modes %v, ipRange %q, connectMode %q, KmsKeyName %q, labels %v, backup source %q, protocol %v, performance config %+v",
 		obj.Name,
 		obj.Location,
 		instance.Tier,
 		instance.FileShares[0].CapacityGb,
 		instance.Networks[0].Network,
+		instance.Networks[0].Modes,
 		instance.Networks[0].ReservedIpRange,
 		instance.Networks[0].ConnectMode,
 		instance.KmsKeyName,
@@ -486,6 +507,7 @@ func cloudInstanceToServiceInstance(instance *filev1beta1.Instance) (*ServiceIns
 			ReservedIpRange:    instance.Networks[0].ReservedIpRange,
 			ConnectMode:        instance.Networks[0].ConnectMode,
 			PscEndpointProject: extractPscEndpointProject(instance.Networks[0]),
+			AddressMode:        extractAddressMode(instance.Networks[0]),
 		},
 		KmsKeyName:        instance.KmsKeyName,
 		Labels:            instance.Labels,
@@ -509,6 +531,9 @@ func CompareInstances(a, b *ServiceInstance) error {
 	}
 	if a.Network.Name != b.Network.Name {
 		mismatches = append(mismatches, "network name")
+	}
+	if !SameAddressMode(a.Network.AddressMode, b.Network.AddressMode) {
+		mismatches = append(mismatches, "address mode")
 	}
 	// Filestore API does not include key version info in the Instance object, simple string comparison will work
 	if a.KmsKeyName != b.KmsKeyName {
@@ -578,10 +603,8 @@ func (manager *gcfsServiceManager) ListInstances(ctx context.Context, obj *Servi
 	return activeInstances, nil
 }
 
-func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error) {
-	instanceuri := instanceURI(obj.Project, obj.Location, obj.Name)
-	// Create a file instance for the Patch request.
-	betaObj := &filev1beta1.Instance{
+func buildResizeInstanceRequest(obj *ServiceInstance) *filev1beta1.Instance {
+	return &filev1beta1.Instance{
 		Tier: obj.Tier,
 		FileShares: []*filev1beta1.FileShareConfig{
 			{
@@ -593,20 +616,27 @@ func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *Serv
 		Networks: []*filev1beta1.NetworkConfig{
 			{
 				Network:         obj.Network.Name,
-				Modes:           []string{"MODE_IPV4"},
+				Modes:           buildNetworkModes(obj.Network.AddressMode),
 				ReservedIpRange: obj.Network.ReservedIpRange,
 				ConnectMode:     obj.Network.ConnectMode,
 			},
 		},
 		KmsKeyName: obj.KmsKeyName,
 	}
+}
 
-	klog.V(4).Infof("Patching instance %q: location %q, tier %q, capacity %v, network %q, ipRange %q, connectMode %q, KmsKeyName %q",
+func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error) {
+	instanceuri := instanceURI(obj.Project, obj.Location, obj.Name)
+	// Create a file instance for the Patch request.
+	betaObj := buildResizeInstanceRequest(obj)
+
+	klog.V(4).Infof("Patching instance %q: location %q, tier %q, capacity %v, network %q, modes %v, ipRange %q, connectMode %q, KmsKeyName %q",
 		obj.Name,
 		obj.Location,
 		betaObj.Tier,
 		betaObj.FileShares[0].CapacityGb,
 		betaObj.Networks[0].Network,
+		betaObj.Networks[0].Modes,
 		betaObj.Networks[0].ReservedIpRange,
 		betaObj.Networks[0].ConnectMode,
 		betaObj.KmsKeyName,
@@ -1217,14 +1247,14 @@ func (manager *gcfsServiceManager) ListMultishareInstances(ctx context.Context, 
 	return activeInstances, nil
 }
 
-func (manager *gcfsServiceManager) StartCreateMultishareInstanceOp(ctx context.Context, instance *MultishareInstance) (*filev1beta1multishare.Operation, error) {
-	targetinstance := &filev1beta1multishare.Instance{
+func buildCreateMultishareInstanceRequest(instance *MultishareInstance) *filev1beta1multishare.Instance {
+	return &filev1beta1multishare.Instance{
 		MultiShareEnabled: true,
 		Tier:              instance.Tier,
 		Networks: []*filev1beta1multishare.NetworkConfig{
 			{
 				Network:         instance.Network.Name,
-				Modes:           []string{"MODE_IPV4"},
+				Modes:           buildNetworkModes(instance.Network.AddressMode),
 				ReservedIpRange: instance.Network.ReservedIpRange,
 				ConnectMode:     instance.Network.ConnectMode,
 				PscConfig:       buildPscConfig(instance.Network.PscEndpointProject),
@@ -1237,12 +1267,16 @@ func (manager *gcfsServiceManager) StartCreateMultishareInstanceOp(ctx context.C
 		MaxShareCount: int64(instance.MaxShareCount),
 		Protocol:      instance.Protocol,
 	}
+}
+
+func (manager *gcfsServiceManager) StartCreateMultishareInstanceOp(ctx context.Context, instance *MultishareInstance) (*filev1beta1multishare.Operation, error) {
+	targetinstance := buildCreateMultishareInstanceRequest(instance)
 
 	op, err := manager.multishareInstancesService.Create(locationURI(instance.Project, instance.Location), targetinstance).InstanceId(instance.Name).Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("CreateInstance operation failed: %w", err)
 	}
-	klog.Infof("Started create instance op %s, for instance %q project %q, location %q, tier %q, capacity %v, network %q, ipRange %q, connectMode %q, KmsKeyName %q, labels %v, description %s, maxShareCount %d", op.Name, instance.Name, instance.Project, instance.Location, targetinstance.Tier, targetinstance.CapacityGb, targetinstance.Networks[0].Network, targetinstance.Networks[0].ReservedIpRange, targetinstance.Networks[0].ConnectMode, targetinstance.KmsKeyName, targetinstance.Labels, targetinstance.Description, targetinstance.MaxShareCount)
+	klog.Infof("Started create instance op %s, for instance %q project %q, location %q, tier %q, capacity %v, network %q, modes %v, ipRange %q, connectMode %q, KmsKeyName %q, labels %v, description %s, maxShareCount %d", op.Name, instance.Name, instance.Project, instance.Location, targetinstance.Tier, targetinstance.CapacityGb, targetinstance.Networks[0].Network, targetinstance.Networks[0].Modes, targetinstance.Networks[0].ReservedIpRange, targetinstance.Networks[0].ConnectMode, targetinstance.KmsKeyName, targetinstance.Labels, targetinstance.Description, targetinstance.MaxShareCount)
 	return op, nil
 }
 
@@ -1445,6 +1479,10 @@ func CompareMultishareInstances(a, b *MultishareInstance) error {
 		mismatches = append(mismatches, "network name")
 	}
 
+	if !SameAddressMode(a.Network.AddressMode, b.Network.AddressMode) {
+		mismatches = append(mismatches, "address mode")
+	}
+
 	// Filestore API does not include key version info in the Instance object, simple string comparison will work
 	if a.KmsKeyName != b.KmsKeyName {
 		mismatches = append(mismatches, "kms key name")
@@ -1500,6 +1538,7 @@ func cloudInstanceToMultishareInstance(instance *filev1beta1multishare.Instance)
 			ReservedIpRange:    instance.Networks[0].ReservedIpRange,
 			ConnectMode:        instance.Networks[0].ConnectMode,
 			PscEndpointProject: extractPscEndpointProject(instance.Networks[0]),
+			AddressMode:        extractAddressMode(instance.Networks[0]),
 		},
 		KmsKeyName:         instance.KmsKeyName,
 		Labels:             instance.Labels,
@@ -1626,6 +1665,41 @@ func extractPscEndpointProject(networkConfig *filev1beta1.NetworkConfig) string 
 		return ""
 	}
 	return networkConfig.PscConfig.EndpointProject
+}
+
+// NormalizeAddressMode returns AddressModeIPv4 when addressMode is unset or
+// unspecified, matching the Filestore API default.
+func NormalizeAddressMode(addressMode string) string {
+	if addressMode == "" || addressMode == addressModeUnspecified {
+		return AddressModeIPv4
+	}
+	return addressMode
+}
+
+// SameAddressMode reports whether two address mode values represent the same
+// Filestore address mode after defaulting unset/unspecified values to MODE_IPV4.
+func SameAddressMode(a, b string) bool {
+	return NormalizeAddressMode(a) == NormalizeAddressMode(b)
+}
+
+func buildNetworkModes(addressMode string) []string {
+	return []string{NormalizeAddressMode(addressMode)}
+}
+
+// extractAddressMode returns the configured Filestore address mode. The Filestore
+// API allows a single address mode per instance; scanning for known modes ensures
+// ADDRESS_MODE_UNSPECIFIED is treated as unset.
+func extractAddressMode(networkConfig *filev1beta1.NetworkConfig) string {
+	if networkConfig == nil || len(networkConfig.Modes) == 0 {
+		return ""
+	}
+	if slices.Contains(networkConfig.Modes, AddressModeIPv6) {
+		return AddressModeIPv6
+	}
+	if slices.Contains(networkConfig.Modes, AddressModeIPv4) {
+		return AddressModeIPv4
+	}
+	return ""
 }
 
 const (

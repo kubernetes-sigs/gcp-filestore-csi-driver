@@ -573,6 +573,13 @@ func TestValidateVolumeAttributes(t *testing.T) {
 			},
 		},
 		{
+			name: "valid ipv6 attributes",
+			attrs: map[string]string{
+				attrIP:     "fd20:1234::2",
+				attrVolume: "vol1",
+			},
+		},
+		{
 			name: "invalid ip",
 			attrs: map[string]string{
 				attrVolume: "vol1",
@@ -1035,6 +1042,39 @@ func TestNodeStageVolumeUpdateLockInfo(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "ipv6 filestore instance skips lock release configmap update",
+			req: &csi.NodeStageVolumeRequest{
+				VolumeId:          testVolumeID,
+				StagingTargetPath: stagingTargetPath,
+				VolumeCapability:  testVolumeCapability,
+				VolumeContext: map[string]string{
+					attrIP:                 "fd20:1234::2",
+					attrVolume:             "vol1",
+					attrSupportLockRelease: "true",
+				},
+			},
+			existingCM: &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "fscsi-test-node",
+					Namespace:  util.ManagedFilestoreCSINamespace,
+					Finalizers: []string{lockrelease.ConfigMapFinalzer},
+				},
+				Data: map[string]string{
+					"test-project.us-central1.test-filestore.test-share.123456.192_168_1_1": "192.168.92.0",
+				},
+			},
+			expectedCM: &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "fscsi-test-node",
+					Namespace:  util.ManagedFilestoreCSINamespace,
+					Finalizers: []string{lockrelease.ConfigMapFinalzer},
+				},
+				Data: map[string]string{
+					"test-project.us-central1.test-filestore.test-share.123456.192_168_1_1": "192.168.92.0",
+				},
+			},
+		},
 	}
 	for _, test := range cases {
 		client := fake.NewSimpleClientset(test.existingCM)
@@ -1095,6 +1135,72 @@ func TestNodeStageVolume_AppendsMountOptions(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("expected mount options 'hard,intr' to be present in mount call")
+	}
+}
+
+func TestNodeStageVolume_MountSourceFormatting(t *testing.T) {
+	cases := []struct {
+		name           string
+		volumeID       string
+		volumeContext  map[string]string
+		expectedDevice string
+	}{
+		{
+			name:     "IPv4 single-share volume",
+			volumeID: testVolumeID,
+			volumeContext: map[string]string{
+				attrIP:     "10.0.0.1",
+				attrVolume: "vol1",
+			},
+			expectedDevice: "10.0.0.1:/vol1",
+		},
+		{
+			name:     "IPv4 multishare volume",
+			volumeID: modeMultishare + "/sc-prefix/test-project/us-central1/test-instance/test_share",
+			volumeContext: map[string]string{
+				attrIP: "10.0.0.1",
+			},
+			expectedDevice: "10.0.0.1:/test_share",
+		},
+		{
+			name:     "IPv6 single-share volume",
+			volumeID: testVolumeID,
+			volumeContext: map[string]string{
+				attrIP:     "fd20:1234::2",
+				attrVolume: "vol1",
+			},
+			expectedDevice: "[fd20:1234::2]:/vol1",
+		},
+		{
+			name:     "IPv6 multishare volume",
+			volumeID: modeMultishare + "/sc-prefix/test-project/us-central1/test-instance/test_share",
+			volumeContext: map[string]string{
+				attrIP: "fd20:1234::2",
+			},
+			expectedDevice: "[fd20:1234::2]:/test_share",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testEnv := initTestNodeServer(t)
+			req := &csi.NodeStageVolumeRequest{
+				VolumeId:          tc.volumeID,
+				StagingTargetPath: t.TempDir(),
+				VolumeCapability:  testVolumeCapability,
+				VolumeContext:     tc.volumeContext,
+			}
+
+			if _, err := testEnv.ns.NodeStageVolume(context.Background(), req); err != nil {
+				t.Fatalf("NodeStageVolume failed: %v", err)
+			}
+			if len(testEnv.fm.MountPoints) != 1 {
+				t.Fatalf("expected 1 mount point, got %d", len(testEnv.fm.MountPoints))
+			}
+			if got := testEnv.fm.MountPoints[0].Device; got != tc.expectedDevice {
+				t.Errorf("mount source = %q, want %q", got, tc.expectedDevice)
+			}
+		})
 	}
 }
 

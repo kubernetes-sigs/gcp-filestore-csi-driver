@@ -289,12 +289,12 @@ func (s *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolu
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		source = fmt.Sprintf("%s:/%s", attr[attrIP], shareName)
+		source = formatNFSMountSource(attr[attrIP], shareName)
 	} else {
 		if err := validateVolumeAttributes(attr); err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		source = fmt.Sprintf("%s:/%s", attr[attrIP], attr[attrVolume])
+		source = formatNFSMountSource(attr[attrIP], attr[attrVolume])
 	}
 
 	if acquired := s.volumeLocks.TryAcquire(volumeID); !acquired {
@@ -447,7 +447,7 @@ func validateVolumeAttributes(attr map[string]string) error {
 	if !ok {
 		return fmt.Errorf("volume attribute key %v not set", attrIP)
 	}
-	// Check for valid IPV4 address.
+	// Check for valid IP address.
 	if net.ParseIP(instanceip) == nil {
 		return fmt.Errorf("invalid IP address %v in volume attributes", instanceip)
 	}
@@ -495,7 +495,7 @@ func validateMultishareVolumeAttributes(attr map[string]string) error {
 	if !ok {
 		return fmt.Errorf("volume attribute key %v not set", attrIP)
 	}
-	// Check for valid IPV4 address.
+	// Check for valid IP address.
 	if net.ParseIP(instanceip) == nil {
 		return fmt.Errorf("invalid IP address %v in volume attributes", instanceip)
 	}
@@ -532,6 +532,13 @@ func (s *nodeServer) nodeStageVolumeUpdateLockInfo(ctx context.Context, req *csi
 		return nil
 	}
 
+	// Lock release RPC encodes client IPs as 32-bit IPv4 addresses and does not support IPv6 instances.
+	filestoreIP := attr[attrIP]
+	if isIPv6Address(filestoreIP) {
+		klog.Infof("Lock release is not supported for IPv6 Filestore instance %s on volume %s", filestoreIP, volumeID)
+		return nil
+	}
+
 	// Update the configMap after successful nfs mount operation.
 	nodeName := s.driver.config.NodeName
 	configmapName := lockrelease.ConfigMapNamePrefix + nodeName
@@ -552,7 +559,6 @@ func (s *nodeServer) nodeStageVolumeUpdateLockInfo(ctx context.Context, req *csi
 	}
 
 	// Create or update the configmap with lock info.
-	filestoreIP := attr[attrIP]
 	if cm == nil {
 		data := map[string]string{lockInfoKey: filestoreIP}
 		klog.Infof("NodeStageVolume creating configmap %+v with data %v for volume %s", klog.KObj(cm), data, volumeID)

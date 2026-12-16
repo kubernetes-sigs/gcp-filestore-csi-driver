@@ -959,6 +959,182 @@ func TestListMatchedInstances(t *testing.T) {
 			},
 		},
 		{
+			name: "IPv4 PSC target matches default and explicit IPv4 but excludes IPv6",
+			req: &csi.CreateVolumeRequest{
+				Parameters: map[string]string{
+					ParamMultishareInstanceScLabel: testInstanceScPrefix,
+					ParamConnectMode:               privateServiceConnect,
+				},
+			},
+			target: &file.MultishareInstance{
+				Name:     "test-target-ipv4",
+				Project:  testProject,
+				Location: testRegion,
+				Labels: map[string]string{
+					util.ParamMultishareInstanceScLabelKey: testInstanceScPrefix,
+					TagKeyClusterLocation:                  testLocation,
+					TagKeyClusterName:                      testClusterName,
+				},
+				Network: file.Network{
+					Name:        testVPCNetwork,
+					ConnectMode: privateServiceConnect,
+				},
+				Tier: enterpriseTier,
+			},
+			initInstanceList: []*file.MultishareInstance{
+				{
+					Name:     "ipv4-explicit-instance",
+					Project:  testProject,
+					Location: testRegion,
+					Labels: map[string]string{
+						util.ParamMultishareInstanceScLabelKey: testInstanceScPrefix,
+						TagKeyClusterLocation:                  testLocation,
+						TagKeyClusterName:                      testClusterName,
+					},
+					Network: file.Network{
+						Name:        testVPCNetwork,
+						ConnectMode: privateServiceConnect,
+						AddressMode: file.AddressModeIPv4,
+						Ip:          "10.40.0.3",
+					},
+					Tier: enterpriseTier,
+				},
+				{
+					Name:     "ipv6-instance",
+					Project:  testProject,
+					Location: testRegion,
+					Labels: map[string]string{
+						util.ParamMultishareInstanceScLabelKey: testInstanceScPrefix,
+						TagKeyClusterLocation:                  testLocation,
+						TagKeyClusterName:                      testClusterName,
+					},
+					Network: file.Network{
+						Name:        testVPCNetwork,
+						ConnectMode: privateServiceConnect,
+						AddressMode: file.AddressModeIPv6,
+						Ip:          "fd20::2",
+					},
+					Tier: enterpriseTier,
+				},
+			},
+			expectedList: []*file.MultishareInstance{
+				{
+					Name:     "ipv4-explicit-instance",
+					Project:  testProject,
+					Location: testRegion,
+					Labels: map[string]string{
+						util.ParamMultishareInstanceScLabelKey: testInstanceScPrefix,
+						TagKeyClusterLocation:                  testLocation,
+						TagKeyClusterName:                      testClusterName,
+					},
+					Network: file.Network{
+						Name:        testVPCNetwork,
+						ConnectMode: privateServiceConnect,
+						AddressMode: file.AddressModeIPv4,
+						Ip:          "10.40.0.3",
+					},
+					Tier: enterpriseTier,
+				},
+			},
+		},
+		{
+			name: "address-mode matching separates IPv6 and IPv4 PSC instances",
+			req: &csi.CreateVolumeRequest{
+				Parameters: map[string]string{
+					ParamMultishareInstanceScLabel: testInstanceScPrefix,
+					ParamConnectMode:               privateServiceConnect,
+					ParamAddressMode:               file.AddressModeIPv6,
+				},
+			},
+			target: &file.MultishareInstance{
+				Name:     "test-target-ipv6",
+				Project:  testProject,
+				Location: testRegion,
+				Labels: map[string]string{
+					util.ParamMultishareInstanceScLabelKey: testInstanceScPrefix,
+					TagKeyClusterLocation:                  testLocation,
+					TagKeyClusterName:                      testClusterName,
+				},
+				Network: file.Network{
+					Name:        testVPCNetwork,
+					ConnectMode: privateServiceConnect,
+					AddressMode: file.AddressModeIPv6,
+				},
+				Tier: enterpriseTier,
+			},
+			initInstanceList: []*file.MultishareInstance{
+				{
+					Name:     "ipv4-default-instance",
+					Project:  testProject,
+					Location: testRegion,
+					Labels: map[string]string{
+						util.ParamMultishareInstanceScLabelKey: testInstanceScPrefix,
+						TagKeyClusterLocation:                  testLocation,
+						TagKeyClusterName:                      testClusterName,
+					},
+					Network: file.Network{
+						Name:        testVPCNetwork,
+						ConnectMode: privateServiceConnect,
+						Ip:          "10.40.0.2",
+					},
+					Tier: enterpriseTier,
+				},
+				{
+					Name:     "ipv4-explicit-instance",
+					Project:  testProject,
+					Location: testRegion,
+					Labels: map[string]string{
+						util.ParamMultishareInstanceScLabelKey: testInstanceScPrefix,
+						TagKeyClusterLocation:                  testLocation,
+						TagKeyClusterName:                      testClusterName,
+					},
+					Network: file.Network{
+						Name:        testVPCNetwork,
+						ConnectMode: privateServiceConnect,
+						AddressMode: file.AddressModeIPv4,
+						Ip:          "10.40.0.3",
+					},
+					Tier: enterpriseTier,
+				},
+				{
+					Name:     "ipv6-instance",
+					Project:  testProject,
+					Location: testRegion,
+					Labels: map[string]string{
+						util.ParamMultishareInstanceScLabelKey: testInstanceScPrefix,
+						TagKeyClusterLocation:                  testLocation,
+						TagKeyClusterName:                      testClusterName,
+					},
+					Network: file.Network{
+						Name:        testVPCNetwork,
+						ConnectMode: privateServiceConnect,
+						AddressMode: file.AddressModeIPv6,
+						Ip:          "fd20::2",
+					},
+					Tier: enterpriseTier,
+				},
+			},
+			expectedList: []*file.MultishareInstance{
+				{
+					Name:     "ipv6-instance",
+					Project:  testProject,
+					Location: testRegion,
+					Labels: map[string]string{
+						util.ParamMultishareInstanceScLabelKey: testInstanceScPrefix,
+						TagKeyClusterLocation:                  testLocation,
+						TagKeyClusterName:                      testClusterName,
+					},
+					Network: file.Network{
+						Name:        testVPCNetwork,
+						ConnectMode: privateServiceConnect,
+						AddressMode: file.AddressModeIPv6,
+						Ip:          "fd20::2",
+					},
+					Tier: enterpriseTier,
+				},
+			},
+		},
+		{
 			name: "invalid reserved-ipv4-cidr",
 			req: &csi.CreateVolumeRequest{
 				Parameters: map[string]string{

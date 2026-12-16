@@ -190,7 +190,7 @@ func (c *FileStoreRPCClient) getPort(hostIP string, deadline time.Time) (uint32,
 // The whole call, including the portmapper lookup, is bounded by a single
 // deadline (defaultRPCTimeout unless overridden).
 func (c *FileStoreRPCClient) ReleaseLock(hostIP, clientIP string) error {
-	// Check for valid IPV4 address.
+	// Check for valid IP address.
 	if net.ParseIP(hostIP) == nil {
 		return fmt.Errorf("invalid Filestore IP address %s", hostIP)
 	}
