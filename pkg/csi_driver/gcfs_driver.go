@@ -117,6 +117,11 @@ type GCFSDriverFeatureOptions struct {
 type FeatureVolumePools struct {
 	Enabled      bool
 	QuotaEnabled bool
+	// KubeClient lets the controller look up Kubernetes Nodes, to find the IP
+	// address that volume pool volumes are published to. NewGCFSDriver requires
+	// it when RunController and Enabled are both set and ControllerServer is
+	// nil. The driver's main always sets it.
+	KubeClient kubernetes.Interface
 }
 
 type FeatureMultishareBackups struct {
@@ -215,7 +220,20 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 		driver.addNodeServiceCapabilities(nscap)
 	}
 	if config.RunController {
-		driver.addControllerServiceCapabilities(defaultControllerServiceCapabilities)
+		var nodes *volumePoolNodes
+		csc := append([]csi.ControllerServiceCapability_RPC_Type(nil), defaultControllerServiceCapabilities...)
+		if config.ControllerServer == nil && config.FeatureOptions != nil && config.FeatureOptions.FeatureVolumePools != nil && config.FeatureOptions.FeatureVolumePools.Enabled {
+			if config.FeatureOptions.FeatureVolumePools.KubeClient == nil {
+				return nil, fmt.Errorf("volume pools feature requires a Kubernetes client when running controller service")
+			}
+			nodes = newVolumePoolNodes(config.FeatureOptions.FeatureVolumePools.KubeClient)
+			// Volume pool volumes are published to nodes through their IP ACLs,
+			// read-only if the request asks for it.
+			csc = append(csc,
+				csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME,
+				csi.ControllerServiceCapability_RPC_PUBLISH_READONLY)
+		}
+		driver.addControllerServiceCapabilities(csc)
 
 		if config.ControllerServer != nil {
 			driver.cs = config.ControllerServer
@@ -238,6 +256,7 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 				features:          config.FeatureOptions,
 				extraVolumeLabels: config.ExtraVolumeLabels,
 				tagManager:        config.TagManager,
+				volumePoolNodes:   nodes,
 			})
 		}
 	}

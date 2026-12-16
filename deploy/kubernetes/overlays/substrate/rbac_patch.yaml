@@ -1,0 +1,10 @@
+# csi-provisioner watches VolumeAttachments when the driver has the
+# PUBLISH_UNPUBLISH_VOLUME controller capability, as it does with
+# --feature-volume-pools=true, so that it doesn't delete a volume that is
+# still attached. Without these permissions, it never starts provisioning.
+- op: add
+  path: /rules/-
+  value:
+    apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattachments"]
+    verbs: ["get", "list", "watch"]

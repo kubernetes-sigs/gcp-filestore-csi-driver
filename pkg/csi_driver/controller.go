@@ -36,6 +36,7 @@ import (
 
 const (
 	modeInstance      = "modeInstance"
+	modeVolumePool    = "modeVolumePool"
 	newInstanceVolume = "vol1"
 
 	defaultTier      = "standard"
@@ -153,6 +154,11 @@ type capacityRangeForTier struct {
 type controllerServer struct {
 	csi.UnimplementedControllerServer
 	config *controllerServerConfig
+	// published tracks in-memory (volumeName -> nodeName -> IPv4) ownership for
+	// volume pool volumes published by this controller process, so unpublish
+	// and publish can distinguish a deleted node's reused IP from an IP
+	// legitimately published to the new node.
+	published volumePoolPublishedTracker
 }
 
 type controllerServerConfig struct {
@@ -172,6 +178,12 @@ type controllerServerConfig struct {
 	features             *GCFSDriverFeatureOptions
 	extraVolumeLabels    map[string]string
 	tagManager           cloud.TagService
+	// volumePoolNodes looks up the nodes that volume pool volumes are
+	// published to. It is nil when the Volume Pools feature is off, and when
+	// the feature has no Kubernetes client, as in tests. Publishing a volume
+	// pool volume without it returns Internal, or Unimplemented when the
+	// feature is off.
+	volumePoolNodes *volumePoolNodes
 }
 
 func newControllerServer(config *controllerServerConfig) csi.ControllerServer {
@@ -275,6 +287,7 @@ func NewTenantControllerServer(config *GCFSDriverConfig, tenantCloud *cloud.Clou
 }
 
 func (m *controllerServer) Run(stopCh <-chan struct{}) {
+	m.config.volumePoolNodes.Start(stopCh)
 	if m.config.multiShareController == nil {
 		return
 	}

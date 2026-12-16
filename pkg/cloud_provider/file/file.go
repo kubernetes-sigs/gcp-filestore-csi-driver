@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -91,6 +92,8 @@ type PoolVolume struct {
 	// QuotaMib is the volume's quota: the most data, in MiB, that can be
 	// written to it. It is 0 if the API did not report a quota.
 	QuotaMib int64
+	// IpAcls are the volume's IP ACLs: the clients that its share exports to.
+	IpAcls []VolumePoolNfsExportOptions
 }
 
 // Lifecycle states of a volume pool volume, as reported by the Filestore API.
@@ -120,6 +123,11 @@ type VolumePoolVolume struct {
 	// QuotaMib is the volume's quota in MiB. Like every protobuf int64 field,
 	// the API encodes it as a JSON string.
 	QuotaMib int64 `json:"quotaMib,omitempty,string"`
+	// IpAcls are the volume's IP ACLs. CreateVolumePoolVolume never sets them,
+	// so a new volume gets the rules of the share it is bound to or, if the
+	// share sets none, the API's default rule, which lets every private IP
+	// address mount it read-write.
+	IpAcls []VolumePoolNfsExportOptions `json:"ipAcls,omitempty"`
 }
 
 // MinVolumePoolVolumeQuotaMib and MaxVolumePoolVolumeQuotaMib are the smallest
@@ -135,6 +143,7 @@ func (v *VolumePoolVolume) toPoolVolume() *PoolVolume {
 		Name:     v.Name,
 		State:    v.State,
 		QuotaMib: v.QuotaMib,
+		IpAcls:   v.IpAcls,
 	}
 	if v.MountPoint != nil {
 		vol.IpAddress = v.MountPoint.IpAddress
@@ -264,6 +273,7 @@ type Service interface {
 	CreateVolumePoolVolume(ctx context.Context, parentPool string, volumeID string, quotaMib int64) (*PoolVolume, error)
 	GetVolumePoolVolume(ctx context.Context, name string) (*PoolVolume, error)
 	DeleteVolumePoolVolume(ctx context.Context, name string) error
+	UpdateVolumePoolVolumeIpAcls(ctx context.Context, name string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error)
 }
 
 type gcfsServiceManager struct {
@@ -1630,6 +1640,9 @@ func extractPscEndpointProject(networkConfig *filev1beta1.NetworkConfig) string 
 
 const (
 	betaBasePath = "v1beta1"
+	// maxVolumePoolResponseBytes caps Volume Pool REST response and error bodies
+	// read into memory so a malformed or oversized response cannot exhaust memory.
+	maxVolumePoolResponseBytes = 10 << 20 // 10 MiB
 )
 
 func (manager *gcfsServiceManager) executeRESTRequest(ctx context.Context, method, endpointURI string, reqBody interface{}) (*http.Response, error) {
@@ -1659,23 +1672,40 @@ func (manager *gcfsServiceManager) executeRESTRequest(ctx context.Context, metho
 	return manager.httpClient.Do(req)
 }
 
-// escapeResourceName escapes each segment of a resource name, such as
-// projects/{project}/locations/{location}/volumePools/{pool}, for use as a URL
-// path, so that no segment can change the path or add a query.
-func escapeResourceName(name string) string {
+// escapeResourceName validates and escapes each segment of a resource name,
+// such as projects/{project}/locations/{location}/volumePools/{pool}, for use
+// as a URL path, rejecting empty segments, "." / ".." traversal segments, and
+// ASCII control characters (0x00-0x1F, 0x7F).
+func escapeResourceName(name string) (string, error) {
+	if name == "" {
+		return "", fmt.Errorf("invalid resource name %q: must not be empty", name)
+	}
 	segments := strings.Split(name, "/")
 	for i, s := range segments {
+		if s == "" || s == "." || s == ".." {
+			return "", fmt.Errorf("invalid resource name %q: invalid path segment %q", name, s)
+		}
+		for j := 0; j < len(s); j++ {
+			if s[j] < 0x20 || s[j] == 0x7f {
+				return "", fmt.Errorf("invalid resource name %q: segment contains control character", name)
+			}
+		}
 		segments[i] = url.PathEscape(s)
 	}
-	return strings.Join(segments, "/")
+	return strings.Join(segments, "/"), nil
 }
 
 // volumePoolResponseError returns the error for an HTTP response that a Volume
 // Pool call did not expect. googleapi.CheckResponse returns nil for every 2xx
 // status, so an unexpected 2xx status gets an explicit error instead of being
-// treated as success.
+// treated as success. The error body read is bounded by
+// maxVolumePoolResponseBytes.
 func volumePoolResponseError(resp *http.Response, call string) error {
-	if err := googleapi.CheckResponse(resp); err != nil {
+	limited := *resp
+	if resp.Body != nil {
+		limited.Body = io.NopCloser(io.LimitReader(resp.Body, maxVolumePoolResponseBytes))
+	}
+	if err := googleapi.CheckResponse(&limited); err != nil {
 		return err
 	}
 	return fmt.Errorf("%s: unexpected HTTP status %d", call, resp.StatusCode)
@@ -1685,7 +1715,11 @@ func volumePoolResponseError(resp *http.Response, call string) error {
 // parentPool, with a quota of quotaMib MiB. If quotaMib is 0, no quota is sent,
 // and the volume gets the volume pool's default volume quota.
 func (manager *gcfsServiceManager) CreateVolumePoolVolume(ctx context.Context, parentPool string, volumeID string, quotaMib int64) (*PoolVolume, error) {
-	endpointURI := fmt.Sprintf("%s/volumes?volumeId=%s", escapeResourceName(parentPool), url.QueryEscape(volumeID))
+	escapedPool, err := escapeResourceName(parentPool)
+	if err != nil {
+		return nil, err
+	}
+	endpointURI := fmt.Sprintf("%s/volumes?volumeId=%s", escapedPool, url.QueryEscape(volumeID))
 
 	// We purposefully populate the Description field to bypass a Google API Gateway
 	// REST-to-gRPC transcoding bug. The backend CreateVolumeRequest protobuf marks
@@ -1711,7 +1745,7 @@ func (manager *gcfsServiceManager) CreateVolumePoolVolume(ctx context.Context, p
 	}
 
 	var vol VolumePoolVolume
-	if err := json.NewDecoder(resp.Body).Decode(&vol); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxVolumePoolResponseBytes)).Decode(&vol); err != nil {
 		return nil, fmt.Errorf("failed to decode CreateVolume response: %w", err)
 	}
 	// The volume is returned whatever its state; the caller checks that it
@@ -1723,7 +1757,11 @@ func (manager *gcfsServiceManager) CreateVolumePoolVolume(ctx context.Context, p
 // projects/{project}/locations/{location}/volumePools/{pool}/volumes/{volume},
 // whatever its state.
 func (manager *gcfsServiceManager) GetVolumePoolVolume(ctx context.Context, name string) (*PoolVolume, error) {
-	resp, err := manager.executeRESTRequest(ctx, http.MethodGet, escapeResourceName(name), nil)
+	escapedName, err := escapeResourceName(name)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := manager.executeRESTRequest(ctx, http.MethodGet, escapedName, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1734,7 +1772,7 @@ func (manager *gcfsServiceManager) GetVolumePoolVolume(ctx context.Context, name
 	}
 
 	var vol VolumePoolVolume
-	if err := json.NewDecoder(resp.Body).Decode(&vol); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxVolumePoolResponseBytes)).Decode(&vol); err != nil {
 		return nil, fmt.Errorf("failed to decode GetVolume response: %w", err)
 	}
 	return vol.toPoolVolume(), nil
@@ -1745,7 +1783,11 @@ func (manager *gcfsServiceManager) GetVolumePoolVolume(ctx context.Context, name
 // 204 as an error, including 404; the caller decides whether a missing volume
 // counts as deleted.
 func (manager *gcfsServiceManager) DeleteVolumePoolVolume(ctx context.Context, name string) error {
-	resp, err := manager.executeRESTRequest(ctx, http.MethodDelete, escapeResourceName(name), nil)
+	escapedName, err := escapeResourceName(name)
+	if err != nil {
+		return err
+	}
+	resp, err := manager.executeRESTRequest(ctx, http.MethodDelete, escapedName, nil)
 	if err != nil {
 		return err
 	}
@@ -1755,4 +1797,79 @@ func (manager *gcfsServiceManager) DeleteVolumePoolVolume(ctx context.Context, n
 		return volumePoolResponseError(resp, "DeleteVolume")
 	}
 	return nil
+}
+
+// VolumePoolNfsExportOptions is one IP ACL rule of a volume pool volume: the
+// NFS export options for the clients in IpRanges. It mirrors every field of the
+// API's NfsExportOptions, even those that publishing never sets, such as the
+// anon IDs and the network: an update replaces the whole list of rules, so the
+// rules that publishing keeps, such as those set by hand, must be written back
+// exactly as they were read.
+type VolumePoolNfsExportOptions struct {
+	IpRanges        []string `json:"ipRanges,omitempty"`
+	AccessMode      string   `json:"accessMode,omitempty"`
+	SquashMode      string   `json:"squashMode,omitempty"`
+	AnonUid         int64    `json:"anonUid,omitempty,string"`
+	AnonGid         int64    `json:"anonGid,omitempty,string"`
+	SecurityFlavors []string `json:"securityFlavors,omitempty"`
+	Network         string   `json:"network,omitempty"`
+}
+
+// Values of VolumePoolNfsExportOptions.AccessMode, SquashMode and
+// SecurityFlavors.
+const (
+	VolumePoolAccessModeUnspecified = "ACCESS_MODE_UNSPECIFIED"
+	VolumePoolAccessModeReadWrite   = "READ_WRITE"
+	VolumePoolAccessModeReadOnly    = "READ_ONLY"
+	VolumePoolSquashModeUnspecified = "SQUASH_MODE_UNSPECIFIED"
+	VolumePoolSquashModeNoRoot      = "NO_ROOT_SQUASH"
+	VolumePoolSquashModeRoot        = "ROOT_SQUASH"
+	VolumePoolSecurityFlavorAuthSys = "AUTH_SYS"
+	// MaxVolumePoolIpAclEntries is the maximum number of NfsExportOptions
+	// entries accepted in a single Volume Pool volume's IP ACLs.
+	MaxVolumePoolIpAclEntries = 10
+	// MaxVolumePoolIpAclRanges is the maximum number of IP ranges accepted in
+	// a single Volume Pool volume's IP ACLs.
+	MaxVolumePoolIpAclRanges = 64
+)
+
+// volumePoolIpAclsUpdate is the body of a request that replaces a volume's IP
+// ACLs. IpAcls has no omitempty: an empty list must be sent to revoke all access.
+type volumePoolIpAclsUpdate struct {
+	Name   string                       `json:"name"`
+	IpAcls []VolumePoolNfsExportOptions `json:"ipAcls"`
+}
+
+// UpdateVolumePoolVolumeIpAcls replaces the IP ACLs of the volume pool volume
+// name with acls and returns the updated volume. An empty acls revokes all
+// client access to the volume. The call is synchronous: when it returns, the
+// volume's share exports to exactly the clients in acls.
+//
+// Like the other Volume Pool calls, it returns an error response as the
+// googleapi error that googleapi.CheckResponse builds, so that the caller can
+// classify it with IsHTTPNotFoundErr, IsAbortedErr and IsFailedPreconditionErr.
+func (manager *gcfsServiceManager) UpdateVolumePoolVolumeIpAcls(ctx context.Context, name string, acls []VolumePoolNfsExportOptions) (*PoolVolume, error) {
+	escapedName, err := escapeResourceName(name)
+	if err != nil {
+		return nil, err
+	}
+	if acls == nil {
+		acls = []VolumePoolNfsExportOptions{}
+	}
+	reqBody := &volumePoolIpAclsUpdate{Name: name, IpAcls: acls}
+	resp, err := manager.executeRESTRequest(ctx, http.MethodPatch, escapedName+"?updateMask=ipAcls", reqBody)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, volumePoolResponseError(resp, "UpdateVolume")
+	}
+
+	var vol VolumePoolVolume
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxVolumePoolResponseBytes)).Decode(&vol); err != nil {
+		return nil, fmt.Errorf("failed to decode UpdateVolume response: %w", err)
+	}
+	return vol.toPoolVolume(), nil
 }
