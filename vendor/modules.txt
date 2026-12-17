@@ -1,7 +1,7 @@
 # cloud.google.com/go v0.123.0
 ## explicit; go 1.24.0
 cloud.google.com/go
-# cloud.google.com/go/auth v0.24.4
+# cloud.google.com/go/auth v0.24.5
 ## explicit; go 1.26.0
 cloud.google.com/go/auth
 cloud.google.com/go/auth/credentials
@@ -483,7 +483,7 @@ golang.org/x/text/unicode/norm
 # golang.org/x/time v0.16.0
 ## explicit; go 1.26.0
 golang.org/x/time/rate
-# google.golang.org/api v0.317.0
+# google.golang.org/api v0.318.0
 ## explicit; go 1.26.0
 google.golang.org/api/cloudresourcemanager/v1
 google.golang.org/api/compute/v1
@@ -508,12 +508,12 @@ google.golang.org/genproto/googleapis/type/expr
 ## explicit; go 1.26.0
 google.golang.org/genproto/googleapis/api
 google.golang.org/genproto/googleapis/api/annotations
-# google.golang.org/genproto/googleapis/rpc v0.0.0-20261123191846-1e707ab9fbc2
+# google.golang.org/genproto/googleapis/rpc v0.0.0-20261202194610-22e8acf14972
 ## explicit; go 1.26.0
 google.golang.org/genproto/googleapis/rpc/code
 google.golang.org/genproto/googleapis/rpc/errdetails
 google.golang.org/genproto/googleapis/rpc/status
-# google.golang.org/grpc v1.85.0
+# google.golang.org/grpc v1.86.0
 ## explicit; go 1.26.0
 google.golang.org/grpc
 google.golang.org/grpc/attributes
