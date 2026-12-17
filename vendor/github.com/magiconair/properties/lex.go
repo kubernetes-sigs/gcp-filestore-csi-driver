@@ -1,4 +1,4 @@
-// Copyright 2018 Frank Schroeder. All rights reserved.
+// Copyright 2013-2022 Frank Schroeder. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 //
@@ -128,18 +128,6 @@ func (l *lexer) acceptRun(valid string) {
 	l.backup()
 }
 
-// acceptRunUntil consumes a run of runes up to a terminator.
-func (l *lexer) acceptRunUntil(term rune) {
-	for term != l.next() {
-	}
-	l.backup()
-}
-
-// hasText returns true if the current parsed text is not empty.
-func (l *lexer) isNotEmpty() bool {
-	return l.pos > l.start
-}
-
 // lineNumber reports which line we're on, based on the position of
 // the previous item returned by nextItem. Doing it this way
 // means we don't have to worry about peek double counting.
@@ -235,7 +223,7 @@ Loop:
 		case isEscape(r):
 			err := l.scanEscapeSequence()
 			if err != nil {
-				return l.errorf(err.Error())
+				return l.errorf("%s", err.Error())
 			}
 
 		case isEndOfKey(r):
@@ -284,7 +272,7 @@ func lexValue(l *lexer) stateFn {
 			} else {
 				err := l.scanEscapeSequence()
 				if err != nil {
-					return l.errorf(err.Error())
+					return l.errorf("%s", err.Error())
 				}
 			}
 

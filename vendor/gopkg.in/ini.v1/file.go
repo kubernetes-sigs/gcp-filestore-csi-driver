@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"strings"
 	"sync"
@@ -94,7 +93,7 @@ func (f *File) NewSection(name string) (*Section, error) {
 		defer f.lock.Unlock()
 	}
 
-	if !f.options.AllowNonUniqueSections && inSlice(name, f.sectionList) {
+	if !f.options.AllowNonUniqueSections && f.sections[name] != nil {
 		return f.sections[name][0], nil
 	}
 
@@ -142,6 +141,12 @@ func (f *File) GetSection(name string) (*Section, error) {
 	return secs[0], err
 }
 
+// HasSection returns true if the file contains a section with given name.
+func (f *File) HasSection(name string) bool {
+	section, _ := f.GetSection(name)
+	return section != nil
+}
+
 // SectionsByName returns all sections with given name.
 func (f *File) SectionsByName(name string) ([]*Section, error) {
 	if len(name) == 0 {
@@ -168,8 +173,9 @@ func (f *File) SectionsByName(name string) ([]*Section, error) {
 func (f *File) Section(name string) *Section {
 	sec, err := f.GetSection(name)
 	if err != nil {
-		// Note: It's OK here because the only possible error is empty section name,
-		// but if it's empty, this piece of code won't be executed.
+		if name == "" {
+			name = DefaultSection
+		}
 		sec, _ = f.NewSection(name)
 		return sec
 	}
@@ -326,6 +332,32 @@ func (f *File) Append(source interface{}, others ...interface{}) error {
 	return f.Reload()
 }
 
+func writeCommentLines(buf *bytes.Buffer, comment, indent string) error {
+	if len(comment) == 0 {
+		return nil
+	}
+	lines := strings.Split(comment, LineBreak)
+	for i := range lines {
+		if len(lines[i]) == 0 {
+			continue
+		}
+		if len(indent) > 0 {
+			if _, err := buf.WriteString(indent); err != nil {
+				return err
+			}
+		}
+		if lines[i][0] != '#' && lines[i][0] != ';' {
+			lines[i] = "; " + strings.TrimSpace(lines[i])
+		} else {
+			lines[i] = lines[i][:1] + " " + strings.TrimSpace(lines[i][1:])
+		}
+		if _, err := buf.WriteString(lines[i] + LineBreak); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (f *File) writeToBuffer(indent string) (*bytes.Buffer, error) {
 	equalSign := DefaultFormatLeft + f.options.KeyValueDelimiterOnWrite + DefaultFormatRight
 
@@ -335,6 +367,7 @@ func (f *File) writeToBuffer(indent string) (*bytes.Buffer, error) {
 
 	// Use buffer to make sure target is safe until finish encoding.
 	buf := bytes.NewBuffer(nil)
+	lastSectionIdx := len(f.sectionList) - 1
 	for i, sname := range f.sectionList {
 		sec := f.SectionWithIndex(sname, f.sectionIndexes[i])
 		if len(sec.Comment) > 0 {
@@ -359,17 +392,21 @@ func (f *File) writeToBuffer(indent string) (*bytes.Buffer, error) {
 			}
 		} else {
 			// Write nothing if default section is empty
-			if len(sec.keyList) == 0 {
+			if len(sec.keyList) == 0 && len(sec.TrailingComment) == 0 {
 				continue
 			}
 		}
 
+		isLastSection := i == lastSectionIdx
 		if sec.isRawSection {
 			if _, err := buf.WriteString(sec.rawBody); err != nil {
 				return nil, err
 			}
+			if err := writeCommentLines(buf, sec.TrailingComment, ""); err != nil {
+				return nil, err
+			}
 
-			if PrettySection {
+			if PrettySection && !isLastSection {
 				// Put a line between sections
 				if _, err := buf.WriteString(LineBreak); err != nil {
 					return nil, err
@@ -422,10 +459,6 @@ func (f *File) writeToBuffer(indent string) (*bytes.Buffer, error) {
 				}
 			}
 
-			if len(indent) > 0 && sname != DefaultSection {
-				buf.WriteString(indent)
-			}
-
 			switch {
 			case key.isAutoIncrement:
 				kname = "-"
@@ -435,16 +468,17 @@ func (f *File) writeToBuffer(indent string) (*bytes.Buffer, error) {
 				kname = `"""` + kname + `"""`
 			}
 
-			for _, val := range key.ValueWithShadows() {
+			writeKeyValue := func(val string) (bool, error) {
+				if len(indent) > 0 && sname != DefaultSection {
+					buf.WriteString(indent)
+				}
 				if _, err := buf.WriteString(kname); err != nil {
-					return nil, err
+					return false, err
 				}
 
 				if key.isBooleanType {
-					if kname != sec.keyList[len(sec.keyList)-1] {
-						buf.WriteString(LineBreak)
-					}
-					continue KeyList
+					buf.WriteString(LineBreak)
+					return true, nil
 				}
 
 				// Write out alignment spaces before "=" sign
@@ -457,11 +491,38 @@ func (f *File) writeToBuffer(indent string) (*bytes.Buffer, error) {
 					val = `"""` + val + `"""`
 				} else if !f.options.IgnoreInlineComment && strings.ContainsAny(val, "#;") {
 					val = "`" + val + "`"
+				} else if (!f.options.PreserveSurroundedQuote &&
+					(hasSurroundedQuote(val, '"') || hasSurroundedQuote(val, '\''))) ||
+					strings.HasPrefix(val, `"""`) {
+					// Reader would unquote these or read them as a wrapper, so escape.
+					val = "`" + val + "`"
 				} else if len(strings.TrimSpace(val)) != len(val) {
-					val = `"` + val + `"`
+					if strings.Contains(val, `"`) {
+						// Reader can't strip "..." with an inner quote; wrap raw instead.
+						val = "`" + val + "`"
+					} else {
+						val = `"` + val + `"`
+					}
 				}
 				if _, err := buf.WriteString(equalSign + val + LineBreak); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
+
+			shadows := key.ValueWithShadows()
+			if len(shadows) == 0 {
+				if _, err := writeKeyValue(""); err != nil {
 					return nil, err
+				}
+			}
+
+			for _, val := range shadows {
+				exitLoop, err := writeKeyValue(val)
+				if err != nil {
+					return nil, err
+				} else if exitLoop {
+					continue KeyList
 				}
 			}
 
@@ -472,7 +533,11 @@ func (f *File) writeToBuffer(indent string) (*bytes.Buffer, error) {
 			}
 		}
 
-		if PrettySection {
+		if err := writeCommentLines(buf, sec.TrailingComment, ""); err != nil {
+			return nil, err
+		}
+
+		if PrettySection && !isLastSection {
 			// Put a line between sections
 			if _, err := buf.WriteString(LineBreak); err != nil {
 				return nil, err
@@ -508,7 +573,7 @@ func (f *File) SaveToIndent(filename, indent string) error {
 		return err
 	}
 
-	return ioutil.WriteFile(filename, buf.Bytes(), 0666)
+	return os.WriteFile(filename, buf.Bytes(), 0666)
 }
 
 // SaveTo writes content to file system.
