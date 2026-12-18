@@ -73,36 +73,42 @@ func newParser(r io.Reader, opts parserOptions) *parser {
 // BOM handles header of UTF-8, UTF-16 LE and UTF-16 BE's BOM format.
 // http://en.wikipedia.org/wiki/Byte_order_mark#Representations_of_byte_order_marks_by_encoding
 func (p *parser) BOM() error {
-	mask, err := p.buf.Peek(2)
-	if err != nil && err != io.EOF {
-		return err
-	} else if len(mask) < 2 {
-		return nil
-	}
-
-	switch {
-	case mask[0] == 254 && mask[1] == 255:
-		fallthrough
-	case mask[0] == 255 && mask[1] == 254:
-		_, err = p.buf.Read(mask)
-		if err != nil {
-			return err
-		}
-	case mask[0] == 239 && mask[1] == 187:
-		mask, err := p.buf.Peek(3)
+	// Strip every leading BOM: a file may accidentally carry more than one
+	// (e.g. a tool prepending a BOM to already-BOM'd content). Stopping after
+	// the first one leaves the remaining BOM on the next token and makes the
+	// parser fail with a misleading "key-value delimiter not found" (#390).
+	for {
+		mask, err := p.buf.Peek(2)
 		if err != nil && err != io.EOF {
 			return err
-		} else if len(mask) < 3 {
+		} else if len(mask) < 2 {
 			return nil
 		}
-		if mask[2] == 191 {
-			_, err = p.buf.Read(mask)
-			if err != nil {
+
+		switch {
+		case mask[0] == 254 && mask[1] == 255:
+			fallthrough
+		case mask[0] == 255 && mask[1] == 254:
+			if _, err = p.buf.Read(mask); err != nil {
 				return err
 			}
+		case mask[0] == 239 && mask[1] == 187:
+			mask, err := p.buf.Peek(3)
+			if err != nil && err != io.EOF {
+				return err
+			} else if len(mask) < 3 {
+				return nil
+			}
+			if mask[2] != 191 {
+				return nil
+			}
+			if _, err = p.buf.Read(mask); err != nil {
+				return err
+			}
+		default:
+			return nil
 		}
 	}
-	return nil
 }
 
 func (p *parser) readUntil(delim byte) ([]byte, error) {
@@ -130,13 +136,14 @@ func readKeyName(delimiters string, in []byte) (string, int, error) {
 
 	// Check if key name surrounded by quotes.
 	var keyQuote string
-	if line[0] == '"' {
-		if len(line) > 6 && string(line[0:3]) == `"""` {
+	switch line[0] {
+	case '"':
+		if len(line) > 6 && line[0:3] == `"""` {
 			keyQuote = `"""`
 		} else {
 			keyQuote = `"`
 		}
-	} else if line[0] == '`' {
+	case '`':
 		keyQuote = "`"
 	}
 
@@ -164,6 +171,10 @@ func readKeyName(delimiters string, in []byte) (string, int, error) {
 	if endIdx < 0 {
 		return "", -1, ErrDelimiterNotFound{line}
 	}
+	if endIdx == 0 {
+		return "", -1, ErrEmptyKeyName{line}
+	}
+
 	return strings.TrimSpace(line[0:endIdx]), endIdx + 1, nil
 }
 
@@ -177,6 +188,13 @@ func (p *parser) readMultilines(line, val, valQuote string) (string, error) {
 
 		pos := strings.LastIndex(next, valQuote)
 		if pos > -1 {
+			// Check if the line ends with backslash continuation after the quote
+			restOfLine := strings.TrimRight(next[pos+len(valQuote):], "\r\n")
+			if !p.options.IgnoreContinuation && strings.HasSuffix(strings.TrimSpace(restOfLine), `\`) {
+				val += next
+				continue
+			}
+
 			val += next[:pos]
 
 			comment, has := cleanComment([]byte(next[pos:]))
@@ -213,6 +231,42 @@ func (p *parser) readContinuationLines(val string) (string, error) {
 	return val, nil
 }
 
+func inlineCommentIndex(line string, spaceBefore bool) int {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if quote == '"' && ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if i == 0 && (ch == '\'' || ch == '"') {
+			quote = ch
+			continue
+		}
+		if ch != '#' && ch != ';' {
+			continue
+		}
+		if !spaceBefore {
+			return i
+		}
+		if i > 0 && line[i-1] == ' ' {
+			return i - 1
+		}
+	}
+	return -1
+}
+
 // hasSurroundedQuote check if and only if the first and last characters
 // are quotes \" or \'.
 // It returns false if any other parts also contain same kind of quotes.
@@ -232,7 +286,7 @@ func (p *parser) readValue(in []byte, bufferSize int) (string, error) {
 	}
 
 	var valQuote string
-	if len(line) > 3 && string(line[0:3]) == `"""` {
+	if len(line) > 3 && line[0:3] == `"""` {
 		valQuote = `"""`
 	} else if line[0] == '`' {
 		valQuote = "`"
@@ -249,7 +303,7 @@ func (p *parser) readValue(in []byte, bufferSize int) (string, error) {
 		}
 
 		if p.options.UnescapeValueDoubleQuotes && valQuote == `"` {
-			return strings.Replace(line[startIdx:pos+startIdx], `\"`, `"`, -1), nil
+			return strings.ReplaceAll(line[startIdx:pos+startIdx], `\"`, `"`), nil
 		}
 		return line[startIdx : pos+startIdx], nil
 	}
@@ -264,24 +318,13 @@ func (p *parser) readValue(in []byte, bufferSize int) (string, error) {
 		return p.readContinuationLines(line[:len(line)-1])
 	}
 
-	// Check if ignore inline comment
+	// Check for inline comments only outside a value's surrounding quotes.
 	if !p.options.IgnoreInlineComment {
-		var i int
-		if p.options.SpaceBeforeInlineComment {
-			i = strings.Index(line, " #")
-			if i == -1 {
-				i = strings.Index(line, " ;")
-			}
-
-		} else {
-			i = strings.IndexAny(line, "#;")
-		}
-
+		i := inlineCommentIndex(line, p.options.SpaceBeforeInlineComment)
 		if i > -1 {
 			p.comment.WriteString(line[i:])
 			line = strings.TrimSpace(line[:i])
 		}
-
 	}
 
 	// Trim single and double quotes
@@ -289,12 +332,8 @@ func (p *parser) readValue(in []byte, bufferSize int) (string, error) {
 		hasSurroundedQuote(line, '"')) && !p.options.PreserveSurroundedQuote {
 		line = line[1 : len(line)-1]
 	} else if len(valQuote) == 0 && p.options.UnescapeValueCommentSymbols {
-		if strings.Contains(line, `\;`) {
-			line = strings.Replace(line, `\;`, ";", -1)
-		}
-		if strings.Contains(line, `\#`) {
-			line = strings.Replace(line, `\#`, "#", -1)
-		}
+		line = strings.ReplaceAll(line, `\;`, ";")
+		line = strings.ReplaceAll(line, `\#`, "#")
 	} else if p.options.AllowPythonMultilineValues && lastChar == '\n' {
 		return p.readPythonMultilines(line, bufferSize)
 	}
@@ -306,15 +345,9 @@ func (p *parser) readPythonMultilines(line string, bufferSize int) (string, erro
 	parserBufferPeekResult, _ := p.buf.Peek(bufferSize)
 	peekBuffer := bytes.NewBuffer(parserBufferPeekResult)
 
-	indentSize := 0
 	for {
 		peekData, peekErr := peekBuffer.ReadBytes('\n')
-		if peekErr != nil {
-			if peekErr == io.EOF {
-				p.debug("readPythonMultilines: io.EOF, peekData: %q, line: %q", string(peekData), line)
-				return line, nil
-			}
-
+		if peekErr != nil && peekErr != io.EOF {
 			p.debug("readPythonMultilines: failed to peek with error: %v", peekErr)
 			return "", peekErr
 		}
@@ -333,19 +366,6 @@ func (p *parser) readPythonMultilines(line string, bufferSize int) (string, erro
 			return line, nil
 		}
 
-		// Determine indent size and line prefix.
-		currentIndentSize := len(peekMatches[1])
-		if indentSize < 1 {
-			indentSize = currentIndentSize
-			p.debug("readPythonMultilines: indent size is %d", indentSize)
-		}
-
-		// Make sure each line is indented at least as far as first line.
-		if currentIndentSize < indentSize {
-			p.debug("readPythonMultilines: end of value, current indent: %d, expected indent: %d, line: %q", currentIndentSize, indentSize, line)
-			return line, nil
-		}
-
 		// Advance the parser reader (buffer) in-sync with the peek buffer.
 		_, err := p.buf.Discard(len(peekData))
 		if err != nil {
@@ -353,8 +373,7 @@ func (p *parser) readPythonMultilines(line string, bufferSize int) (string, erro
 			return "", err
 		}
 
-		// Handle indented empty line.
-		line += "\n" + peekMatches[1][indentSize:] + peekMatches[2]
+		line += "\n" + peekMatches[0]
 	}
 }
 
@@ -465,12 +484,15 @@ func (f *File) parse(reader io.Reader) (err error) {
 			// Reset auto-counter and comments
 			p.comment.Reset()
 			p.count = 1
+			// Nested values can't span sections
+			isLastValueEmpty = false
 
 			inUnparseableSection = false
 			for i := range f.options.UnparseableSections {
 				if f.options.UnparseableSections[i] == name ||
 					((f.options.Insensitive || f.options.InsensitiveSections) && strings.EqualFold(f.options.UnparseableSections[i], name)) {
 					inUnparseableSection = true
+					section.isRawSection = true
 					continue
 				}
 			}
@@ -478,15 +500,15 @@ func (f *File) parse(reader io.Reader) (err error) {
 		}
 
 		if inUnparseableSection {
-			section.isRawSection = true
 			section.rawBody += string(line)
 			continue
 		}
 
 		kname, offset, err := readKeyName(f.options.KeyValueDelimiters, line)
 		if err != nil {
+			switch {
 			// Treat as boolean key when desired, and whole line is key name.
-			if IsErrDelimiterNotFound(err) {
+			case IsErrDelimiterNotFound(err):
 				switch {
 				case f.options.AllowBooleanKeys:
 					kname, err := p.readValue(line, parserBufferSize)
@@ -504,6 +526,8 @@ func (f *File) parse(reader io.Reader) (err error) {
 				case f.options.SkipUnrecognizableLines:
 					continue
 				}
+			case IsErrEmptyKeyName(err) && f.options.SkipUnrecognizableLines:
+				continue
 			}
 			return err
 		}
@@ -530,6 +554,12 @@ func (f *File) parse(reader io.Reader) (err error) {
 		key.Comment = strings.TrimSpace(p.comment.String())
 		p.comment.Reset()
 		lastRegularKey = key
+	}
+	// Comments after the last key/section are otherwise dropped on EOF
+	// (e.g. Ansible blockinfile # END markers). Keep them on the last section.
+	if p.comment.Len() > 0 {
+		section.TrailingComment = strings.TrimSpace(p.comment.String())
+		p.comment.Reset()
 	}
 	return nil
 }
