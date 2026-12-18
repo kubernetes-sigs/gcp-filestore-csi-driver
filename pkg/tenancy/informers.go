@@ -249,6 +249,14 @@ func (s *SharedInformers) Start(runCtx, syncCtx context.Context) error {
 		}
 		return fmt.Errorf("waiting for shared multi-tenant informer caches to sync: %w", cause)
 	}
+	if s.isStopped() || runCtx.Err() != nil {
+		s.Shutdown()
+		cause := runCtx.Err()
+		if cause == nil {
+			cause = context.Canceled
+		}
+		return fmt.Errorf("shared multi-tenant informers stopped during startup: %w", cause)
+	}
 	return nil
 }
 
@@ -270,8 +278,23 @@ func (s *SharedInformers) HasSynced() bool {
 	return s.pvcInformer.HasSynced() && s.pvInformer.HasSynced() && s.storageClassInformer.HasSynced() && s.namespaceInformer.HasSynced()
 }
 
-func (s *SharedInformers) NamespaceLister() corev1listers.NamespaceLister       { return s.namespaceLister }
+// NamespaceLister returns the cached Namespace lister. Callers must gate reads
+// on HasSynced() (listers continue serving stale objects before initial sync
+// and after Shutdown), must DeepCopy objects before mutating, and receive
+// objects with managedFields and annotations outside preservedAnnotationPrefixes
+// stripped.
+func (s *SharedInformers) NamespaceLister() corev1listers.NamespaceLister { return s.namespaceLister }
+
+// PVCLister returns the cached PersistentVolumeClaim lister. Callers must gate
+// reads on HasSynced(), must DeepCopy objects before mutating, and receive
+// objects with managedFields and annotations outside preservedAnnotationPrefixes
+// stripped.
 func (s *SharedInformers) PVCLister() corev1listers.PersistentVolumeClaimLister { return s.pvcLister }
+
+// StorageClassLister returns the cached StorageClass lister. Callers must gate
+// reads on HasSynced(), must DeepCopy objects before mutating, and receive
+// objects with managedFields and annotations outside preservedAnnotationPrefixes
+// stripped.
 func (s *SharedInformers) StorageClassLister() storagev1listers.StorageClassLister {
 	return s.storageClassLister
 }

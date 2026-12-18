@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,9 +44,9 @@ func makePV(name, driver, handle string, labels map[string]string, phase corev1.
 	return pv
 }
 
-func startTestInformers(t *testing.T, objs ...runtime.Object) *SharedInformers {
+func startTestInformersWithClient(t *testing.T, client *fake.Clientset) *SharedInformers {
 	t.Helper()
-	si, err := NewSharedInformers(fake.NewSimpleClientset(objs...), 0)
+	si, err := NewSharedInformers(client, 0)
 	if err != nil {
 		t.Fatalf("NewSharedInformers: %v", err)
 	}
@@ -60,6 +61,30 @@ func startTestInformers(t *testing.T, objs ...runtime.Object) *SharedInformers {
 		t.Fatalf("SharedInformers.Start: %v", err)
 	}
 	return si
+}
+
+func startTestInformers(t *testing.T, objs ...runtime.Object) *SharedInformers {
+	t.Helper()
+	return startTestInformersWithClient(t, fake.NewSimpleClientset(objs...))
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func assertEmptyInputError(t *testing.T, op string, err error) {
+	t.Helper()
+	if err == nil || apierrors.IsNotFound(err) || !strings.Contains(err.Error(), "must not be empty") {
+		t.Fatalf("%s err = %v; want non-NotFound 'must not be empty' error", op, err)
+	}
 }
 
 func TestSharedInformersTransformAndListers(t *testing.T) {
@@ -78,7 +103,8 @@ func TestSharedInformersTransformAndListers(t *testing.T) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a"}}
 	sc := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "sc-a"}, Provisioner: DriverName}
 
-	si := startTestInformers(t, pvc, ns, sc)
+	fakeClient := fake.NewSimpleClientset(pvc, ns, sc)
+	si := startTestInformersWithClient(t, fakeClient)
 	if !si.HasSynced() {
 		t.Fatal("expected HasSynced() == true")
 	}
@@ -113,17 +139,19 @@ func TestSharedInformersTransformAndListers(t *testing.T) {
 		t.Fatalf("GetStorageClassLive = (%v, %v); want sc-a", got, err)
 	}
 
-	if _, err := si.GetNamespaceLive(ctx, ""); err == nil {
-		t.Fatal("GetNamespaceLive empty name succeeded; want error")
-	}
-	if _, err := si.GetPVCLive(ctx, "", "claim-a"); err == nil {
-		t.Fatal("GetPVCLive empty namespace succeeded; want error")
-	}
-	if _, err := si.GetPVCLive(ctx, "ns-a", ""); err == nil {
-		t.Fatal("GetPVCLive empty name succeeded; want error")
-	}
-	if _, err := si.GetStorageClassLive(ctx, ""); err == nil {
-		t.Fatal("GetStorageClassLive empty name succeeded; want error")
+	// Stop reflectors before clearing actions so async Watch calls cannot race with the 0-action assertion.
+	si.Shutdown()
+	fakeClient.ClearActions()
+	_, err = si.GetNamespaceLive(ctx, "")
+	assertEmptyInputError(t, "GetNamespaceLive empty name", err)
+	_, err = si.GetPVCLive(ctx, "", "claim-a")
+	assertEmptyInputError(t, "GetPVCLive empty namespace", err)
+	_, err = si.GetPVCLive(ctx, "ns-a", "")
+	assertEmptyInputError(t, "GetPVCLive empty name", err)
+	_, err = si.GetStorageClassLive(ctx, "")
+	assertEmptyInputError(t, "GetStorageClassLive empty name", err)
+	if actions := fakeClient.Actions(); len(actions) != 0 {
+		t.Fatalf("expected 0 API actions for empty Get*Live inputs; got %d (%v)", len(actions), actions)
 	}
 }
 
@@ -174,7 +202,7 @@ func TestSharedInformersLifecycleAndValidation(t *testing.T) {
 		t.Fatal("repeated Start after failed sync succeeded; want error")
 	}
 
-	// Verify repeated Start rejection and HasSynced/GetPVByVolumeHandle after stop.
+	// Verify repeated Start rejection, runCtx AfterFunc stop, and post-stop reads.
 	activeSI, err := NewSharedInformers(fake.NewSimpleClientset(), 0)
 	if err != nil {
 		t.Fatalf("NewSharedInformers: %v", err)
@@ -186,13 +214,108 @@ func TestSharedInformersLifecycleAndValidation(t *testing.T) {
 	if err := activeSI.Start(runCtx, runCtx); err == nil {
 		t.Fatal("repeated Start on running SharedInformers succeeded; want error")
 	}
+	// Cancel runCtx alone first so context.AfterFunc is exercised before Shutdown().
 	runCancel()
-	activeSI.Shutdown()
-	if activeSI.HasSynced() {
-		t.Fatal("expected HasSynced() == false after Shutdown")
-	}
+	waitForCondition(t, 3*time.Second, "HasSynced() == false after runCtx cancel", func() bool {
+		return !activeSI.HasSynced()
+	})
 	if _, err := activeSI.GetPVByVolumeHandle("handle-a"); !errors.Is(err, ErrInformerNotSynced) {
-		t.Fatalf("GetPVByVolumeHandle after Shutdown err = %v; want ErrInformerNotSynced", err)
+		t.Fatalf("GetPVByVolumeHandle after runCtx cancel err = %v; want ErrInformerNotSynced", err)
+	}
+	activeSI.Shutdown()
+
+	// Verify runCtx cancel and Shutdown() each unblock Start() mid-sync promptly.
+	for _, mode := range []string{"runCtx-cancel", "shutdown"} {
+		t.Run("mid-sync unblock via "+mode, func(t *testing.T) {
+			blockedClient := fake.NewSimpleClientset()
+			listHit := make(chan struct{})
+			var hitOnce sync.Once
+			blockedClient.PrependReactor("list", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+				hitOnce.Do(func() { close(listHit) })
+				return true, nil, errors.New("simulated namespaces list failure")
+			})
+			midSI, err := NewSharedInformers(blockedClient, 0)
+			if err != nil {
+				t.Fatalf("NewSharedInformers: %v", err)
+			}
+			rCtx, rCancel := context.WithCancel(context.Background())
+			defer rCancel()
+			sCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer sCancel()
+
+			errCh := make(chan error, 1)
+			go func() { errCh <- midSI.Start(rCtx, sCtx) }()
+
+			select {
+			case <-listHit:
+			case <-time.After(3 * time.Second):
+				rCancel()
+				t.Fatal("namespaces list reactor was not invoked")
+			}
+			if mode == "runCtx-cancel" {
+				rCancel()
+			} else {
+				midSI.Shutdown()
+			}
+
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Start mid-sync %s err = %v; want context.Canceled", mode, err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("Start did not unblock promptly on mid-sync %s", mode)
+			}
+			midSI.Shutdown()
+		})
+	}
+}
+
+func TestSharedInformersConcurrentLifecycle(t *testing.T) {
+	tenantA := map[string]string{
+		AccessLevelLabelKey:    AccessLevelTenant,
+		ProviderConfigLabelKey: "pc-a",
+		TenantLabelKey:         "tenant-a",
+		ProjectLabelKey:        "t1001",
+	}
+	for i := 0; i < 5; i++ {
+		si, err := NewSharedInformers(fake.NewSimpleClientset(
+			makePV("pv-race", DriverName, "handle-race", tenantA, corev1.VolumeBound),
+		), 0)
+		if err != nil {
+			t.Fatalf("NewSharedInformers: %v", err)
+		}
+		runCtx, runCancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			_ = si.Start(runCtx, runCtx)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = si.Start(runCtx, runCtx)
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_ = si.HasSynced()
+				_, _ = si.GetPVByVolumeHandle("handle-race")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if i%2 == 0 {
+				runCancel()
+			}
+			si.Shutdown()
+		}()
+		wg.Wait()
+		runCancel()
+		si.Shutdown()
+		if si.HasSynced() {
+			t.Fatal("expected HasSynced() == false after concurrent Shutdown")
+		}
 	}
 }
 
@@ -221,9 +344,12 @@ func TestGetPVByVolumeHandle(t *testing.T) {
 
 	si := startTestInformers(t,
 		makePV("pv-other-driver", "pd.csi.storage.gke.io", "modeInstance/us-central1-a/inst/share", tenantA, corev1.VolumeBound),
+		makePV("pv-single", DriverName, "handle-single", tenantA, corev1.VolumeBound),
 		// Name Released before Bound lexicographically so Bound preference is exercised.
 		makePV("pv-a-released", DriverName, "handle-dup-same", tenantA, corev1.VolumeReleased),
 		makePV("pv-z-bound", DriverName, "handle-dup-same", tenantA, corev1.VolumeBound),
+		makePV("pv-a-available", DriverName, "handle-dup-nonbound", tenantA, corev1.VolumeAvailable),
+		makePV("pv-z-released", DriverName, "handle-dup-nonbound", tenantA, corev1.VolumeReleased),
 		makePV("pv-conflict-a", DriverName, "handle-conflict", tenantA, corev1.VolumeBound),
 		makePV("pv-conflict-b", DriverName, "handle-conflict", tenantB, corev1.VolumeReleased),
 		makePV("pv-uid-old", DriverName, "handle-uid-conflict", tenantA, corev1.VolumeReleased),
@@ -237,14 +363,16 @@ func TestGetPVByVolumeHandle(t *testing.T) {
 		handle       string
 		wantPV       string
 		wantErr      error
-		wantAnyErr   bool
+		wantEmptyErr bool
 		wantNotFd    bool
 		forbidSubstr []string
 	}{
-		{name: "empty handle returns error", handle: "", wantAnyErr: true},
+		{name: "empty handle returns error", handle: "", wantEmptyErr: true},
 		{name: "other driver excluded from index", handle: "modeInstance/us-central1-a/inst/share", wantNotFd: true},
 		{name: "missing handle returns NotFound", handle: "handle-missing", wantNotFd: true},
+		{name: "normal single PV lookup", handle: "handle-single", wantPV: "pv-single"},
 		{name: "same-tenant duplicates prefer Bound PV over earlier-sorted Released PV", handle: "handle-dup-same", wantPV: "pv-z-bound"},
+		{name: "same-tenant non-Bound duplicates return first sorted PV", handle: "handle-dup-nonbound", wantPV: "pv-a-available"},
 		{
 			name:         "cross-tenant handle collision fails closed without leaking tenant labels",
 			handle:       "handle-conflict",
@@ -272,10 +400,8 @@ func TestGetPVByVolumeHandle(t *testing.T) {
 						t.Fatalf("collision error %q leaked tenant label %q", err.Error(), bad)
 					}
 				}
-			case tc.wantAnyErr:
-				if err == nil {
-					t.Fatalf("got (%v, nil); want error", pv)
-				}
+			case tc.wantEmptyErr:
+				assertEmptyInputError(t, "GetPVByVolumeHandle empty handle", err)
 			default:
 				if err != nil || pv.Name != tc.wantPV {
 					t.Fatalf("got (%v, %v); want %q", pv, err, tc.wantPV)
@@ -283,4 +409,62 @@ func TestGetPVByVolumeHandle(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetPVByVolumeHandleWatchUpdates(t *testing.T) {
+	tenantA := map[string]string{
+		AccessLevelLabelKey:    AccessLevelTenant,
+		ProviderConfigLabelKey: "pc-a",
+		TenantLabelKey:         "tenant-a",
+		ProjectLabelKey:        "t1001",
+	}
+	tenantB := map[string]string{
+		AccessLevelLabelKey:    AccessLevelTenant,
+		ProviderConfigLabelKey: "pc-b",
+		TenantLabelKey:         "tenant-b",
+		ProjectLabelKey:        "t2002",
+	}
+	client := fake.NewSimpleClientset(
+		makePV("pv-watch-a", DriverName, "handle-watch", tenantA, corev1.VolumeBound),
+		makePV("pv-watch-b", DriverName, "handle-watch", tenantB, corev1.VolumeReleased),
+	)
+	si := startTestInformersWithClient(t, client)
+	ctx := context.Background()
+
+	if _, err := si.GetPVByVolumeHandle("handle-watch"); !errors.Is(err, ErrAmbiguousVolumeHandle) {
+		t.Fatalf("initial colliding lookup err = %v; want ErrAmbiguousVolumeHandle", err)
+	}
+
+	// Watch CREATE adds a new PV to PVVolumeHandleIndex.
+	if _, err := client.CoreV1().PersistentVolumes().Create(ctx,
+		makePV("pv-watch-new", DriverName, "handle-new", tenantA, corev1.VolumeBound),
+		metav1.CreateOptions{},
+	); err != nil {
+		t.Fatalf("Create PV: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "watch CREATE indexing pv-watch-new", func() bool {
+		pv, err := si.GetPVByVolumeHandle("handle-new")
+		return err == nil && pv.Name == "pv-watch-new"
+	})
+
+	// Watch UPDATE relabeling colliding PV to tenantA resolves the collision.
+	if _, err := client.CoreV1().PersistentVolumes().Update(ctx,
+		makePV("pv-watch-b", DriverName, "handle-watch", tenantA, corev1.VolumeReleased),
+		metav1.UpdateOptions{},
+	); err != nil {
+		t.Fatalf("Update PV: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "watch UPDATE resolving handle-watch collision", func() bool {
+		pv, err := si.GetPVByVolumeHandle("handle-watch")
+		return err == nil && pv.Name == "pv-watch-a"
+	})
+
+	// Watch DELETE removes PV from PVVolumeHandleIndex.
+	if err := client.CoreV1().PersistentVolumes().Delete(ctx, "pv-watch-new", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("Delete PV: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "watch DELETE removing pv-watch-new", func() bool {
+		_, err := si.GetPVByVolumeHandle("handle-new")
+		return apierrors.IsNotFound(err)
+	})
 }
