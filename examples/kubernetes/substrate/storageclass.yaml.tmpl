@@ -7,13 +7,22 @@
 # deploy/kubernetes/overlays/substrate/README.md.
 #
 # Usage (Automated):
-#   Use the deployment script to dynamically render and apply this template:
-#   deploy.sh --location <LOCATION> --volumepool-name <VOLUMEPOOL_NAME>
+#   On Substrate v1.0.x, the deployment script renders and applies this template
+#   (on Substrate v1.1+ it registers externalvolumeclass.yaml.tmpl instead):
+#   deploy.sh --project-id <PROJECT_ID> --volumepool-location <LOCATION> --volumepool-name <VOLUMEPOOL_NAME>
 #
 # Usage (Manual):
 #   1. Copy this template to a new file (e.g., storageclass.yaml).
 #   2. Replace <PROJECT_ID>, <LOCATION>, <VOLUMEPOOL_NAME>, and <STORAGECLASS_NAME>.
 #   3. Apply: kubectl apply -f storageclass.yaml
+#
+# Mount options:
+#   Agent Substrate ignores StorageClass.mountOptions, so the NFS client options
+#   are in parameters.mount-options, as one comma-separated string without
+#   spaces. They are for dedicated single-actor workspaces, where one node mounts
+#   a volume at a time. Before you change them or use this class for anything
+#   else, see "StorageClass & NFS Mount Options" in
+#   deploy/kubernetes/overlays/substrate/README.md.
 
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
@@ -22,6 +31,7 @@ metadata:
 provisioner: filestore.csi.storage.gke.io
 parameters:
   volume-pool: "projects/<PROJECT_ID>/locations/<LOCATION>/volumePools/<VOLUMEPOOL_NAME>"
+  mount-options: "vers=3,proto=tcp,mountproto=tcp,port=2049,mountport=2050,nolock,nconnect=8,rsize=524288,wsize=524288,actimeo=60"
 allowVolumeExpansion: false
 reclaimPolicy: Delete
 volumeBindingMode: Immediate

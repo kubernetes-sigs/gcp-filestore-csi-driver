@@ -7,3 +7,19 @@ reclaimPolicy: Delete
 volumeBindingMode: Immediate
 parameters:
   volume-pool: "projects/demo-project/locations/us-central1/volumePools/demo-pool-1"
+# NFSv3 mount options for volumes that Pods on several nodes may mount at once,
+# including ReadWriteOnce PVCs (the CSIDriver sets attachRequired: false, so a
+# ReadWriteOnce PVC can be mounted on two nodes during a rolling update). Don't
+# add nolock or actimeo=60 here. For a volume that one Pod uses at a time, use
+# storageclass-single-node.yaml with pvc-single-node.yaml. For what the options
+# do and their caveats, see "StorageClass & NFS Mount Options" in
+# deploy/kubernetes/overlays/substrate/README.md.
+mountOptions:
+  - vers=3
+  - proto=tcp
+  - mountproto=tcp
+  - port=2049
+  - mountport=2050
+  - nconnect=8
+  - rsize=524288
+  - wsize=524288
