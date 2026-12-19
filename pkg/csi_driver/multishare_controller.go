@@ -350,7 +350,11 @@ func (m *MultishareController) getShareAndGenerateCSICreateVolumeResponse(ctx co
 	if share.State != "READY" {
 		return nil, status.Errorf(codes.Aborted, "share %s not ready, state %s", share.Name, share.State)
 	}
-	return m.generateCSICreateVolumeResponse(instancePrefix, s, maxShareSizeSizeBytes)
+	shareCopy := *share
+	if shareCopy.BackupId == "" {
+		shareCopy.BackupId = s.BackupId
+	}
+	return m.generateCSICreateVolumeResponse(instancePrefix, &shareCopy, maxShareSizeSizeBytes)
 }
 
 func (m *MultishareController) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
