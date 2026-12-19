@@ -43,22 +43,31 @@ type MultishareStatefulController struct {
 	cloud  *cloud.Cloud
 	mc     *MultishareController
 
-	clientset   clientset.Interface
-	shareLister listers.ShareInfoLister
+	clientset       clientset.Interface
+	shareLister     listers.ShareInfoLister
+	pscEndpointMode string
 }
 
 func NewMultishareStatefulController(config *controllerServerConfig) *MultishareStatefulController {
 	return &MultishareStatefulController{
-		driver:      config.driver,
-		zone:        config.cloud.Zone,
-		cloud:       config.cloud,
-		clientset:   config.features.FeatureStateful.DriverClientSet,
-		shareLister: config.features.FeatureStateful.ShareLister,
+		driver:          config.driver,
+		zone:            config.cloud.Zone,
+		cloud:           config.cloud,
+		clientset:       config.features.FeatureStateful.DriverClientSet,
+		shareLister:     config.features.FeatureStateful.ShareLister,
+		pscEndpointMode: config.pscEndpointMode,
 	}
 }
 
 func (m *MultishareStatefulController) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	klog.Infof("CreateVolume called for multishare with request %+v", req)
+	mode, err := resolvePSCEndpointMode(req.GetParameters(), m.pscEndpointMode)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if mode == PSCEndpointModeManual {
+		return nil, status.Error(codes.InvalidArgument, "multishare volumes are not supported in PSC manual endpoint creation mode")
+	}
 	pvName := req.GetName()
 	if len(pvName) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "CreateVolume name must be provided")
