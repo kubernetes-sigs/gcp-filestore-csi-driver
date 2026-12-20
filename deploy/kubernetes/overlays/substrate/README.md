@@ -68,6 +68,7 @@ You can pass these as command-line flags or environment variables. Command-line 
 | `--external-volume-class`| `EXTERNAL_VOLUME_CLASS`| No | `substrate-volumepool` | Optional (Substrate v1.1+). Custom `ExternalVolumeClass` name (DNS-1123 label, no dots). If omitted when VolumePool flags are set, you will be prompted interactively. |
 | `-c`, `--storageclass-name`| `STORAGECLASS_NAME`| No | `substrate-volumepool-sc` | Optional (Substrate v1.0.x). Custom `StorageClass` name. If omitted when VolumePool flags are set, you will be prompted interactively. |
 | `--replace-storageclass` | `REPLACE_STORAGECLASS` (`true` or `false`; other values are rejected) | No | — | Optional (Substrate v1.0.x). If the StorageClass already exists and only its `parameters.mount-options` differs from the template, delete and re-create it with the template's settings. See [Re-running `deploy.sh`](#re-running-deploysh). Ignored, with a note, on Substrate v1.1+ clusters. |
+| — | `NODE_ROLLOUT_TIMEOUT` | No | `30m` | Optional. How long `deploy.sh` waits for the node DaemonSet rollout on a cluster that already runs it, before it updates the controller (a non-zero duration with units, such as `30m` or `1h`; other values are rejected before anything is changed). See [Upgrade order and rolling back](#upgrade-order-and-rolling-back). |
 
 ---
 
@@ -88,6 +89,8 @@ The included `deploy.sh` script automates IAM Workload Identity setup, applies t
 *Note: If you provide `--volumepool-location` and `--volumepool-name`, the deployment script prompts for a class name (or uses the version default) and registers it automatically.*
 
 #### Re-running `deploy.sh`
+
+On a cluster that already runs the node DaemonSet, every run of `deploy.sh`, including one that changes nothing, waits until the node DaemonSet's rollout has finished and every node plugin pod is available before it updates the controller (see [Upgrade order and rolling back](#upgrade-order-and-rolling-back)). If any node plugin pod is unavailable, for example on a `NotReady` node or in `CrashLoopBackOff`, `deploy.sh` waits up to `NODE_ROLLOUT_TIMEOUT` (default `30m`), then exits `1` without updating the controller, registering the driver, or creating the VolumePool class. Fix or remove the node, then re-run it.
 
 On Substrate v1.1+ clusters, `deploy.sh` keeps an existing `ExternalVolumeClass` whose spec matches the template. `ExternalVolumeClass` resources are immutable, so if one exists with a different spec, `deploy.sh` exits `1` and prints the `kubectl ate delete external-volume-class` command to recreate it.
 
@@ -115,7 +118,12 @@ While `--replace-storageclass` replaces a StorageClass, creating Substrate actor
        deploy/kubernetes/overlays/substrate/serviceaccount_patch.yaml.tmpl \
        > deploy/kubernetes/overlays/substrate/serviceaccount_patch.yaml
    ```
-2. Apply the Kubernetes overlay:
+2. Apply the Kubernetes overlay. On a cluster that already runs the node DaemonSet, update the DaemonSet on every node first, because `controller_patch.yaml` sets `--feature-volume-pool-warm=true` (see [Upgrade order and rolling back](#upgrade-order-and-rolling-back)):
+   ```bash
+   kubectl apply -k deploy/kubernetes/overlays/substrate/ --selector=role=node-plugin
+   kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node
+   ```
+   Then apply the whole overlay (on a new cluster, this is the only command):
    ```bash
    kubectl apply -k deploy/kubernetes/overlays/substrate/
    ```
@@ -167,7 +175,7 @@ With `--feature-volume-pools=true`, the controller advertises the `PUBLISH_UNPUB
 Before upgrading or restarting `ate-api-server`:
 
 1. **Verify Freeze/Thaw allowlisting (Prerequisite 5):** Confirm that your GCP project is allowlisted for volume IP ACL updates (`Volume Freeze and Thaw APIs`) before upgrading or restarting `ate-api-server`. Without it, `ControllerPublishVolume` fails with `FailedPrecondition` (`Volume Freeze and Thaw APIs are not enabled`) as soon as `ate-api-server` starts publishing volumes.
-2. **Apply the full overlay (not an image-only bump):** Re-apply the full Kustomize overlay (`deploy.sh` or `kubectl apply -k deploy/kubernetes/overlays/substrate/` after rendering `serviceaccount_patch.yaml`) rather than bumping only the container image tag, so both `rbac_patch.yaml` (required for `csi-provisioner` to watch `VolumeAttachments` and start) and `controller_patch.yaml` (`maxSurge: 0`, `maxUnavailable: 1`) take effect.
+2. **Apply the full overlay (not an image-only bump):** Re-apply the full Kustomize overlay (`deploy.sh`, or after rendering `serviceaccount_patch.yaml`, the node-first `kubectl apply -k` steps in [Option B](#option-b-manual-deployment-via-kustomize)) rather than bumping only the container image tag, so both `rbac_patch.yaml` (required for `csi-provisioner` to watch `VolumeAttachments` and start) and `controller_patch.yaml` (`maxSurge: 0`, `maxUnavailable: 1`) take effect, and every node runs the new node plugin before the controller enables `--feature-volume-pool-warm`.
 3. **Check for shared VolumePools across clusters:** Once publishing is active, the first publish of a volume removes its wide private-network CIDR rules; any other cluster or client mounting the same volume without publishing will lose access.
 
 `ate-api-server` reads the driver's controller capabilities when it first connects to the controller and keeps them until it restarts: Substrate v1.0 and v1.1 both cache them per CSI driver connection. After you upgrade to a driver that publishes, wait for the new controller to roll out, then restart `ate-api-server` (and also restart `ate-api-server` if you later toggle `--feature-volume-pools` OFF so it refreshes cached controller capabilities):
@@ -195,7 +203,7 @@ kubectl -n gcp-filestore-csi-driver logs deployment/gcp-filestore-csi-controller
 >
 > To stop using `WARM` transitions and unfreezing on a cluster where `--feature-volume-pool-warm` was enabled, **do not roll back the controller or node plugin**; instead, keep both at or above this release, drain/wake existing `WARM`/`COLD` volumes first, and set `--feature-volume-pool-warm=false` in place (see [WARM Volumes and Unfreezing](#-warm-volumes-and-unfreezing)).
 
-If `--feature-volume-pool-warm` was **never** enabled on the cluster (and no targeted volume is `WARM` or `COLD`), an older driver doesn't add nodes to a volume's IP ACLs, so after rolling back the controller, a volume that this driver unpublished (exported to no client) or published to one node can't be mounted from any other node. Before you resume actors on an older controller without publishing, restore read-write IP ACLs on mountable `HOT` volumes using [rollback_ip_acls.sh](./rollback_ip_acls.sh). You must explicitly pass `--ranges "<NODE_SUBNET_CIDR>"` (or comma-separated IPv4 CIDRs) to specify which clients receive read-write access; the script defaults to dry-run and applies changes only when `--yes` is passed. Pass `--volumes "<VOL1,VOL2,...>"` to target specific volumes directly via per-volume `GET` instead of scanning the entire VolumePool.
+This overlay's `controller_patch.yaml` turns `--feature-volume-pool-warm` on, so this procedure applies only to clusters that were deployed with the flag removed. If `--feature-volume-pool-warm` was **never** enabled on the cluster (and no targeted volume is `WARM` or `COLD`), an older driver doesn't add nodes to a volume's IP ACLs, so after rolling back the controller, a volume that this driver unpublished (exported to no client) or published to one node can't be mounted from any other node. Before you resume actors on an older controller without publishing, restore read-write IP ACLs on mountable `HOT` volumes using [rollback_ip_acls.sh](./rollback_ip_acls.sh). You must explicitly pass `--ranges "<NODE_SUBNET_CIDR>"` (or comma-separated IPv4 CIDRs) to specify which clients receive read-write access; the script defaults to dry-run and applies changes only when `--yes` is passed. Pass `--volumes "<VOL1,VOL2,...>"` to target specific volumes directly via per-volume `GET` instead of scanning the entire VolumePool.
 
 You don't need to restart `ate-api-server` after a rollback: when the older driver answers `ControllerPublishVolume` or `ControllerUnpublishVolume` with `UNIMPLEMENTED`, Substrate v1.0 and v1.1 log a warning, stop calling them and treat the call as done. If you instead keep the newer driver and toggle `--feature-volume-pools=false`, restart `ate-api-server` so it refreshes cached controller capabilities.
 
@@ -239,7 +247,7 @@ The unpublish then returns `OK` although the entry stays, which deviates from th
 
 An idle `WARM` VolumePool volume is automatically frozen after the pool's `auto_freeze_delay`: it becomes `COLD`, its data moves to cold storage, and its share in the VolumePool is freed for other volumes. Publishing the volume again unfreezes it onto another share. The controller flag `--feature-volume-pool-warm=true`, which takes effect only with `--feature-volume-pools=true`, makes `ControllerUnpublishVolume` move idle volumes to `WARM` when their last IP ACL entry is removed (or when their IP ACLs are already empty), lets `CreateVolume` return volumes without a mount point (`WARM` and `COLD` volumes, below), and makes `ControllerPublishVolume` transition `WARM` volumes to `HOT` and unfreeze `COLD` volumes. When `--feature-volume-pool-warm` is off, publishing a `WARM` or `COLD` volume fails with `FAILED_PRECONDITION` without mutating the volume.
 
-The driver image that this overlay pins (`v1.14.5-gke.1`) supports `--feature-volume-pool-warm`, but `controller_patch.yaml` leaves it off for now so existing clusters can upgrade every node plugin before enabling `WARM` transitions and unfreezing (see [Upgrade order and rolling back](#upgrade-order-and-rolling-back)). Once every node runs `v1.14.5` / `v1.14.5-gke.1` or later, enable it by adding `--feature-volume-pool-warm=true` to the `gcp-filestore-driver` args in `controller_patch.yaml` (or wait for the follow-up change that turns it on in this overlay).
+`controller_patch.yaml` sets `--feature-volume-pool-warm=true`. A controller with the flag needs a node plugin with it on every node (see [Upgrade order and rolling back](#upgrade-order-and-rolling-back)): on a cluster that already runs the node DaemonSet, `deploy.sh` rolls the DaemonSet out to every node before it updates the controller; if you apply the overlay with `kubectl apply -k`, update the DaemonSet first yourself. To deploy without `WARM` transitions and unfreezing on a cluster where the flag was never enabled, remove it from `controller_patch.yaml` before you deploy; on a cluster where it was enabled, follow **Turning `--feature-volume-pool-warm` off** below.
 
 - **Moving idle volumes to `WARM`:** with `--feature-volume-pool-warm=true`, when `ControllerUnpublishVolume` removes the last IP ACL entry of a serving-state (`HOT` or unspecified-state) VolumePool volume (or finds one whose IP ACLs are already empty), it updates the volume's state to `WARM` with empty IP ACLs instead of leaving it `HOT` with empty IP ACLs. Once `WARM`, the volume is automatically frozen after the pool's `auto_freeze_delay`.
   - Unpublishing a volume that is already `WARM` or `COLD` returns `OK` without issuing a PATCH to the Filestore API (only a GET to check state), so repeated unpublishes never reset an already-`WARM` volume's idle timer.
@@ -262,20 +270,24 @@ The driver image that this overlay pins (`v1.14.5-gke.1`) supports `--feature-vo
 
 A node plugin without this change ignores the publish context and mounts a VolumePool volume from its volume context. For a volume created `WARM`, that context has no mount point, and the mount fails. For a volume that was unfrozen at least once, it names the share that the volume had before: the mount fails if that share is free or its IP ACLs leave the node out, but it succeeds, and reaches another volume's data, if the VolumePool has since put another volume on that share whose IP ACLs let the node in, such as a new volume, which by default is exported to all private IP ranges until it is first published. This happens whenever a controller with `--feature-volume-pool-warm=true` publishes to a node that runs an older node plugin: during an upgrade, before every node runs the new node plugin, and after a rollback of the node plugin alone. While `--feature-volume-pool-warm` is off, the controller does not create `WARM` volumes, make `WARM` volumes `HOT`, or unfreeze `COLD` volumes. So:
 
-- When you upgrade from a driver without this change, update the node plugin on every node before turning `--feature-volume-pool-warm=true` on (and before upgrading the controller if `--feature-volume-pool-warm=true` is already enabled). This overlay's `images` entry sets the image of both, and `deploy.sh` and `kubectl apply -k` apply them together, so split the upgrade when needed:
-  1. Set the new image on the node DaemonSet's two driver containers only, and wait until its rollout has finished on every node:
+- When you upgrade from a driver without this change, update the node plugin on every node before turning `--feature-volume-pool-warm=true` on (and before upgrading the controller if `--feature-volume-pool-warm=true` is already enabled, as it is in this overlay). This overlay's `images` entry sets the image of both. On a cluster that already runs the node DaemonSet, `deploy.sh` applies the DaemonSet alone (the only object labeled `role=node-plugin`), waits up to `NODE_ROLLOUT_TIMEOUT` (default `30m`) for its rollout to finish on every node, and only then applies the rest of the overlay, which updates the controller; if the rollout doesn't finish, it exits `1` and leaves the controller unchanged. `kubectl apply -k` applies both together, so when you apply the overlay yourself, split the upgrade the same way:
+  1. Set the new digest in `kustomization.yaml`, apply the node DaemonSet alone, and wait until its rollout has finished on every node:
 
      ```bash
-     IMAGE=gcr.io/gke-release/gcp-filestore-csi-driver@sha256:<NEW_DIGEST>
-     kubectl -n gcp-filestore-csi-driver set image daemonset/gcp-filestore-csi-node \
-         gcp-filestore-driver="${IMAGE}" nfs-services="${IMAGE}"
+     kubectl apply -k deploy/kubernetes/overlays/substrate/ --selector=role=node-plugin
      kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node
      ```
 
-  2. Set the new digest in `kustomization.yaml`, and apply the overlay the way you deployed it, with `deploy.sh` or `kubectl apply -k deploy/kubernetes/overlays/substrate/`. That updates the controller; the DaemonSet already has the new image.
+  2. Apply the whole overlay, which updates the controller; the DaemonSet already has the new image:
 
-  A joint upgrade is safe while `--feature-volume-pool-warm` is off and no VolumePool volume is already `COLD` or was created `WARM`. Once every node runs a node plugin with this change, turn `--feature-volume-pool-warm=true` on in a change of its own, and later upgrades can update both together.
-- Turn `--feature-volume-pool-warm` on only after a driver image with this change runs on every node, in a change of its own after the image bump.
+     ```bash
+     kubectl apply -k deploy/kubernetes/overlays/substrate/
+     ```
+
+  A GitOps tool that syncs the overlay in one step has the same problem: sync the DaemonSet first (for example, in an earlier sync wave) and the rest of the overlay only after its rollout has finished.
+
+  A joint upgrade with `kubectl apply -k` is safe only while `--feature-volume-pool-warm` is off and no VolumePool volume is already `COLD` or was created `WARM`. This overlay turns the flag on, so whenever the node plugin changes, use `deploy.sh` or the two steps above.
+- If you keep `--feature-volume-pool-warm` off in your own copy of the overlay, turn it on only after a driver image with this change runs on every node.
 - **Rollback rule:** If `--feature-volume-pool-warm` was ever enabled on a cluster, rolling back **either the controller OR the node plugin** past this release is unsupported — keep both at or above this release and roll forward instead (or quiesce suspends/creates, drain `WARM`/`COLD` volumes, and set `--feature-volume-pool-warm=false` in place). Rolling back the controller drops `PublishContext`, forcing even a newer node plugin back to `VolumeContext`, which permanently breaks `WARM`-created volumes and mounts stale pre-unfreeze shares for unfrozen volumes.
 
 ### Known limitations

@@ -38,6 +38,16 @@
 #      during shutdown is still possible; Kubernetes rejects switching an existing Deployment
 #      from RollingUpdate to Recreate via kubectl apply because kustomize drops
 #      rollingUpdate: null while API-defaulted rollingUpdate fields remain.
+#
+# 7. --feature-volume-pool-warm=true
+#    - Moves idle volumes to WARM on their last unpublish, returns WARM and COLD volumes
+#      from CreateVolume, and makes WARM volumes HOT and unfreezes COLD volumes on publish.
+#    - A node plugin that predates the flag mounts from the volume context and can't mount
+#      these volumes safely, so update the node DaemonSet on every node before the
+#      controller. deploy.sh does this on clusters that already run the DaemonSet; with
+#      kubectl apply -k, follow README.md "Upgrade order and rolling back".
+#    - The volumepool overlay leaves this flag off: Kubernetes never publishes volumes
+#      (attachRequired: false), so nothing would make WARM or COLD volumes HOT.
 
 apiVersion: apps/v1
 kind: Deployment
@@ -123,3 +133,4 @@ spec:
         - "--controller=true"
         - "--feature-volume-pools=true"
         - "--feature-volume-pool-quota=true"
+        - "--feature-volume-pool-warm=true"

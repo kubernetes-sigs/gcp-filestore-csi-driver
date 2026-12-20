@@ -13,6 +13,10 @@
 #       STORAGECLASS_NAME, EXTERNAL_VOLUME_CLASS, REPLACE_STORAGECLASS=true).
 #       Command-line arguments will always take precedence over environment variables.
 #
+# Node-first rollout: on a cluster that already runs the node DaemonSet, deploy.sh
+#       rolls out the DaemonSet to every node before it updates the controller, and
+#       waits up to NODE_ROLLOUT_TIMEOUT (a kubectl duration, default 30m) for it.
+#
 # Required Options:
 #   -p, --project-id             GCP project ID where Filestore and GKE are hosted.
 #
@@ -55,6 +59,10 @@ Note: All options can alternatively be provided as environment variables
       (PROJECT_ID, GCP_SERVICE_ACCOUNT, VOLUMEPOOL_LOCATION, VOLUMEPOOL_NAME,
       STORAGECLASS_NAME, EXTERNAL_VOLUME_CLASS, REPLACE_STORAGECLASS=true).
       Command-line arguments will always take precedence over environment variables.
+
+Node-first rollout: on a cluster that already runs the node DaemonSet, deploy.sh
+      rolls out the DaemonSet to every node before it updates the controller, and
+      waits up to NODE_ROLLOUT_TIMEOUT (a kubectl duration, default 30m) for it.
 
 Required Options:
   -p, --project-id             GCP project ID where Filestore and GKE are hosted.
@@ -116,6 +124,14 @@ EXTERNAL_VOLUME_CLASS="${EVC:-${EXTERNAL_VOLUME_CLASS:-}}"
 REPLACE_STORAGECLASS="${REPL:-${REPLACE_STORAGECLASS:-false}}"
 if [[ "${REPLACE_STORAGECLASS}" != "true" && "${REPLACE_STORAGECLASS}" != "false" ]]; then
   echo "❌ [ERROR] REPLACE_STORAGECLASS must be true or false, not '${REPLACE_STORAGECLASS}'." >&2
+  exit 1
+fi
+# A kubectl duration with units, such as 30m or 1h30m. Reject 0, which makes
+# kubectl wait forever, and values kubectl would reject only after the node
+# DaemonSet was applied.
+NODE_ROLLOUT_TIMEOUT="${NODE_ROLLOUT_TIMEOUT:-30m}"
+if [[ ! "${NODE_ROLLOUT_TIMEOUT}" =~ ^([0-9]+(ns|us|ms|s|m|h))+$ || ! "${NODE_ROLLOUT_TIMEOUT}" =~ [1-9] ]]; then
+  echo "❌ [ERROR] NODE_ROLLOUT_TIMEOUT must be a non-zero duration with units, such as 30m or 1h, not '${NODE_ROLLOUT_TIMEOUT}'." >&2
   exit 1
 fi
 
@@ -280,7 +296,39 @@ echo "⚙️  Generating serviceaccount_patch.yaml with service account '${GCP_S
 sed -e "s|\${GCP_SERVICE_ACCOUNT}|${GCP_SERVICE_ACCOUNT}|g" \
     "${SCRIPT_DIR}/serviceaccount_patch.yaml.tmpl" > "${SCRIPT_DIR}/serviceaccount_patch.yaml"
 
-# 5. Apply Kustomize Overlay
+# 5. Apply Kustomize Overlay, updating the node plugin first on existing clusters.
+#    controller_patch.yaml sets --feature-volume-pool-warm=true. A controller with
+#    that flag that publishes a volume to a node running an older node plugin can
+#    make the node mount a volume without a mount point or a stale share (see
+#    README.md "Upgrade order and rolling back"). So on a cluster that already runs
+#    the node DaemonSet, roll out the overlay's DaemonSet, the only object labeled
+#    role=node-plugin, to every node before applying the rest of the overlay, which
+#    updates the controller. A new cluster has no node plugin to wait for.
+CSI_NAMESPACE="gcp-filestore-csi-driver"
+NODE_DAEMONSET="gcp-filestore-csi-node"
+# node_patch.yaml labels the DaemonSet with it; controller_rollout_test.go checks
+# that no other rendered object has it.
+NODE_SELECTOR="role=node-plugin"
+# Only NotFound counts as a new cluster; any other error stops the script.
+if ! NODE_DAEMONSET_FOUND="$(kubectl -n "${CSI_NAMESPACE}" get daemonset "${NODE_DAEMONSET}" --ignore-not-found -o name)"; then
+  echo "" >&2
+  echo "❌ [ERROR] Couldn't check for DaemonSet ${CSI_NAMESPACE}/${NODE_DAEMONSET}, so the overlay was not applied." >&2
+  echo "" >&2
+  exit 1
+fi
+if [[ -n "${NODE_DAEMONSET_FOUND}" ]]; then
+  echo "📦 Updating the node DaemonSet on every node before the controller..."
+  kubectl apply -k "${SCRIPT_DIR}" --selector="${NODE_SELECTOR}"
+  echo "   - Waiting up to ${NODE_ROLLOUT_TIMEOUT} for the node DaemonSet rollout (set NODE_ROLLOUT_TIMEOUT to change it)..."
+  if ! kubectl -n "${CSI_NAMESPACE}" rollout status "daemonset/${NODE_DAEMONSET}" --timeout="${NODE_ROLLOUT_TIMEOUT}"; then
+    echo "" >&2
+    echo "❌ [ERROR] The node DaemonSet rollout didn't finish, so the controller was left unchanged." >&2
+    echo "   Check the node pods: kubectl -n ${CSI_NAMESPACE} get pods -l ${NODE_SELECTOR} -o wide" >&2
+    echo "   Fix them, then re-run deploy.sh (with a larger NODE_ROLLOUT_TIMEOUT on large clusters)." >&2
+    echo "" >&2
+    exit 1
+  fi
+fi
 echo "📦 Applying Substrate Filestore CSI Driver Overlay via Kustomize..."
 kubectl apply -k "${SCRIPT_DIR}"
 

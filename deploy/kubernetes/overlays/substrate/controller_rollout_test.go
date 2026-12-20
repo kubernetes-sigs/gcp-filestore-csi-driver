@@ -227,17 +227,30 @@ func TestCSIDriverAttachRequiredFalse(t *testing.T) {
 	})
 }
 
-// TestVolumePoolOverlaysLeaveWarmOff checks that neither base controller/node
-// manifests nor any overlay YAML (including multi-line inline patch strings)
-// mentions --feature-volume-pool-warm (not even =false, which fails startup on
-// older pinned images).
-func TestVolumePoolOverlaysLeaveWarmOff(t *testing.T) {
+// TestVolumePoolWarmOnlyInSubstrateController checks that
+// --feature-volume-pool-warm=true is set once, in the gcp-filestore-driver args
+// of substrate/controller_patch.yaml, and that neither base controller/node
+// manifests nor any other overlay YAML (including multi-line inline patch
+// strings) mentions the flag: the volumepool overlay must leave it off because
+// Kubernetes never publishes volumes, so nothing would make WARM or COLD
+// volumes HOT.
+func TestVolumePoolWarmOnlyInSubstrateController(t *testing.T) {
+	substratePatch := filepath.Join("..", "substrate", "controller_patch.yaml")
 	for _, f := range append([]string{baseControllerFile, baseNodeFile}, mustGlob(t, "../*/*.yaml")...) {
+		if filepath.Clean(f) == substratePatch {
+			continue
+		}
 		if slices.ContainsFunc(findStrings(decodeYAMLFile(t, f), "feature-volume-pool-warm"), func(arg string) bool {
 			return stringMentionsFlag(arg, "feature-volume-pool-warm")
 		}) {
-			t.Errorf("%s mentions --feature-volume-pool-warm, which breaks overlays pinned to images predating the flag", f)
+			t.Errorf("%s mentions --feature-volume-pool-warm; only %s may set it", f, substratePatch)
 		}
+	}
+	if diff := cmp.Diff([]string{"--feature-volume-pool-warm=true"}, warmFlagArgs(driverArgs(t, substratePatch, readYAML(t, substratePatch)))); diff != "" {
+		t.Errorf("%s gcp-filestore-driver --feature-volume-pool-warm args mismatch (-want +got):\n%s", substratePatch, diff)
+	}
+	if got := findStrings(decodeYAMLFile(t, substratePatch), "feature-volume-pool-warm"); len(got) != 1 {
+		t.Errorf("%s mentions --feature-volume-pool-warm %d times outside comments, want once: %q", substratePatch, len(got), got)
 	}
 	t.Run("static_guard_catches_multiline_and_inline_patches", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -349,11 +362,46 @@ func runKustomizeBuildChecks(t *testing.T) {
 			t.Errorf("stable-master CSIDriver attachRequired = %v, want false", got)
 		}
 	})
-	for _, overlay := range []string{"volumepool", "substrate"} {
+	for _, tc := range []struct {
+		overlay string
+		// wantControllerWarm is the controller's --feature-volume-pool-warm args.
+		wantControllerWarm []string
+	}{
+		{overlay: "volumepool"},
+		{overlay: "substrate", wantControllerWarm: []string{"--feature-volume-pool-warm=true"}},
+	} {
+		overlay := tc.overlay
 		t.Run(overlay, func(t *testing.T) {
 			docs := render(t, overlay)
-			checkNoWarmFlag(t, overlay, docs)
 			deploy := findDoc(t, docs, "Deployment", controllerName)
+			if diff := cmp.Diff(tc.wantControllerWarm, warmFlagArgs(driverArgs(t, overlay, deploy))); diff != "" {
+				t.Errorf("%s controller --feature-volume-pool-warm args mismatch (-want +got):\n%s", overlay, diff)
+			}
+			// Only the controller may get the flag; the node plugin never reads it.
+			var others []any
+			for _, d := range docs {
+				if m, _ := d.(obj); m["kind"] == "Deployment" && get(t, m, "metadata", "name") == controllerName {
+					continue
+				}
+				others = append(others, d)
+			}
+			checkNoWarmFlag(t, overlay+" (except the controller Deployment)", others)
+			// deploy.sh updates the node DaemonSet before the controller by
+			// applying the objects labeled role=node-plugin, so that must be the
+			// DaemonSet alone.
+			var labeled []string
+			for _, d := range docs {
+				m, _ := d.(obj)
+				meta, _ := m["metadata"].(obj)
+				if labels, _ := meta["labels"].(obj); labels["role"] == "node-plugin" {
+					labeled = append(labeled, fmt.Sprintf("%v/%v", m["kind"], meta["name"]))
+				}
+			}
+			if overlay == "substrate" {
+				if diff := cmp.Diff([]string{"DaemonSet/gcp-filestore-csi-node"}, labeled); diff != "" {
+					t.Errorf("%s objects labeled role=node-plugin mismatch (-want +got):\n%s", overlay, diff)
+				}
+			}
 			if got := get(t, deploy, "spec", "replicas"); got != float64(1) {
 				t.Errorf("%s Deployment replicas = %v, want 1", overlay, got)
 			}
@@ -378,6 +426,30 @@ func runKustomizeBuildChecks(t *testing.T) {
 func readBaseProvisionerRoleRules(t *testing.T) []any {
 	t.Helper()
 	return getList(t, findDoc(t, decodeYAMLFile(t, baseSetupClusterFile), "ClusterRole", provisionerRoleName), "rules")
+}
+
+// driverArgs returns the args of the gcp-filestore-driver container in a
+// Deployment or Deployment patch.
+func driverArgs(t *testing.T, src string, doc obj) []string {
+	t.Helper()
+	for _, raw := range getList(t, doc, "spec", "template", "spec", "containers") {
+		if c, _ := raw.(obj); c["name"] == "gcp-filestore-driver" {
+			return strSlice(c["args"])
+		}
+	}
+	t.Fatalf("%s: no gcp-filestore-driver container", src)
+	return nil
+}
+
+// warmFlagArgs returns the args that mention --feature-volume-pool-warm.
+func warmFlagArgs(args []string) []string {
+	var out []string
+	for _, arg := range args {
+		if mentionsFlag(arg, "feature-volume-pool-warm") {
+			out = append(out, arg)
+		}
+	}
+	return out
 }
 
 func findDoc(t *testing.T, docs []any, kind, name string) obj {
