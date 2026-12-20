@@ -46,6 +46,10 @@ echo "kubectl $*" >> "$STUB_DIR/calls"
 case "${1:-} ${2:-}" in
   "apply -k")
     [[ ( $# -eq 3 || ( $# -eq 4 && "$4" == "--selector=role=node-plugin" ) ) && -d "$3" ]] || { echo "unexpected apply -k: $*" >&2; exit 2; }
+    if [[ $# -eq 4 && "${STUB_NODE_APPLY_RC:-0}" -ne 0 ]]; then
+      echo "error: unable to recognize daemonset: the server is currently unable to handle the request" >&2
+      exit "${STUB_NODE_APPLY_RC}"
+    fi
     exit 0 ;;
   "-n gcp-filestore-csi-driver")
     case "${3:-} ${4:-}" in
@@ -305,6 +309,8 @@ type deployOpts struct {
 	nodeDS string
 	// rolloutRC is the exit code of the node DaemonSet rollout status.
 	rolloutRC int
+	// nodeApplyRC is the exit code of the node-first apply of the DaemonSet.
+	nodeApplyRC int
 	// noDefaultFlags omits the default --project-id proj
 	// --volumepool-location us-central1 --volumepool-name pool
 	// --storageclass-name sc1 flags.
@@ -406,6 +412,7 @@ func runDeploy(t *testing.T, o deployOpts) deployResult {
 		"STUB_HAVE_DEFAULT_CLASS="+o.haveDefaultClass,
 		"STUB_NODE_DS="+o.nodeDS,
 		fmt.Sprintf("STUB_ROLLOUT_RC=%d", o.rolloutRC),
+		fmt.Sprintf("STUB_NODE_APPLY_RC=%d", o.nodeApplyRC),
 		"NODE_ROLLOUT_TIMEOUT=",
 		"PROJECT_ID=",
 		"GCP_SERVICE_ACCOUNT=",
@@ -1312,10 +1319,17 @@ func TestDeployScriptNodeFirstRollout(t *testing.T) {
 			notWantOut: []string{"Updating the node DaemonSet"},
 		},
 		{
+			name:       "failed node-first apply leaves the controller unchanged",
+			opts:       deployOpts{state: "missing", nodeDS: "present", nodeApplyRC: 1, exitsBeforeOverlay: true},
+			wantExit:   1,
+			wantOut:    []string{"Updating the node DaemonSet", "the server is currently unable to handle the request"},
+			notWantOut: []string{"Waiting up to", "Applying Substrate CSIDriverConfig CRD"},
+		},
+		{
 			name:       "NODE_ROLLOUT_TIMEOUT without units is rejected before any change",
 			opts:       deployOpts{nodeDS: "present", env: []string{"NODE_ROLLOUT_TIMEOUT=30"}, exitsBeforeOverlay: true},
 			wantExit:   1,
-			wantOut:    []string{"NODE_ROLLOUT_TIMEOUT must be a non-zero duration with units, such as 30m or 1h, not '30'"},
+			wantOut:    []string{"NODE_ROLLOUT_TIMEOUT must be a non-zero integer duration with units, such as 30m or 1h30m, not '30'"},
 			notWantOut: []string{"Updating the node DaemonSet", "Configuring Service Account"},
 		},
 		{
@@ -1340,7 +1354,8 @@ func TestDeployScriptNodeFirstRollout(t *testing.T) {
 			r.wantOutput(t, tc.wantOut, tc.notWantOut)
 			nodeApply, rollout, fullApply := r.callIndex(nodeFirstApply), r.callIndex(nodeRolloutStatus), r.callIndex(fullOverlayApply)
 			if !tc.wantNodeFirst {
-				if nodeApply >= 0 || rollout >= 0 {
+				// A failed node-first apply is attempted but must stop the run.
+				if rollout >= 0 || (nodeApply >= 0 && tc.opts.nodeApplyRC == 0) {
 					t.Errorf("node-first calls made (apply at %d, rollout at %d), want none; calls:\n%s", nodeApply, rollout, r.calls)
 				}
 				return

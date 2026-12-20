@@ -401,6 +401,18 @@ func runKustomizeBuildChecks(t *testing.T) {
 				if diff := cmp.Diff([]string{"DaemonSet/gcp-filestore-csi-node"}, labeled); diff != "" {
 					t.Errorf("%s objects labeled role=node-plugin mismatch (-want +got):\n%s", overlay, diff)
 				}
+				// The node-first pass rolls out the DaemonSet's driver image, so it
+				// must be the image that the controller then runs.
+				ds := findDoc(t, docs, "DaemonSet", "gcp-filestore-csi-node")
+				if got := get(t, ds, "metadata", "namespace"); got != "gcp-filestore-csi-driver" {
+					t.Errorf("%s node DaemonSet namespace = %v, want gcp-filestore-csi-driver (deploy.sh waits on it there)", overlay, got)
+				}
+				wantImage := containerImage(t, overlay+" controller", deploy, "gcp-filestore-driver")
+				for _, c := range []string{"gcp-filestore-driver", "nfs-services"} {
+					if got := containerImage(t, overlay+" node DaemonSet", ds, c); got != wantImage {
+						t.Errorf("%s node DaemonSet %s image = %s, want the controller's %s", overlay, c, got, wantImage)
+					}
+				}
 			}
 			if got := get(t, deploy, "spec", "replicas"); got != float64(1) {
 				t.Errorf("%s Deployment replicas = %v, want 1", overlay, got)
@@ -432,13 +444,56 @@ func readBaseProvisionerRoleRules(t *testing.T) []any {
 // Deployment or Deployment patch.
 func driverArgs(t *testing.T, src string, doc obj) []string {
 	t.Helper()
+	return strSlice(container(t, src, doc, "gcp-filestore-driver")["args"])
+}
+
+// containerImage returns the image of the named container in a workload.
+func containerImage(t *testing.T, src string, doc obj, name string) string {
+	t.Helper()
+	image, _ := container(t, src, doc, name)["image"].(string)
+	return image
+}
+
+// container returns the named container of a workload or workload patch.
+func container(t *testing.T, src string, doc obj, name string) obj {
+	t.Helper()
 	for _, raw := range getList(t, doc, "spec", "template", "spec", "containers") {
-		if c, _ := raw.(obj); c["name"] == "gcp-filestore-driver" {
-			return strSlice(c["args"])
+		if c, _ := raw.(obj); c["name"] == name {
+			return c
 		}
 	}
-	t.Fatalf("%s: no gcp-filestore-driver container", src)
+	t.Fatalf("%s: no %s container", src, name)
 	return nil
+}
+
+// TestNodePluginLabelOnlyOnDaemonSet checks, without rendering, that the
+// substrate overlay applies node_patch.yaml, which labels the node DaemonSet
+// role=node-plugin, and that no other base or substrate manifest gives an
+// object that label: deploy.sh applies the objects with it first, before the
+// controller. TestControllerRunsOnePod checks the rendered overlay too, when
+// kustomize or kubectl is installed.
+func TestNodePluginLabelOnlyOnDaemonSet(t *testing.T) {
+	nodePatch := filepath.Join("..", "substrate", "node_patch.yaml")
+	if !kustomizationRefsPatchPath(readYAML(t, filepath.Join("..", "substrate", "kustomization.yaml")), "node_patch.yaml") {
+		t.Errorf("substrate/kustomization.yaml does not reference node_patch.yaml")
+	}
+	patch := readYAML(t, nodePatch)
+	if patch["kind"] != "DaemonSet" || get(t, patch, "metadata", "name") != "gcp-filestore-csi-node" || get(t, patch, "metadata", "labels", "role") != "node-plugin" {
+		t.Errorf("%s must label DaemonSet/gcp-filestore-csi-node with role: node-plugin", nodePatch)
+	}
+	files := append([]string{baseControllerFile, baseNodeFile, baseSetupClusterFile, baseCSIDriverFile}, mustGlob(t, "../stable-master/*.yaml")...)
+	for _, f := range append(files, mustGlob(t, "../substrate/*.yaml")...) {
+		if filepath.Clean(f) == nodePatch {
+			continue
+		}
+		for _, d := range decodeYAMLFile(t, f) {
+			m, _ := d.(obj)
+			meta, _ := m["metadata"].(obj)
+			if labels, _ := meta["labels"].(obj); labels["role"] == "node-plugin" {
+				t.Errorf("%s labels %v/%v role=node-plugin; only the node DaemonSet may have it", f, m["kind"], meta["name"])
+			}
+		}
+	}
 }
 
 // warmFlagArgs returns the args that mention --feature-volume-pool-warm.

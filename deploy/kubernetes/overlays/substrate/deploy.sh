@@ -15,7 +15,7 @@
 #
 # Node-first rollout: on a cluster that already runs the node DaemonSet, deploy.sh
 #       rolls out the DaemonSet to every node before it updates the controller, and
-#       waits up to NODE_ROLLOUT_TIMEOUT (a kubectl duration, default 30m) for it.
+#       waits up to NODE_ROLLOUT_TIMEOUT (an integer duration with units such as 30m or 1h30m, default 30m).
 #
 # Required Options:
 #   -p, --project-id             GCP project ID where Filestore and GKE are hosted.
@@ -62,7 +62,7 @@ Note: All options can alternatively be provided as environment variables
 
 Node-first rollout: on a cluster that already runs the node DaemonSet, deploy.sh
       rolls out the DaemonSet to every node before it updates the controller, and
-      waits up to NODE_ROLLOUT_TIMEOUT (a kubectl duration, default 30m) for it.
+      waits up to NODE_ROLLOUT_TIMEOUT (an integer duration with units such as 30m or 1h30m, default 30m).
 
 Required Options:
   -p, --project-id             GCP project ID where Filestore and GKE are hosted.
@@ -131,7 +131,7 @@ fi
 # DaemonSet was applied.
 NODE_ROLLOUT_TIMEOUT="${NODE_ROLLOUT_TIMEOUT:-30m}"
 if [[ ! "${NODE_ROLLOUT_TIMEOUT}" =~ ^([0-9]+(ns|us|ms|s|m|h))+$ || ! "${NODE_ROLLOUT_TIMEOUT}" =~ [1-9] ]]; then
-  echo "❌ [ERROR] NODE_ROLLOUT_TIMEOUT must be a non-zero duration with units, such as 30m or 1h, not '${NODE_ROLLOUT_TIMEOUT}'." >&2
+  echo "❌ [ERROR] NODE_ROLLOUT_TIMEOUT must be a non-zero integer duration with units, such as 30m or 1h30m, not '${NODE_ROLLOUT_TIMEOUT}'." >&2
   exit 1
 fi
 
@@ -307,7 +307,9 @@ sed -e "s|\${GCP_SERVICE_ACCOUNT}|${GCP_SERVICE_ACCOUNT}|g" \
 CSI_NAMESPACE="gcp-filestore-csi-driver"
 NODE_DAEMONSET="gcp-filestore-csi-node"
 # node_patch.yaml labels the DaemonSet with it; controller_rollout_test.go checks
-# that no other rendered object has it.
+# that no other rendered object has it. The node-first pass applies only objects
+# with this label, so anything the DaemonSet newly depends on (a ServiceAccount,
+# ConfigMap, PriorityClass or RBAC) must carry it too, or the rollout can't finish.
 NODE_SELECTOR="role=node-plugin"
 # Only NotFound counts as a new cluster; any other error stops the script.
 if ! NODE_DAEMONSET_FOUND="$(kubectl -n "${CSI_NAMESPACE}" get daemonset "${NODE_DAEMONSET}" --ignore-not-found -o name)"; then
