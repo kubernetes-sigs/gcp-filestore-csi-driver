@@ -79,7 +79,8 @@ type GCFSDriverConfig struct {
 	ControllerServer csi.ControllerServer
 	// ShutdownHook optionally registers a cleanup callback invoked when Run
 	// handles SIGINT or SIGTERM, before stopping the gRPC server.
-	ShutdownHook func()
+	ShutdownHook            func()
+	PSCEndpointCreationMode string
 }
 
 type GCFSDriver struct {
@@ -212,6 +213,14 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 	if !config.RunController && !config.RunNode {
 		return nil, fmt.Errorf("must run at least one controller or node service")
 	}
+	pscMode := PSCEndpointModeAuto
+	if config.PSCEndpointCreationMode != "" {
+		validated, err := ValidatePSCEndpointMode(config.PSCEndpointCreationMode)
+		if err != nil {
+			return nil, err
+		}
+		pscMode = validated
+	}
 
 	driver := newBaseDriver(config)
 
@@ -267,6 +276,7 @@ func NewGCFSDriver(config *GCFSDriverConfig) (*GCFSDriver, error) {
 				extraVolumeLabels: config.ExtraVolumeLabels,
 				tagManager:        config.TagManager,
 				volumePoolNodes:   nodes,
+				pscEndpointMode:   pscMode,
 			})
 		}
 	}

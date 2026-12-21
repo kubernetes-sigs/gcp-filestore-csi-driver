@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	"github.com/stretchr/testify/mock"
+	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider/compute"
 	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider/file"
 )
 
@@ -53,6 +54,7 @@ func NewFakeCloud() (*Cloud, error) {
 
 	return &Cloud{
 		File:    file,
+		Compute: compute.NewFakeService(),
 		Project: "test-project",
 		Zone:    "us-central1-c",
 	}, nil
@@ -61,6 +63,7 @@ func NewFakeCloud() (*Cloud, error) {
 func NewFakeCloudWithFiler(filer file.Service, project, location string) (*Cloud, error) {
 	return &Cloud{
 		File:    filer,
+		Compute: compute.NewFakeService(),
 		Project: project,
 		Zone:    location,
 	}, nil
