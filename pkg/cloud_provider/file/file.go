@@ -1756,6 +1756,51 @@ type limitedReadCloser struct {
 	io.Closer
 }
 
+// strictMaxBytesReadCloser wraps an HTTP 2xx response body and returns an
+// explicit error as soon as the body exceeds maxBytes, even if the prefix up to
+// maxBytes would otherwise parse as valid JSON (for example, trailing
+// whitespace padding).
+type strictMaxBytesReadCloser struct {
+	body      io.ReadCloser
+	maxBytes  int64
+	remaining int64
+	exceeded  bool
+}
+
+func (r *strictMaxBytesReadCloser) Read(p []byte) (int, error) {
+	if r.exceeded {
+		return 0, fmt.Errorf("response body exceeds %d byte limit", r.maxBytes)
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.remaining == 0 {
+		var extra [1]byte
+		n, err := r.body.Read(extra[:])
+		if n > 0 {
+			r.exceeded = true
+			return 0, fmt.Errorf("response body exceeds %d byte limit", r.maxBytes)
+		}
+		return 0, err
+	}
+	if int64(len(p))-1 > r.remaining {
+		p = p[:r.remaining+1]
+	}
+	n, err := r.body.Read(p)
+	if int64(n) > r.remaining {
+		r.exceeded = true
+		allowed := int(r.remaining)
+		r.remaining = 0
+		return allowed, fmt.Errorf("response body exceeds %d byte limit", r.maxBytes)
+	}
+	r.remaining -= int64(n)
+	return n, err
+}
+
+func (r *strictMaxBytesReadCloser) Close() error {
+	return r.body.Close()
+}
+
 type maxBytesResponseTransport struct {
 	base     http.RoundTripper
 	maxBytes int64
@@ -1767,19 +1812,29 @@ func (t *maxBytesResponseTransport) RoundTrip(req *http.Request) (*http.Response
 		base = http.DefaultTransport
 	}
 	resp, err := base.RoundTrip(req)
-	if err != nil || resp == nil || resp.Body == nil {
+	if err != nil || resp == nil || resp.Body == nil || t.maxBytes <= 0 {
 		return resp, err
 	}
-	resp.Body = &limitedReadCloser{
-		Reader: io.LimitReader(resp.Body, t.maxBytes),
-		Closer: resp.Body,
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		resp.Body = &strictMaxBytesReadCloser{
+			body:      resp.Body,
+			maxBytes:  t.maxBytes,
+			remaining: t.maxBytes,
+			exceeded:  resp.ContentLength > t.maxBytes,
+		}
+	} else {
+		resp.Body = &limitedReadCloser{
+			Reader: io.LimitReader(resp.Body, t.maxBytes),
+			Closer: resp.Body,
+		}
 	}
 	return resp, nil
 }
 
 // limitResponseBodyClient returns a shallow copy of client whose Transport
-// caps every HTTP response body to maxBytes so a malformed or oversized
-// response cannot exhaust memory when the generated client reads it.
+// bounds every HTTP response body to maxBytes: 2xx responses exceeding maxBytes
+// fail with an explicit error, and non-2xx error bodies are truncated at
+// maxBytes so googleapi.CheckResponse can still build a *googleapi.Error.
 func limitResponseBodyClient(client *http.Client, maxBytes int64) *http.Client {
 	var clone http.Client
 	if client != nil {
@@ -1814,23 +1869,6 @@ func validateVolumePoolResourceName(name string) error {
 	return nil
 }
 
-func (manager *gcfsServiceManager) volumePoolVolumesService() *filev1beta1.ProjectsLocationsVolumePoolsVolumesService {
-	if manager.volumePoolsVolumesService != nil {
-		return manager.volumePoolsVolumesService
-	}
-	return manager.fileService.Projects.Locations.VolumePools.Volumes
-}
-
-func (manager *gcfsServiceManager) volumePoolOperationsService() *filev1beta1.ProjectsLocationsOperationsService {
-	if manager.volumePoolsOperationsService != nil {
-		return manager.volumePoolsOperationsService
-	}
-	if manager.operationsService != nil {
-		return manager.operationsService
-	}
-	return manager.fileService.Projects.Locations.Operations
-}
-
 // CreateVolumePoolVolume creates the volume volumeID in the volume pool
 // parentPool, with a quota of quotaMib MiB. If quotaMib is 0, no quota is sent,
 // and the volume gets the volume pool's default volume quota.
@@ -1852,9 +1890,12 @@ func (manager *gcfsServiceManager) CreateVolumePoolVolume(ctx context.Context, p
 		QuotaMib:    quotaMib,
 	}
 
-	vol, err := manager.volumePoolVolumesService().Create(parentPool, reqBody).VolumeId(volumeID).Context(ctx).Do()
+	vol, err := manager.volumePoolsVolumesService.Create(parentPool, reqBody).VolumeId(volumeID).Context(ctx).Do()
 	if err != nil {
 		return nil, err
+	}
+	if vol == nil {
+		return nil, fmt.Errorf("CreateVolume: nil response body")
 	}
 	if vol.ServerResponse.HTTPStatusCode != http.StatusOK && vol.ServerResponse.HTTPStatusCode != http.StatusCreated {
 		return nil, fmt.Errorf("CreateVolume: unexpected HTTP status %d", vol.ServerResponse.HTTPStatusCode)
@@ -1871,9 +1912,12 @@ func (manager *gcfsServiceManager) GetVolumePoolVolume(ctx context.Context, name
 	if err := validateVolumePoolResourceName(name); err != nil {
 		return nil, err
 	}
-	vol, err := manager.volumePoolVolumesService().Get(name).Context(ctx).Do()
+	vol, err := manager.volumePoolsVolumesService.Get(name).Context(ctx).Do()
 	if err != nil {
 		return nil, err
+	}
+	if vol == nil {
+		return nil, fmt.Errorf("GetVolume: nil response body")
 	}
 	if vol.ServerResponse.HTTPStatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GetVolume: unexpected HTTP status %d", vol.ServerResponse.HTTPStatusCode)
@@ -1884,14 +1928,18 @@ func (manager *gcfsServiceManager) GetVolumePoolVolume(ctx context.Context, name
 // DeleteVolumePoolVolume deletes the Volume Pool volume with the given resource
 // name. Like the other delete calls, it returns every status other than 200 and
 // 204 as an error, including 404; the caller decides whether a missing volume
-// counts as deleted.
+// counts as deleted. HTTP 200 responses must carry a JSON "{}" body for the
+// generated client's Empty response decoder, whereas HTTP 204 returns no body.
 func (manager *gcfsServiceManager) DeleteVolumePoolVolume(ctx context.Context, name string) error {
 	if err := validateVolumePoolResourceName(name); err != nil {
 		return err
 	}
-	resp, err := manager.volumePoolVolumesService().Delete(name).Context(ctx).Do()
+	resp, err := manager.volumePoolsVolumesService.Delete(name).Context(ctx).Do()
 	if err != nil {
 		return err
+	}
+	if resp == nil {
+		return fmt.Errorf("DeleteVolume: nil response body")
 	}
 	if resp.ServerResponse.HTTPStatusCode != http.StatusOK && resp.ServerResponse.HTTPStatusCode != http.StatusNoContent {
 		return fmt.Errorf("DeleteVolume: unexpected HTTP status %d", resp.ServerResponse.HTTPStatusCode)
@@ -1950,9 +1998,12 @@ func (manager *gcfsServiceManager) UpdateVolumePoolVolumeIpAcls(ctx context.Cont
 		IpAcls:          nfsExportOptionsToAPI(acls),
 		ForceSendFields: []string{"Name", "IpAcls"},
 	}
-	vol, err := manager.volumePoolVolumesService().Patch(name, reqBody).UpdateMask("ipAcls").Context(ctx).Do()
+	vol, err := manager.volumePoolsVolumesService.Patch(name, reqBody).UpdateMask("ipAcls").Context(ctx).Do()
 	if err != nil {
 		return nil, err
+	}
+	if vol == nil {
+		return nil, fmt.Errorf("UpdateVolume: nil response body")
 	}
 	if vol.ServerResponse.HTTPStatusCode != http.StatusOK {
 		return nil, fmt.Errorf("UpdateVolume: unexpected HTTP status %d", vol.ServerResponse.HTTPStatusCode)
@@ -1981,9 +2032,12 @@ func (manager *gcfsServiceManager) UpdateVolumePoolVolumeState(ctx context.Conte
 		IpAcls:          nfsExportOptionsToAPI(acls),
 		ForceSendFields: []string{"Name", "State", "IpAcls"},
 	}
-	vol, err := manager.volumePoolVolumesService().Patch(name, reqBody).UpdateMask("state,ipAcls").Context(ctx).Do()
+	vol, err := manager.volumePoolsVolumesService.Patch(name, reqBody).UpdateMask("state,ipAcls").Context(ctx).Do()
 	if err != nil {
 		return nil, err
+	}
+	if vol == nil {
+		return nil, fmt.Errorf("UpdateVolume: nil response body")
 	}
 	if vol.ServerResponse.HTTPStatusCode != http.StatusOK {
 		return nil, fmt.Errorf("UpdateVolume: unexpected HTTP status %d", vol.ServerResponse.HTTPStatusCode)
@@ -2040,9 +2094,12 @@ func (manager *gcfsServiceManager) startVolumePoolUnfreeze(ctx context.Context, 
 		RequestId:       uuid.New().String(),
 		ForceSendFields: []string{"IpAcls", "RequestId"},
 	}
-	op, err := manager.volumePoolVolumesService().Unfreeze(name, reqBody).Context(ctx).Do()
+	op, err := manager.volumePoolsVolumesService.Unfreeze(name, reqBody).Context(ctx).Do()
 	if err != nil {
 		return nil, err
+	}
+	if op == nil {
+		return nil, fmt.Errorf("UnfreezeVolume: nil response body")
 	}
 	if op.ServerResponse.HTTPStatusCode != http.StatusOK {
 		return nil, fmt.Errorf("UnfreezeVolume: unexpected HTTP status %d", op.ServerResponse.HTTPStatusCode)
@@ -2166,6 +2223,9 @@ func (manager *gcfsServiceManager) resolveVolumePoolPollOpts() volumePoolPollOpt
 // TODO: Unify isVolumePoolOpDone with isOpDone, so that every operation wait
 // keeps the operation's canonical code.
 func (manager *gcfsServiceManager) waitForVolumePoolOp(ctx context.Context, op *filev1beta1.Operation) error {
+	if op == nil {
+		return fmt.Errorf("cannot wait for nil operation")
+	}
 	if done, err := isVolumePoolOpDone(op); done || err != nil {
 		return err
 	}
@@ -2173,9 +2233,12 @@ func (manager *gcfsServiceManager) waitForVolumePoolOp(ctx context.Context, op *
 	var lastPollErr error
 	err := wait.PollUntilContextTimeout(ctx, opts.interval, opts.timeout, false, func(pollCtx context.Context) (bool, error) {
 		reqCtx, reqCancel := context.WithTimeout(pollCtx, opts.requestTimeout)
-		pollOp, pollErr := manager.volumePoolOperationsService().Get(op.Name).Context(reqCtx).Do()
+		pollOp, pollErr := manager.volumePoolsOperationsService.Get(op.Name).Context(reqCtx).Do()
 		reqTimedOut := reqCtx.Err() == context.DeadlineExceeded && pollCtx.Err() == nil
 		reqCancel()
+		if pollErr == nil && pollOp == nil {
+			pollErr = fmt.Errorf("GetOperation %s: nil response body", op.Name)
+		}
 		if pollErr != nil {
 			if pollCtx.Err() == nil && (reqTimedOut || isTransientVolumePoolPollError(pollErr)) {
 				lastPollErr = pollErr

@@ -1112,15 +1112,7 @@ func TestCreateVolumePoolVolume(t *testing.T) {
 			defer server.Close()
 
 			ctx := context.Background()
-			fileService, err := filev1beta1.NewService(ctx, option.WithHTTPClient(server.Client()))
-			if err != nil {
-				t.Fatalf("failed to create service client: %v", err)
-			}
-			fileService.BasePath = server.URL + "/"
-
-			manager := &gcfsServiceManager{
-				fileService: fileService,
-			}
+			manager := newVolumePoolTestManager(t, server)
 
 			callCtx := ctx
 			if tc.noResponse {
@@ -1194,6 +1186,7 @@ func TestDeleteVolumePoolVolume(t *testing.T) {
 		responseCode int
 		responseBody string
 		expectErr    bool
+		expectSyntax bool
 	}{
 		{
 			testName:     "successful release",
@@ -1203,6 +1196,13 @@ func TestDeleteVolumePoolVolume(t *testing.T) {
 		{
 			testName:     "successful release with 204",
 			responseCode: http.StatusNoContent,
+		},
+		{
+			testName:     "empty body on 200 fails JSON decode",
+			responseCode: http.StatusOK,
+			responseBody: "",
+			expectErr:    true,
+			expectSyntax: true,
 		},
 		{
 			testName:     "api error response",
@@ -1237,20 +1237,18 @@ func TestDeleteVolumePoolVolume(t *testing.T) {
 			defer server.Close()
 
 			ctx := context.Background()
-			fileService, err := filev1beta1.NewService(ctx, option.WithHTTPClient(server.Client()))
-			if err != nil {
-				t.Fatalf("failed to create service client: %v", err)
-			}
-			fileService.BasePath = server.URL + "/"
+			manager := newVolumePoolTestManager(t, server)
 
-			manager := &gcfsServiceManager{
-				fileService: fileService,
-			}
-
-			err = manager.DeleteVolumePoolVolume(ctx, name)
+			err := manager.DeleteVolumePoolVolume(ctx, name)
 			if tc.expectErr {
 				if err == nil {
 					t.Errorf("expected error, got nil")
+				}
+				if tc.expectSyntax {
+					var syntaxErr *json.SyntaxError
+					if !errors.As(err, &syntaxErr) {
+						t.Errorf("error = %v, want *json.SyntaxError", err)
+					}
 				}
 				if tc.responseCode == http.StatusNotFound && !IsHTTPNotFoundErr(err) {
 					t.Errorf("error = %v, want HTTP 404", err)
@@ -1590,14 +1588,7 @@ func TestVolumePoolVolumeHTTPErrors(t *testing.T) {
 			defer server.Close()
 
 			ctx := context.Background()
-			fileService, err := filev1beta1.NewService(ctx, option.WithHTTPClient(server.Client()))
-			if err != nil {
-				t.Fatalf("failed to create service client: %v", err)
-			}
-			fileService.BasePath = server.URL + "/"
-			manager := &gcfsServiceManager{
-				fileService: fileService,
-			}
+			manager := newVolumePoolTestManager(t, server)
 
 			calls := map[string]func() error{
 				"CreateVolumePoolVolume": func() error {
@@ -1840,14 +1831,7 @@ func TestGetVolumePoolVolume(t *testing.T) {
 			defer server.Close()
 
 			ctx := context.Background()
-			fileService, err := filev1beta1.NewService(ctx, option.WithHTTPClient(server.Client()))
-			if err != nil {
-				t.Fatalf("failed to create service client: %v", err)
-			}
-			fileService.BasePath = server.URL + "/"
-			manager := &gcfsServiceManager{
-				fileService: fileService,
-			}
+			manager := newVolumePoolTestManager(t, server)
 
 			got, err := manager.GetVolumePoolVolume(ctx, name)
 			if tc.expectErr {
@@ -1879,12 +1863,7 @@ func TestVolumePoolRequestEscaping(t *testing.T) {
 	}))
 	defer server.Close()
 	ctx := context.Background()
-	fileService, err := filev1beta1.NewService(ctx, option.WithHTTPClient(server.Client()))
-	if err != nil {
-		t.Fatalf("failed to create service client: %v", err)
-	}
-	fileService.BasePath = server.URL + "/"
-	manager := &gcfsServiceManager{fileService: fileService}
+	manager := newVolumePoolTestManager(t, server)
 
 	if _, err := manager.GetVolumePoolVolume(ctx, parentPool+"/volumes/?x#y"); !IsHTTPNotFoundErr(err) {
 		t.Fatalf("GetVolumePoolVolume error = %v, want HTTP 404", err)
@@ -1938,33 +1917,32 @@ func TestVolumePoolUnexpectedSuccessStatus(t *testing.T) {
 	for _, code := range []int{http.StatusAccepted, http.StatusNoContent, http.StatusPartialContent} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(code)
+			if code != http.StatusNoContent {
+				_, _ = io.WriteString(w, "{}")
+			}
 		}))
 		ctx := context.Background()
-		fileService, err := filev1beta1.NewService(ctx, option.WithHTTPClient(server.Client()))
-		if err != nil {
-			t.Fatalf("failed to create service client: %v", err)
+		manager := newVolumePoolTestManager(t, server)
+		wantErr := fmt.Sprintf("unexpected HTTP status %d", code)
+		if vol, err := manager.GetVolumePoolVolume(ctx, name); err == nil || vol != nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("GetVolumePoolVolume with HTTP %d = %v, %v; want nil and error containing %q", code, vol, err, wantErr)
 		}
-		fileService.BasePath = server.URL + "/"
-		manager := &gcfsServiceManager{fileService: fileService}
-		if vol, err := manager.GetVolumePoolVolume(ctx, name); err == nil || vol != nil {
-			t.Errorf("GetVolumePoolVolume with HTTP %d = %v, %v; want nil and an error", code, vol, err)
+		if vol, err := manager.CreateVolumePoolVolume(ctx, "projects/test-project/locations/us-central1/volumePools/test-pool", "vol-1", 0); err == nil || vol != nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("CreateVolumePoolVolume with HTTP %d = %v, %v; want nil and error containing %q", code, vol, err, wantErr)
 		}
-		if vol, err := manager.CreateVolumePoolVolume(ctx, "projects/test-project/locations/us-central1/volumePools/test-pool", "vol-1", 0); err == nil || vol != nil {
-			t.Errorf("CreateVolumePoolVolume with HTTP %d = %v, %v; want nil and an error", code, vol, err)
+		if vol, err := manager.UpdateVolumePoolVolumeIpAcls(ctx, name, nil); err == nil || vol != nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("UpdateVolumePoolVolumeIpAcls with HTTP %d = %v, %v; want nil and error containing %q", code, vol, err, wantErr)
 		}
-		if vol, err := manager.UpdateVolumePoolVolumeIpAcls(ctx, name, nil); err == nil || vol != nil {
-			t.Errorf("UpdateVolumePoolVolumeIpAcls with HTTP %d = %v, %v; want nil and an error", code, vol, err)
+		if vol, err := manager.UpdateVolumePoolVolumeState(ctx, name, VolumePoolVolumeStateCold, nil); err == nil || vol != nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("UpdateVolumePoolVolumeState with HTTP %d = %v, %v; want nil and error containing %q", code, vol, err, wantErr)
 		}
-		if vol, err := manager.UpdateVolumePoolVolumeState(ctx, name, VolumePoolVolumeStateCold, nil); err == nil || vol != nil {
-			t.Errorf("UpdateVolumePoolVolumeState with HTTP %d = %v, %v; want nil and an error", code, vol, err)
-		}
-		if vol, err := manager.UnfreezeVolumePoolVolume(ctx, name, []VolumePoolNfsExportOptions{testVolumePoolNodeACL}); err == nil || vol != nil {
-			t.Errorf("UnfreezeVolumePoolVolume with HTTP %d = %v, %v; want nil and an error", code, vol, err)
+		if vol, err := manager.UnfreezeVolumePoolVolume(ctx, name, []VolumePoolNfsExportOptions{testVolumePoolNodeACL}); err == nil || vol != nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("UnfreezeVolumePoolVolume with HTTP %d = %v, %v; want nil and error containing %q", code, vol, err, wantErr)
 		}
 		// HTTP 204 is a valid response to a delete.
 		if code != http.StatusNoContent {
-			if err := manager.DeleteVolumePoolVolume(ctx, name); err == nil {
-				t.Errorf("DeleteVolumePoolVolume with HTTP %d succeeded, want an error", code)
+			if err := manager.DeleteVolumePoolVolume(ctx, name); err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("DeleteVolumePoolVolume with HTTP %d = %v; want error containing %q", code, err, wantErr)
 			}
 		}
 		server.Close()
@@ -2135,6 +2113,37 @@ func TestUpdateVolumePoolVolumeIpAcls(t *testing.T) {
 			want:         &PoolVolume{Name: name, IpAddress: "10.0.0.2", MountName: "vol_123", State: VolumePoolVolumeStateHot, QuotaMib: 1024, IpAcls: []VolumePoolNfsExportOptions{nodeACL}},
 		},
 		{
+			name: "preserves all 7 NfsExportOptions fields on write",
+			acls: []VolumePoolNfsExportOptions{{
+				IpRanges:        []string{"10.128.0.11/32"},
+				AccessMode:      VolumePoolAccessModeReadOnly,
+				SquashMode:      "ROOT_SQUASH",
+				AnonUid:         1000,
+				AnonGid:         2000,
+				SecurityFlavors: []string{VolumePoolSecurityFlavorAuthSys},
+				Network:         "default",
+			}},
+			responseCode: http.StatusOK,
+			responseBody: fmt.Sprintf(`{"name": %q, "mountPoint": {"ipAddress": "10.0.0.2", "mountName": "vol_123"}, "state": "HOT", "quotaMib": "1024", "ipAcls": [{"ipRanges": ["10.128.0.11/32"], "accessMode": "READ_ONLY", "squashMode": "ROOT_SQUASH", "anonUid": "1000", "anonGid": "2000", "securityFlavors": ["AUTH_SYS"], "network": "default"}]}`, name),
+			wantBodyACLs: `[{"accessMode":"READ_ONLY","anonGid":"2000","anonUid":"1000","ipRanges":["10.128.0.11/32"],"network":"default","securityFlavors":["AUTH_SYS"],"squashMode":"ROOT_SQUASH"}]`,
+			want: &PoolVolume{
+				Name:      name,
+				IpAddress: "10.0.0.2",
+				MountName: "vol_123",
+				State:     VolumePoolVolumeStateHot,
+				QuotaMib:  1024,
+				IpAcls: []VolumePoolNfsExportOptions{{
+					IpRanges:        []string{"10.128.0.11/32"},
+					AccessMode:      VolumePoolAccessModeReadOnly,
+					SquashMode:      "ROOT_SQUASH",
+					AnonUid:         1000,
+					AnonGid:         2000,
+					SecurityFlavors: []string{VolumePoolSecurityFlavorAuthSys},
+					Network:         "default",
+				}},
+			},
+		},
+		{
 			name:         "nil ACLs are sent as an empty list, which revokes all access",
 			acls:         nil,
 			responseCode: http.StatusOK,
@@ -2202,12 +2211,13 @@ func TestUpdateVolumePoolVolumeIpAcls(t *testing.T) {
 }
 
 // TestGetVolumePoolVolume_IpAcls checks that every field of an IP ACL entry is
-// read, so that publishing writes back the entries that it keeps unchanged.
+// read (skipping nil JSON entries), so that publishing writes back the entries
+// that it keeps unchanged.
 func TestGetVolumePoolVolume_IpAcls(t *testing.T) {
 	name := "projects/test-project/locations/us-central1/volumePools/test-pool/volumes/vol-123"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"name": %q, "state": "HOT", "mountPoint": {"ipAddress": "10.0.0.2", "mountName": "vol_123"},
-			"ipAcls": [{"ipRanges": ["10.128.0.11/32"], "accessMode": "READ_ONLY", "squashMode": "ROOT_SQUASH", "anonUid": "1000", "anonGid": "2000", "securityFlavors": ["AUTH_SYS"], "network": "default"}]}`, name)
+			"ipAcls": [null, {"ipRanges": ["10.128.0.11/32"], "accessMode": "READ_ONLY", "squashMode": "ROOT_SQUASH", "anonUid": "1000", "anonGid": "2000", "securityFlavors": ["AUTH_SYS"], "network": "default"}]}`, name)
 	}))
 	defer server.Close()
 	manager := newVolumePoolTestManager(t, server)
@@ -4145,6 +4155,108 @@ func TestVolumePoolResponseBodyLimit(t *testing.T) {
 		}
 	})
 
+	t.Run("oversized_valid_padded_2xx_response_rejected", func(t *testing.T) {
+		const parentPool = "projects/test-project/locations/us-central1/volumePools/test-pool"
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			switch {
+			case r.Method == http.MethodDelete:
+				_, _ = io.WriteString(w, `{}`)
+			case strings.HasSuffix(r.URL.Path, ":unfreeze"):
+				_, _ = io.WriteString(w, `{"name":"projects/test-project/locations/us-central1/operations/op-1","done":true}`)
+			default:
+				_, _ = fmt.Fprintf(w, `{"name":%q,"state":"HOT"}`, name)
+			}
+			// Trailing whitespace keeps the truncated 10 MiB prefix valid JSON,
+			// so only an explicit >10 MiB check catches the oversized body.
+			chunk := strings.Repeat(" ", 64*1024)
+			for written := 0; written < maxVolumePoolResponseBytes+1024*1024; written += len(chunk) {
+				if _, err := io.WriteString(w, chunk); err != nil {
+					return
+				}
+			}
+		}))
+		defer server.Close()
+		mgr := newVolumePoolTestManager(t, server)
+		wantLimit := fmt.Sprintf("exceeds %d byte limit", maxVolumePoolResponseBytes)
+		if _, err := mgr.CreateVolumePoolVolume(context.Background(), parentPool, "vol-1", 0); err == nil || !strings.Contains(err.Error(), wantLimit) {
+			t.Errorf("CreateVolumePoolVolume() error = %v, want error containing %q", err, wantLimit)
+		}
+		if _, err := mgr.GetVolumePoolVolume(context.Background(), name); err == nil || !strings.Contains(err.Error(), wantLimit) {
+			t.Errorf("GetVolumePoolVolume() error = %v, want error containing %q", err, wantLimit)
+		}
+		if err := mgr.DeleteVolumePoolVolume(context.Background(), name); err == nil || !strings.Contains(err.Error(), wantLimit) {
+			t.Errorf("DeleteVolumePoolVolume() error = %v, want error containing %q", err, wantLimit)
+		}
+		if _, err := mgr.UpdateVolumePoolVolumeIpAcls(context.Background(), name, nil); err == nil || !strings.Contains(err.Error(), wantLimit) {
+			t.Errorf("UpdateVolumePoolVolumeIpAcls() error = %v, want error containing %q", err, wantLimit)
+		}
+		if _, err := mgr.UpdateVolumePoolVolumeState(context.Background(), name, VolumePoolVolumeStateWarm, nil); err == nil || !strings.Contains(err.Error(), wantLimit) {
+			t.Errorf("UpdateVolumePoolVolumeState() error = %v, want error containing %q", err, wantLimit)
+		}
+		if _, err := mgr.UnfreezeVolumePoolVolume(context.Background(), name, []VolumePoolNfsExportOptions{testVolumePoolNodeACL}); err == nil || !strings.Contains(err.Error(), wantLimit) {
+			t.Errorf("UnfreezeVolumePoolVolume() error = %v, want error containing %q", err, wantLimit)
+		}
+	})
+
+	t.Run("exact_limit_boundary", func(t *testing.T) {
+		const limit = 32
+		for _, tc := range []struct {
+			name    string
+			status  int
+			bodyLen int
+			chunked bool
+			wantErr bool
+		}{
+			{name: "chunked 2xx at exact limit succeeds", status: http.StatusOK, bodyLen: limit, chunked: true},
+			{name: "chunked 2xx one byte over limit fails", status: http.StatusOK, bodyLen: limit + 1, chunked: true, wantErr: true},
+			{name: "content-length 2xx at exact limit succeeds", status: http.StatusOK, bodyLen: limit},
+			{name: "content-length 2xx one byte over limit fails", status: http.StatusOK, bodyLen: limit + 1, wantErr: true},
+			{name: "non-2xx over limit truncates cleanly", status: http.StatusInternalServerError, bodyLen: limit + 10, chunked: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if !tc.chunked {
+						w.Header().Set("Content-Length", fmt.Sprintf("%d", tc.bodyLen))
+					}
+					w.WriteHeader(tc.status)
+					if tc.chunked {
+						if f, ok := w.(http.Flusher); ok {
+							f.Flush()
+						}
+					}
+					_, _ = io.WriteString(w, strings.Repeat("a", tc.bodyLen))
+				}))
+				defer server.Close()
+
+				client := limitResponseBodyClient(server.Client(), limit)
+				resp, err := client.Get(server.URL)
+				if err != nil {
+					t.Fatalf("Get() error = %v", err)
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				if tc.wantErr {
+					if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("exceeds %d byte limit", limit)) {
+						t.Fatalf("ReadAll() error = %v, want error exceeding %d bytes", err, limit)
+					}
+					if len(body) > limit {
+						t.Errorf("ReadAll() read %d bytes, want <= %d", len(body), limit)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("ReadAll() unexpected error = %v", err)
+				}
+				wantLen := min(tc.bodyLen, limit)
+				if len(body) != wantLen {
+					t.Errorf("ReadAll() len = %d, want %d", len(body), wantLen)
+				}
+			})
+		}
+	})
+
 	t.Run("oversized_error_response_capped", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain")
@@ -4165,6 +4277,91 @@ func TestVolumePoolResponseBodyLimit(t *testing.T) {
 		}
 		if len(apiErr.Body) > maxVolumePoolResponseBytes {
 			t.Errorf("googleapi.Error body length = %d, want <= %d", len(apiErr.Body), maxVolumePoolResponseBytes)
+		}
+	})
+}
+
+// TestVolumePoolNullResponseBody checks that HTTP 200/201 responses carrying a
+// JSON null body return a clean error instead of panicking on a nil decoded
+// struct, and that waitForVolumePoolOp does not loop silently if an operation
+// poll decodes to nil.
+func TestVolumePoolNullResponseBody(t *testing.T) {
+	const (
+		parentPool = "projects/test-project/locations/us-central1/volumePools/test-pool"
+		name       = parentPool + "/volumes/vol-1"
+	)
+
+	for _, statusCode := range []int{http.StatusOK, http.StatusCreated} {
+		t.Run(fmt.Sprintf("CreateVolumePoolVolume_HTTP_%d_null", statusCode), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(statusCode)
+				_, _ = io.WriteString(w, "null")
+			}))
+			defer server.Close()
+			mgr := newVolumePoolTestManager(t, server)
+			if vol, err := mgr.CreateVolumePoolVolume(context.Background(), parentPool, "vol-1", 0); err == nil || vol != nil {
+				t.Fatalf("CreateVolumePoolVolume() with HTTP %d null = %v, %v; want nil and error", statusCode, vol, err)
+			}
+		})
+	}
+
+	t.Run("all_200_null_responses_return_error", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "null")
+		}))
+		defer server.Close()
+		mgr := newVolumePoolTestManager(t, server)
+		ctx := context.Background()
+
+		if vol, err := mgr.GetVolumePoolVolume(ctx, name); err == nil || vol != nil {
+			t.Errorf("GetVolumePoolVolume() with HTTP 200 null = %v, %v; want nil and error", vol, err)
+		}
+		if err := mgr.DeleteVolumePoolVolume(ctx, name); err == nil {
+			t.Errorf("DeleteVolumePoolVolume() with HTTP 200 null = nil; want error")
+		}
+		if vol, err := mgr.UpdateVolumePoolVolumeIpAcls(ctx, name, nil); err == nil || vol != nil {
+			t.Errorf("UpdateVolumePoolVolumeIpAcls() with HTTP 200 null = %v, %v; want nil and error", vol, err)
+		}
+		if vol, err := mgr.UpdateVolumePoolVolumeState(ctx, name, VolumePoolVolumeStateWarm, nil); err == nil || vol != nil {
+			t.Errorf("UpdateVolumePoolVolumeState() with HTTP 200 null = %v, %v; want nil and error", vol, err)
+		}
+		if vol, err := mgr.UnfreezeVolumePoolVolume(ctx, name, []VolumePoolNfsExportOptions{testVolumePoolNodeACL}); err == nil || vol != nil {
+			t.Errorf("UnfreezeVolumePoolVolume() with HTTP 200 null = %v, %v; want nil and error", vol, err)
+		}
+	})
+
+	t.Run("waitForVolumePoolOp_poll_null_body_surfaces_error", func(t *testing.T) {
+		srv := newVolumePoolUnfreezeServer(t)
+		srv.unfreezeCode = http.StatusOK
+		srv.unfreezeBody = fmt.Sprintf(`{"name": %q, "done": false}`, testUnfreezeOp)
+		srv.opBodies = []string{"null"}
+		mgr := newVolumePoolTestManager(t, srv.Server)
+		mgr.volumePoolPoll.timeout = 50 * time.Millisecond
+
+		_, err := mgr.UnfreezeVolumePoolVolume(context.Background(), testUnfreezeVolume, []VolumePoolNfsExportOptions{testVolumePoolNodeACL})
+		if status.Code(err) != codes.DeadlineExceeded || !strings.Contains(err.Error(), "nil response body") {
+			t.Fatalf("UnfreezeVolumePoolVolume() error = %v, want DeadlineExceeded citing nil response body", err)
+		}
+	})
+
+	t.Run("waitForVolumePoolOp_poll_null_then_done_recovers", func(t *testing.T) {
+		srv := newVolumePoolUnfreezeServer(t)
+		srv.unfreezeCode = http.StatusOK
+		srv.unfreezeBody = fmt.Sprintf(`{"name": %q, "done": false}`, testUnfreezeOp)
+		srv.opBodies = []string{"null", fmt.Sprintf(`{"name": %q, "done": true}`, testUnfreezeOp)}
+		srv.getCode = http.StatusOK
+		srv.getBody = fmt.Sprintf(`{"name": %q, "state": "HOT", "mountPoint": {"ipAddress": "10.0.0.5", "mountName": "vol_5"}}`, testUnfreezeVolume)
+		mgr := newVolumePoolTestManager(t, srv.Server)
+
+		got, err := mgr.UnfreezeVolumePoolVolume(context.Background(), testUnfreezeVolume, []VolumePoolNfsExportOptions{testVolumePoolNodeACL})
+		if err != nil {
+			t.Fatalf("UnfreezeVolumePoolVolume() unexpected error = %v", err)
+		}
+		if got == nil || got.IpAddress != "10.0.0.5" {
+			t.Fatalf("UnfreezeVolumePoolVolume() = %+v, want mount point 10.0.0.5", got)
 		}
 	})
 }
