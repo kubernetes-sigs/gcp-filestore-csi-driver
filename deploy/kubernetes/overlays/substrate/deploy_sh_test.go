@@ -1272,7 +1272,7 @@ func TestDeployScriptImmutableTemplate(t *testing.T) {
 func TestDeployScriptNodeFirstRollout(t *testing.T) {
 	t.Parallel()
 	const rolloutCall = "kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node --timeout="
-	tests := []struct {
+	type testCase struct {
 		name string
 		opts deployOpts
 		// wantNodeFirst is whether deploy.sh applies the node DaemonSet and
@@ -1282,7 +1282,10 @@ func TestDeployScriptNodeFirstRollout(t *testing.T) {
 		wantExit      int
 		wantOut       []string
 		notWantOut    []string
-	}{
+		// wantNoCalls is set when deploy.sh must exit before any kubectl call.
+		wantNoCalls bool
+	}
+	tests := []testCase{
 		{
 			name:       "new cluster applies the whole overlay without waiting for nodes",
 			opts:       deployOpts{state: "missing"},
@@ -1322,22 +1325,8 @@ func TestDeployScriptNodeFirstRollout(t *testing.T) {
 			name:       "failed node-first apply leaves the controller unchanged",
 			opts:       deployOpts{state: "missing", nodeDS: "present", nodeApplyRC: 1, exitsBeforeOverlay: true},
 			wantExit:   1,
-			wantOut:    []string{"Updating the node DaemonSet", "the server is currently unable to handle the request"},
+			wantOut:    []string{"Updating the node DaemonSet", "the server is currently unable to handle the request", "Couldn't apply the node DaemonSet, so the controller was left unchanged"},
 			notWantOut: []string{"Waiting up to", "Applying Substrate CSIDriverConfig CRD"},
-		},
-		{
-			name:       "NODE_ROLLOUT_TIMEOUT without units is rejected before any change",
-			opts:       deployOpts{nodeDS: "present", env: []string{"NODE_ROLLOUT_TIMEOUT=30"}, exitsBeforeOverlay: true},
-			wantExit:   1,
-			wantOut:    []string{"NODE_ROLLOUT_TIMEOUT must be a non-zero integer duration with units, such as 30m or 1h30m, not '30'"},
-			notWantOut: []string{"Updating the node DaemonSet", "Configuring Service Account"},
-		},
-		{
-			name:       "zero NODE_ROLLOUT_TIMEOUT is rejected before any change",
-			opts:       deployOpts{nodeDS: "present", env: []string{"NODE_ROLLOUT_TIMEOUT=0m"}, exitsBeforeOverlay: true},
-			wantExit:   1,
-			wantOut:    []string{"not '0m'"},
-			notWantOut: []string{"Updating the node DaemonSet", "Configuring Service Account"},
 		},
 		{
 			name:          "compound NODE_ROLLOUT_TIMEOUT is accepted",
@@ -1345,6 +1334,23 @@ func TestDeployScriptNodeFirstRollout(t *testing.T) {
 			wantNodeFirst: true,
 			wantTimeout:   "1h30m",
 		},
+		{
+			name:          "NODE_ROLLOUT_TIMEOUT with a zero part is accepted",
+			opts:          deployOpts{state: "missing", nodeDS: "present", env: []string{"NODE_ROLLOUT_TIMEOUT=1h0m30s"}},
+			wantNodeFirst: true,
+			wantTimeout:   "1h0m30s",
+		},
+	}
+	// Invalid NODE_ROLLOUT_TIMEOUT values are rejected before any kubectl call.
+	for _, value := range []string{"30", "0m", "0h0m", "-5m", "+5m", "1.5m", "30d", "10ms", "1ns", "30m1h", "123456h", "3000000h", " 30m"} {
+		tests = append(tests, testCase{
+			name:        fmt.Sprintf("NODE_ROLLOUT_TIMEOUT=%q is rejected before any change", value),
+			opts:        deployOpts{nodeDS: "present", env: []string{"NODE_ROLLOUT_TIMEOUT=" + value}, exitsBeforeOverlay: true},
+			wantExit:    1,
+			wantOut:     []string{"NODE_ROLLOUT_TIMEOUT must be a non-zero duration in hours, minutes and seconds", "not '" + value + "'"},
+			notWantOut:  []string{"Updating the node DaemonSet", "Configuring Service Account"},
+			wantNoCalls: true,
+		})
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1353,6 +1359,12 @@ func TestDeployScriptNodeFirstRollout(t *testing.T) {
 			r.wantExit(t, tc.wantExit)
 			r.wantOutput(t, tc.wantOut, tc.notWantOut)
 			nodeApply, rollout, fullApply := r.callIndex(nodeFirstApply), r.callIndex(nodeRolloutStatus), r.callIndex(fullOverlayApply)
+			if tc.wantNoCalls && r.calls != "" {
+				t.Errorf("deploy.sh ran kubectl before rejecting NODE_ROLLOUT_TIMEOUT; calls:\n%s", r.calls)
+			}
+			if tc.opts.nodeApplyRC != 0 && nodeApply < 0 {
+				t.Errorf("node-first apply not attempted; calls:\n%s", r.calls)
+			}
 			if !tc.wantNodeFirst {
 				// A failed node-first apply is attempted but must stop the run.
 				if rollout >= 0 || (nodeApply >= 0 && tc.opts.nodeApplyRC == 0) {

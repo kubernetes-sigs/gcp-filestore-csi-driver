@@ -407,10 +407,19 @@ func runKustomizeBuildChecks(t *testing.T) {
 				if got := get(t, ds, "metadata", "namespace"); got != "gcp-filestore-csi-driver" {
 					t.Errorf("%s node DaemonSet namespace = %v, want gcp-filestore-csi-driver (deploy.sh waits on it there)", overlay, got)
 				}
-				wantImage := containerImage(t, overlay+" controller", deploy, "gcp-filestore-driver")
+				checkNodeDaemonSetSelectorAndStrategy(t, overlay, ds)
+				if got := get(t, ds, "spec", "template", "metadata", "labels", "role"); got != "node-plugin" {
+					t.Errorf("%s node DaemonSet pod template label role = %v, want node-plugin", overlay, got)
+				}
+				// Both must run the digest that kustomization.yaml pins, so the
+				// check fails if both fall back to the base image together.
+				wantImage := pinnedDriverImage(t, filepath.Join("..", overlay, "kustomization.yaml"))
+				if got := containerImage(t, overlay+" controller", deploy, "gcp-filestore-driver"); got != wantImage {
+					t.Errorf("%s controller gcp-filestore-driver image = %s, want %s", overlay, got, wantImage)
+				}
 				for _, c := range []string{"gcp-filestore-driver", "nfs-services"} {
 					if got := containerImage(t, overlay+" node DaemonSet", ds, c); got != wantImage {
-						t.Errorf("%s node DaemonSet %s image = %s, want the controller's %s", overlay, c, got, wantImage)
+						t.Errorf("%s node DaemonSet %s image = %s, want %s", overlay, c, got, wantImage)
 					}
 				}
 			}
@@ -454,6 +463,24 @@ func containerImage(t *testing.T, src string, doc obj, name string) string {
 	return image
 }
 
+// pinnedDriverImage returns the driver image that a kustomization.yaml pins by
+// digest, as newName@digest.
+func pinnedDriverImage(t *testing.T, kustFile string) string {
+	t.Helper()
+	for _, raw := range sliceVal(readYAML(t, kustFile)["images"]) {
+		if img, _ := raw.(obj); img["name"] == "registry.k8s.io/cloud-provider-gcp/gcp-filestore-csi-driver" {
+			newName, _ := img["newName"].(string)
+			digest, _ := img["digest"].(string)
+			if newName == "" || !strings.HasPrefix(digest, "sha256:") {
+				t.Fatalf("%s: driver image entry %v, want newName and a sha256 digest", kustFile, img)
+			}
+			return newName + "@" + digest
+		}
+	}
+	t.Fatalf("%s: no images entry for the driver image", kustFile)
+	return ""
+}
+
 // container returns the named container of a workload or workload patch.
 func container(t *testing.T, src string, doc obj, name string) obj {
 	t.Helper()
@@ -468,10 +495,13 @@ func container(t *testing.T, src string, doc obj, name string) obj {
 
 // TestNodePluginLabelOnlyOnDaemonSet checks, without rendering, that the
 // substrate overlay applies node_patch.yaml, which labels the node DaemonSet
-// role=node-plugin, and that no other base or substrate manifest gives an
-// object that label: deploy.sh applies the objects with it first, before the
-// controller. TestControllerRunsOnePod checks the rendered overlay too, when
-// kustomize or kubectl is installed.
+// and its pods role=node-plugin without touching the DaemonSet's immutable
+// selector, and that no other base, stable-master or substrate manifest
+// mentions that label anywhere, including kustomization labels, commonLabels
+// and inline patches: deploy.sh applies the objects with it first, before the
+// controller, and then waits for the DaemonSet's rollout, which needs the
+// RollingUpdate strategy. TestControllerRunsOnePod checks the rendered overlay
+// too, when kustomize or kubectl is installed.
 func TestNodePluginLabelOnlyOnDaemonSet(t *testing.T) {
 	nodePatch := filepath.Join("..", "substrate", "node_patch.yaml")
 	if !kustomizationRefsPatchPath(readYAML(t, filepath.Join("..", "substrate", "kustomization.yaml")), "node_patch.yaml") {
@@ -481,18 +511,40 @@ func TestNodePluginLabelOnlyOnDaemonSet(t *testing.T) {
 	if patch["kind"] != "DaemonSet" || get(t, patch, "metadata", "name") != "gcp-filestore-csi-node" || get(t, patch, "metadata", "labels", "role") != "node-plugin" {
 		t.Errorf("%s must label DaemonSet/gcp-filestore-csi-node with role: node-plugin", nodePatch)
 	}
+	if got := get(t, patch, "spec", "template", "metadata", "labels", "role"); got != "node-plugin" {
+		t.Errorf("%s pod template label role = %v, want node-plugin (deploy.sh lists the node pods by it)", nodePatch, got)
+	}
+	if _, ok := getObj(t, patch, "spec")["selector"]; ok {
+		t.Errorf("%s sets spec.selector, which is immutable on existing DaemonSets", nodePatch)
+	}
+	if got := findStrings(decodeYAMLFile(t, nodePatch), "node-plugin"); len(got) != 2 {
+		t.Errorf("%s mentions node-plugin %d times, want 2 (the DaemonSet and pod template labels): %q", nodePatch, len(got), got)
+	}
+	baseNode := findDoc(t, decodeYAMLFile(t, baseNodeFile), "DaemonSet", "gcp-filestore-csi-node")
+	checkNodeDaemonSetSelectorAndStrategy(t, baseNodeFile, baseNode)
 	files := append([]string{baseControllerFile, baseNodeFile, baseSetupClusterFile, baseCSIDriverFile}, mustGlob(t, "../stable-master/*.yaml")...)
 	for _, f := range append(files, mustGlob(t, "../substrate/*.yaml")...) {
 		if filepath.Clean(f) == nodePatch {
 			continue
 		}
-		for _, d := range decodeYAMLFile(t, f) {
-			m, _ := d.(obj)
-			meta, _ := m["metadata"].(obj)
-			if labels, _ := meta["labels"].(obj); labels["role"] == "node-plugin" {
-				t.Errorf("%s labels %v/%v role=node-plugin; only the node DaemonSet may have it", f, m["kind"], meta["name"])
-			}
+		// Any string value, so labels and commonLabels in kustomization.yaml and
+		// inline patch strings count too.
+		if got := findStrings(decodeYAMLFile(t, f), "node-plugin"); len(got) > 0 {
+			t.Errorf("%s mentions node-plugin (%q); only node_patch.yaml may label the node DaemonSet with role=node-plugin", f, got)
 		}
+	}
+}
+
+// checkNodeDaemonSetSelectorAndStrategy checks that the node DaemonSet keeps
+// its selector, which is immutable, and the RollingUpdate strategy, without
+// which kubectl rollout status fails.
+func checkNodeDaemonSetSelectorAndStrategy(t *testing.T, src string, ds obj) {
+	t.Helper()
+	if diff := cmp.Diff(obj{"app": "gcp-filestore-csi-driver"}, getObj(t, ds, "spec", "selector", "matchLabels")); diff != "" {
+		t.Errorf("%s node DaemonSet selector mismatch (-want +got):\n%s", src, diff)
+	}
+	if got := get(t, ds, "spec", "updateStrategy", "type"); got != "RollingUpdate" {
+		t.Errorf("%s node DaemonSet updateStrategy.type = %v, want RollingUpdate (deploy.sh waits with kubectl rollout status)", src, got)
 	}
 }
 

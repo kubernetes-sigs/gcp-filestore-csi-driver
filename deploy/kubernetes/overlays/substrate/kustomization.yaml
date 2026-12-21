@@ -11,7 +11,7 @@
 #      (see README.md "Upgrade order and rolling back"), and apply the whole overlay only
 #      if that succeeds:
 #        kubectl apply -k deploy/kubernetes/overlays/substrate/ --selector=role=node-plugin &&
-#          kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node &&
+#          kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node --timeout=30m &&
 #          kubectl apply -k deploy/kubernetes/overlays/substrate/
 #      On a new cluster, apply the whole overlay directly:
 #        kubectl apply -k deploy/kubernetes/overlays/substrate/

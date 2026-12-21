@@ -68,7 +68,7 @@ You can pass these as command-line flags or environment variables. Command-line 
 | `--external-volume-class`| `EXTERNAL_VOLUME_CLASS`| No | `substrate-volumepool` | Optional (Substrate v1.1+). Custom `ExternalVolumeClass` name (DNS-1123 label, no dots). If omitted when VolumePool flags are set, you will be prompted interactively. |
 | `-c`, `--storageclass-name`| `STORAGECLASS_NAME`| No | `substrate-volumepool-sc` | Optional (Substrate v1.0.x). Custom `StorageClass` name. If omitted when VolumePool flags are set, you will be prompted interactively. |
 | `--replace-storageclass` | `REPLACE_STORAGECLASS` (`true` or `false`; other values are rejected) | No | — | Optional (Substrate v1.0.x). If the StorageClass already exists and only its `parameters.mount-options` differs from the template, delete and re-create it with the template's settings. See [Re-running `deploy.sh`](#re-running-deploysh). Ignored, with a note, on Substrate v1.1+ clusters. |
-| — | `NODE_ROLLOUT_TIMEOUT` | No | `30m` | Optional. How long `deploy.sh` waits for the node DaemonSet rollout on a cluster that already runs it, before it updates the controller (a non-zero integer duration with units, such as `30m` or `1h30m`; other values are rejected before anything is changed). The DaemonSet updates one node at a time, so raise it on large clusters. See [Upgrade order and rolling back](#upgrade-order-and-rolling-back). |
+| — | `NODE_ROLLOUT_TIMEOUT` | No | `30m` | Optional. How long `deploy.sh` waits for the node DaemonSet rollout on a cluster that already runs it, before it updates the controller (a non-zero duration in hours, minutes and seconds, in that order and up to 5 digits each, such as `30m` or `1h30m`; other values are rejected before anything is changed). The DaemonSet updates one node at a time, so raise it on large clusters. See [Upgrade order and rolling back](#upgrade-order-and-rolling-back). |
 
 ---
 
@@ -90,7 +90,7 @@ The included `deploy.sh` script automates IAM Workload Identity setup, applies t
 
 #### Re-running `deploy.sh`
 
-On a cluster that already runs the node DaemonSet, every run of `deploy.sh`, including one that changes nothing, waits until the node DaemonSet's rollout has finished and every node plugin pod is available before it updates the controller (see [Upgrade order and rolling back](#upgrade-order-and-rolling-back)). If any node plugin pod is unavailable, for example on a `NotReady` node or in `CrashLoopBackOff`, `deploy.sh` waits up to `NODE_ROLLOUT_TIMEOUT` (default `30m`), then exits `1` without updating the controller, registering the driver, or creating the VolumePool class. Fix or remove the node, then re-run it.
+On a cluster that already runs the node DaemonSet, every run of `deploy.sh`, including one that changes nothing, waits until the node DaemonSet's rollout has finished and every node plugin pod is available before it updates the controller (see [Upgrade order and rolling back](#upgrade-order-and-rolling-back)). If any node plugin pod is unavailable, for example on a `NotReady` node or in `CrashLoopBackOff`, `deploy.sh` waits up to `NODE_ROLLOUT_TIMEOUT` (default `30m`), then exits `1` without updating the controller, registering the driver, or creating the VolumePool class. Fix or remove the node, then re-run it. The identity that runs `deploy.sh` needs `get` and `watch` on DaemonSets in the `gcp-filestore-csi-driver` namespace for this check.
 
 On Substrate v1.1+ clusters, `deploy.sh` keeps an existing `ExternalVolumeClass` whose spec matches the template. `ExternalVolumeClass` resources are immutable, so if one exists with a different spec, `deploy.sh` exits `1` and prints the `kubectl ate delete external-volume-class` command to recreate it.
 
@@ -121,7 +121,7 @@ While `--replace-storageclass` replaces a StorageClass, creating Substrate actor
 2. Apply the Kubernetes overlay. On a cluster that already runs the node DaemonSet, update the DaemonSet on every node first, because `controller_patch.yaml` sets `--feature-volume-pool-warm=true` (see [Upgrade order and rolling back](#upgrade-order-and-rolling-back)). Chain the commands so the whole overlay is applied only if the DaemonSet apply and its rollout succeed:
    ```bash
    kubectl apply -k deploy/kubernetes/overlays/substrate/ --selector=role=node-plugin &&
-     kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node &&
+     kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node --timeout=30m &&
      kubectl apply -k deploy/kubernetes/overlays/substrate/
    ```
    On a new cluster, apply the whole overlay directly:
@@ -177,7 +177,7 @@ Before upgrading or restarting `ate-api-server`:
 
 1. **Verify Freeze/Thaw allowlisting (Prerequisite 5):** Confirm that your GCP project is allowlisted for volume IP ACL updates (`Volume Freeze and Thaw APIs`) before upgrading or restarting `ate-api-server`. Without it, `ControllerPublishVolume` fails with `FailedPrecondition` (`Volume Freeze and Thaw APIs are not enabled`) as soon as `ate-api-server` starts publishing volumes.
 2. **Apply the full overlay (not an image-only bump):** Re-apply the full Kustomize overlay (`deploy.sh`, or after rendering `serviceaccount_patch.yaml`, the node-first `kubectl apply -k` steps in [Option B](#option-b-manual-deployment-via-kustomize)) rather than bumping only the container image tag, so both `rbac_patch.yaml` (required for `csi-provisioner` to watch `VolumeAttachments` and start) and `controller_patch.yaml` (`maxSurge: 0`, `maxUnavailable: 1`) take effect, and every node runs the new node plugin before the controller enables `--feature-volume-pool-warm`.
-3. **Check for shared VolumePools across clusters:** Once publishing is active, the first publish of a volume removes its wide private-network CIDR rules; any other cluster or client mounting the same volume without publishing will lose access.
+3. **Check for shared VolumePools across clusters:** Once publishing is active, the first publish of a volume removes its wide private-network CIDR rules; any other cluster or client mounting the same volume without publishing will lose access. With `--feature-volume-pool-warm=true`, mounting the same volume from more than one cluster is unsupported: the controller that last unpublished it can make it `WARM`, it can then be frozen and unfrozen onto another share, and a client that mounts it without publishing uses the old share. Different volumes of one VolumePool can still be used by different clusters, because each controller transitions only the volumes it publishes.
 
 `ate-api-server` reads the driver's controller capabilities when it first connects to the controller and keeps them until it restarts: Substrate v1.0 and v1.1 both cache them per CSI driver connection. After you upgrade to a driver that publishes, wait for the new controller to roll out, then restart `ate-api-server` (and also restart `ate-api-server` if you later toggle `--feature-volume-pools` OFF so it refreshes cached controller capabilities):
 
@@ -189,10 +189,10 @@ kubectl -n ate-system rollout status deployment/ate-api-server
 
 Until it restarts, `ate-api-server` neither publishes nor unpublishes volumes, so volumes keep the IP ACLs they were created with. Volumes of actors that are running when you upgrade keep them until the actor is next resumed. Suspending such an actor unpublishes a volume that was never published, so the controller logs the warning about IP ranges wider than one address.
 
-To check, resume an actor, then check that the controller published its volume and that the volume's IP ACLs list only the actor's node. The controller logs every publish that changes a volume's IP ACLs, with the IP ACLs before and after:
+To check, resume an actor, then check that the controller published its volume and that the volume's IP ACLs list only the actor's node. The controller logs every publish that changes a volume: `Published Volume Pool volume` for a `HOT` volume (with the IP ACLs before and after), and, with `--feature-volume-pool-warm=true`, `Made WARM Volume Pool volume` or `Unfroze Volume Pool volume` for a volume that was `WARM` or `COLD` (with its new mount point and IP ACLs). A publish that finds the node already in the IP ACLs logs only at `-v=4`.
 
 ```bash
-kubectl -n gcp-filestore-csi-driver logs deployment/gcp-filestore-csi-controller -c gcp-filestore-driver --since=10m | grep 'Published Volume Pool volume'
+kubectl -n gcp-filestore-csi-driver logs deployment/gcp-filestore-csi-controller -c gcp-filestore-driver --since=10m | grep -E '(Published|Made WARM|Unfroze) Volume Pool volume'
 ```
 
 ### Rolling back to a driver without publishing
@@ -272,17 +272,19 @@ An idle `WARM` VolumePool volume is automatically frozen after the pool's `auto_
 A node plugin without this change ignores the publish context and mounts a VolumePool volume from its volume context. For a volume created `WARM`, that context has no mount point, and the mount fails. For a volume that was unfrozen at least once, it names the share that the volume had before: the mount fails if that share is free or its IP ACLs leave the node out, but it succeeds, and reaches another volume's data, if the VolumePool has since put another volume on that share whose IP ACLs let the node in, such as a new volume, which by default is exported to all private IP ranges until it is first published. This happens whenever a controller with `--feature-volume-pool-warm=true` publishes to a node that runs an older node plugin: during an upgrade, before every node runs the new node plugin, and after a rollback of the node plugin alone. While `--feature-volume-pool-warm` is off, the controller does not create `WARM` volumes, make `WARM` volumes `HOT`, or unfreeze `COLD` volumes. So:
 
 - When you upgrade from a driver without this change, update the node plugin on every node before turning `--feature-volume-pool-warm=true` on (and before upgrading the controller if `--feature-volume-pool-warm=true` is already enabled, as it is in this overlay). This overlay's `images` entry sets the image of both. On a cluster that already runs the node DaemonSet, `deploy.sh` applies the DaemonSet alone (the only object labeled `role=node-plugin`), waits up to `NODE_ROLLOUT_TIMEOUT` (default `30m`) for its rollout to finish on every node, and only then applies the rest of the overlay, which updates the controller; if the rollout doesn't finish, it exits `1` and leaves the controller unchanged. `kubectl apply -k` applies both together, so when you apply the overlay yourself, split the upgrade the same way, after rendering `serviceaccount_patch.yaml` (see [Option B](#option-b-manual-deployment-via-kustomize)):
-  1. Set the new digest in `kustomization.yaml`, then apply the node DaemonSet alone, wait until its rollout has finished on every node, and only if both succeed, apply the whole overlay, which updates the controller:
+  If you change the image, set the new digest in `kustomization.yaml` first. Then apply the node DaemonSet alone, wait until its rollout has finished on every node, and only if both succeed, apply the whole overlay, which updates the controller:
 
-     ```bash
-     kubectl apply -k deploy/kubernetes/overlays/substrate/ --selector=role=node-plugin &&
-       kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node &&
-       kubectl apply -k deploy/kubernetes/overlays/substrate/
-     ```
+  ```bash
+  kubectl apply -k deploy/kubernetes/overlays/substrate/ --selector=role=node-plugin &&
+    kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node --timeout=30m &&
+    kubectl apply -k deploy/kubernetes/overlays/substrate/
+  ```
 
-  The DaemonSet updates one node at a time, so on a large cluster the first rollout can take longer than the default `NODE_ROLLOUT_TIMEOUT`; raise it with the node count. If `deploy.sh` or `rollout status` times out, re-running it resumes waiting for the same rollout.
+  The DaemonSet updates one node at a time, so on a large cluster the first rollout can take longer than the default `NODE_ROLLOUT_TIMEOUT` (or the `--timeout` above); raise it with the node count. If `deploy.sh` or `rollout status` times out, re-running it resumes waiting for the same rollout.
 
-  A GitOps tool that syncs the overlay in one step has the same problem: sync the DaemonSet first (for example, in an earlier sync wave) and the rest of the overlay only after its rollout has finished.
+  `rollout status` waits for the DaemonSet's latest rollout, whoever started it, so pause anything else that applies this overlay or rolls back the DaemonSet (another `deploy.sh` run, a GitOps sync, `kubectl rollout undo`) until the whole overlay has been applied.
+
+  A GitOps tool that syncs the overlay in one step has the same problem. Sync the DaemonSet together with the objects it needs (`Namespace/gcp-filestore-csi-driver`, `ServiceAccount/gcp-filestore-csi-node-sa` and `PriorityClass/csi-gcp-fs-node`) first, and the controller `Deployment` only after the DaemonSet's rollout has finished. For example, in Argo CD, patch an earlier `argocd.argoproj.io/sync-wave` annotation onto those objects (Argo CD waits for a DaemonSet to be healthy before the next wave); in Flux, put them in a separate `Kustomization` with `wait: true` and make the one with the rest of the overlay `dependsOn` it.
 
   A joint upgrade with `kubectl apply -k` is safe only while `--feature-volume-pool-warm` is off and no VolumePool volume is already `COLD` or was created `WARM`. This overlay turns the flag on, so whenever you upgrade an existing cluster or turn the flag on, use `deploy.sh` or the chained commands above, even if the DaemonSet itself didn't change: an earlier rollout may not have finished on every node.
 - If you keep `--feature-volume-pool-warm` off in your own copy of the overlay, turn it on only after a driver image with this change runs on every node.

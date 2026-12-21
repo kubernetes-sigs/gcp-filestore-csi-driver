@@ -15,7 +15,7 @@
 #
 # Node-first rollout: on a cluster that already runs the node DaemonSet, deploy.sh
 #       rolls out the DaemonSet to every node before it updates the controller, and
-#       waits up to NODE_ROLLOUT_TIMEOUT (an integer duration with units such as 30m or 1h30m, default 30m).
+#       waits up to NODE_ROLLOUT_TIMEOUT (a non-zero duration such as 30m or 1h30m, default 30m).
 #
 # Required Options:
 #   -p, --project-id             GCP project ID where Filestore and GKE are hosted.
@@ -62,7 +62,7 @@ Note: All options can alternatively be provided as environment variables
 
 Node-first rollout: on a cluster that already runs the node DaemonSet, deploy.sh
       rolls out the DaemonSet to every node before it updates the controller, and
-      waits up to NODE_ROLLOUT_TIMEOUT (an integer duration with units such as 30m or 1h30m, default 30m).
+      waits up to NODE_ROLLOUT_TIMEOUT (a non-zero duration such as 30m or 1h30m, default 30m).
 
 Required Options:
   -p, --project-id             GCP project ID where Filestore and GKE are hosted.
@@ -126,12 +126,13 @@ if [[ "${REPLACE_STORAGECLASS}" != "true" && "${REPLACE_STORAGECLASS}" != "false
   echo "❌ [ERROR] REPLACE_STORAGECLASS must be true or false, not '${REPLACE_STORAGECLASS}'." >&2
   exit 1
 fi
-# A kubectl duration with units, such as 30m or 1h30m. Reject 0, which makes
-# kubectl wait forever, and values kubectl would reject only after the node
-# DaemonSet was applied.
+# Hours, minutes and seconds, in that order and up to 5 digits each, such as 30m
+# or 1h30m. Reject 0, which makes kubectl wait forever; sub-second units, which
+# time out at once; and values that overflow kubectl's duration, which kubectl
+# would reject only after the node DaemonSet was applied.
 NODE_ROLLOUT_TIMEOUT="${NODE_ROLLOUT_TIMEOUT:-30m}"
-if [[ ! "${NODE_ROLLOUT_TIMEOUT}" =~ ^([0-9]+(ns|us|ms|s|m|h))+$ || ! "${NODE_ROLLOUT_TIMEOUT}" =~ [1-9] ]]; then
-  echo "❌ [ERROR] NODE_ROLLOUT_TIMEOUT must be a non-zero integer duration with units, such as 30m or 1h30m, not '${NODE_ROLLOUT_TIMEOUT}'." >&2
+if [[ ! "${NODE_ROLLOUT_TIMEOUT}" =~ ^([0-9]{1,5}h)?([0-9]{1,5}m)?([0-9]{1,5}s)?$ || ! "${NODE_ROLLOUT_TIMEOUT}" =~ [1-9] ]]; then
+  echo "❌ [ERROR] NODE_ROLLOUT_TIMEOUT must be a non-zero duration in hours, minutes and seconds (in that order, up to 5 digits each), such as 30m or 1h30m, not '${NODE_ROLLOUT_TIMEOUT}'." >&2
   exit 1
 fi
 
@@ -320,7 +321,12 @@ if ! NODE_DAEMONSET_FOUND="$(kubectl -n "${CSI_NAMESPACE}" get daemonset "${NODE
 fi
 if [[ -n "${NODE_DAEMONSET_FOUND}" ]]; then
   echo "📦 Updating the node DaemonSet on every node before the controller..."
-  kubectl apply -k "${SCRIPT_DIR}" --selector="${NODE_SELECTOR}"
+  if ! kubectl apply -k "${SCRIPT_DIR}" --selector="${NODE_SELECTOR}"; then
+    echo "" >&2
+    echo "❌ [ERROR] Couldn't apply the node DaemonSet, so the controller was left unchanged." >&2
+    echo "" >&2
+    exit 1
+  fi
   echo "   - Waiting up to ${NODE_ROLLOUT_TIMEOUT} for the node DaemonSet rollout (set NODE_ROLLOUT_TIMEOUT to change it)..."
   if ! kubectl -n "${CSI_NAMESPACE}" rollout status "daemonset/${NODE_DAEMONSET}" --timeout="${NODE_ROLLOUT_TIMEOUT}"; then
     echo "" >&2
