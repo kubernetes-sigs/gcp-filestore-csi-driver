@@ -663,6 +663,20 @@ func (manager *gcfsServiceManager) ListInstances(ctx context.Context, obj *Servi
 
 func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error) {
 	instanceuri := instanceURI(obj.Project, obj.Location, obj.Name)
+	// A patch with the "file_shares" mask replaces the whole file share,
+	// including its NFS export options. Read the current instance and echo its
+	// export options back unchanged so that a resize changes only the capacity.
+	current, err := manager.instancesService.Get(instanceuri).Context(ctx).Do()
+	if err != nil {
+		if isGoogleAPIError(err) != nil || isContextError(err) != nil {
+			return nil, fmt.Errorf("failed to get instance %s before resize: %w", instanceuri, err)
+		}
+		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to get instance %s before resize: %w", instanceuri, err))
+	}
+	if current == nil || len(current.FileShares) != 1 || current.FileShares[0] == nil || current.FileShares[0].Name != obj.Volume.Name {
+		return nil, status.Errorf(codes.FailedPrecondition, "instance %s does not have exactly one file share named %q", instanceuri, obj.Volume.Name)
+	}
+
 	// Create a file instance for the Patch request.
 	betaObj := &filev1beta1.Instance{
 		Tier: obj.Tier,
@@ -670,7 +684,8 @@ func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *Serv
 			{
 				Name: obj.Volume.Name,
 				// This is the updated instance size requested.
-				CapacityGb: util.BytesToGb(obj.Volume.SizeBytes),
+				CapacityGb:       util.BytesToGb(obj.Volume.SizeBytes),
+				NfsExportOptions: current.FileShares[0].NfsExportOptions,
 			},
 		},
 		Networks: []*filev1beta1.NetworkConfig{
@@ -684,11 +699,12 @@ func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *Serv
 		KmsKeyName: obj.KmsKeyName,
 	}
 
-	klog.V(4).Infof("Patching instance %q: location %q, tier %q, capacity %v, network %q, ipRange %q, connectMode %q, KmsKeyName %q",
+	klog.V(4).Infof("Patching instance %q: location %q, tier %q, capacity %v, nfsExportOptionsCount %d, network %q, ipRange %q, connectMode %q, KmsKeyName %q",
 		obj.Name,
 		obj.Location,
 		betaObj.Tier,
 		betaObj.FileShares[0].CapacityGb,
+		len(betaObj.FileShares[0].NfsExportOptions),
 		betaObj.Networks[0].Network,
 		betaObj.Networks[0].ReservedIpRange,
 		betaObj.Networks[0].ConnectMode,

@@ -277,6 +277,385 @@ func TestCreateInstance_PerformanceConfig(t *testing.T) {
 	}
 }
 
+func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
+	ctx := context.Background()
+	wantRules := []*filev1beta1.NfsExportOptions{
+		{
+			AccessMode: "READ_WRITE",
+			IpRanges:   []string{"10.10.0.4/32"},
+			SquashMode: "ROOT_SQUASH",
+			AnonUid:    1000,
+			AnonGid:    1000,
+			Network:    "projects/proj/global/networks/custom-vpc",
+		},
+		{
+			AccessMode:      "READ_ONLY",
+			IpRanges:        []string{"10.20.0.0/24"},
+			SquashMode:      "NO_ROOT_SQUASH",
+			SecurityFlavors: []string{"KRB5P"},
+			Network:         "projects/proj/global/networks/custom-vpc",
+		},
+	}
+
+	tests := []struct {
+		name                  string
+		getHTTPStatus         int
+		cancelCtx             bool
+		expiredDeadline       bool
+		closeServerBeforeCall bool
+		getInstance           *filev1beta1.Instance
+		wantErrCode           codes.Code
+		wantPatchCalled       bool
+		wantPatchedOptions    []*filev1beta1.NfsExportOptions
+	}{
+		{
+			name:          "preserves existing export options verbatim",
+			getHTTPStatus: http.StatusOK,
+			getInstance: &filev1beta1.Instance{
+				Name: "projects/proj/locations/loc/instances/inst1",
+				Tier: "STANDARD",
+				FileShares: []*filev1beta1.FileShareConfig{
+					{
+						Name:             "vol1",
+						CapacityGb:       1024,
+						NfsExportOptions: wantRules,
+						SourceBackup:     "projects/proj/locations/loc/backups/bk1",
+					},
+				},
+				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+			},
+			wantPatchCalled:    true,
+			wantPatchedOptions: wantRules,
+		},
+		{
+			name:          "no export options stays empty",
+			getHTTPStatus: http.StatusOK,
+			getInstance: &filev1beta1.Instance{
+				Name: "projects/proj/locations/loc/instances/inst1",
+				Tier: "STANDARD",
+				FileShares: []*filev1beta1.FileShareConfig{
+					{
+						Name:       "vol1",
+						CapacityGb: 1024,
+					},
+				},
+				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+			},
+			wantPatchCalled:    true,
+			wantPatchedOptions: nil,
+		},
+		{
+			name:          "empty non-nil export options stays omitted",
+			getHTTPStatus: http.StatusOK,
+			getInstance: &filev1beta1.Instance{
+				Name: "projects/proj/locations/loc/instances/inst1",
+				Tier: "STANDARD",
+				FileShares: []*filev1beta1.FileShareConfig{
+					{
+						Name:             "vol1",
+						CapacityGb:       1024,
+						NfsExportOptions: []*filev1beta1.NfsExportOptions{},
+					},
+				},
+				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+			},
+			wantPatchCalled:    true,
+			wantPatchedOptions: nil,
+		},
+		{
+			name:            "GET 404 returns NotFound without sending PATCH",
+			getHTTPStatus:   http.StatusNotFound,
+			wantErrCode:     codes.NotFound,
+			wantPatchCalled: false,
+		},
+		{
+			name:            "GET 403 returns PermissionDenied without sending PATCH",
+			getHTTPStatus:   http.StatusForbidden,
+			wantErrCode:     codes.PermissionDenied,
+			wantPatchCalled: false,
+		},
+		{
+			name:            "GET 400 returns InvalidArgument without sending PATCH",
+			getHTTPStatus:   http.StatusBadRequest,
+			wantErrCode:     codes.InvalidArgument,
+			wantPatchCalled: false,
+		},
+		{
+			name:            "GET 429 returns ResourceExhausted without sending PATCH",
+			getHTTPStatus:   http.StatusTooManyRequests,
+			wantErrCode:     codes.ResourceExhausted,
+			wantPatchCalled: false,
+		},
+		{
+			name:            "GET canceled context returns Canceled without sending PATCH",
+			getHTTPStatus:   http.StatusOK,
+			cancelCtx:       true,
+			wantErrCode:     codes.Canceled,
+			wantPatchCalled: false,
+		},
+		{
+			name:            "GET deadline exceeded returns DeadlineExceeded without sending PATCH",
+			getHTTPStatus:   http.StatusOK,
+			expiredDeadline: true,
+			wantErrCode:     codes.DeadlineExceeded,
+			wantPatchCalled: false,
+		},
+		{
+			name:            "GET 500 returns Unavailable without sending PATCH",
+			getHTTPStatus:   http.StatusInternalServerError,
+			wantErrCode:     codes.Unavailable,
+			wantPatchCalled: false,
+		},
+		{
+			name:                  "GET transport error returns Unavailable without sending PATCH",
+			getHTTPStatus:         http.StatusOK,
+			closeServerBeforeCall: true,
+			wantErrCode:           codes.Unavailable,
+			wantPatchCalled:       false,
+		},
+		{
+			name:          "share name mismatch returns FailedPrecondition without sending PATCH",
+			getHTTPStatus: http.StatusOK,
+			getInstance: &filev1beta1.Instance{
+				Name: "projects/proj/locations/loc/instances/inst1",
+				Tier: "STANDARD",
+				FileShares: []*filev1beta1.FileShareConfig{
+					{
+						Name:             "other_share",
+						CapacityGb:       1024,
+						NfsExportOptions: wantRules,
+					},
+				},
+				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+			},
+			wantErrCode:     codes.FailedPrecondition,
+			wantPatchCalled: false,
+		},
+		{
+			name:          "empty FileShares returns FailedPrecondition without sending PATCH",
+			getHTTPStatus: http.StatusOK,
+			getInstance: &filev1beta1.Instance{
+				Name:     "projects/proj/locations/loc/instances/inst1",
+				Tier:     "STANDARD",
+				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+			},
+			wantErrCode:     codes.FailedPrecondition,
+			wantPatchCalled: false,
+		},
+		{
+			name:          "multiple FileShares returns FailedPrecondition without sending PATCH",
+			getHTTPStatus: http.StatusOK,
+			getInstance: &filev1beta1.Instance{
+				Name: "projects/proj/locations/loc/instances/inst1",
+				Tier: "STANDARD",
+				FileShares: []*filev1beta1.FileShareConfig{
+					{
+						Name:             "vol1",
+						CapacityGb:       1024,
+						NfsExportOptions: wantRules,
+					},
+					{
+						Name:       "vol2",
+						CapacityGb: 1024,
+					},
+				},
+				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+			},
+			wantErrCode:     codes.FailedPrecondition,
+			wantPatchCalled: false,
+		},
+		{
+			name:          "nil FileShares entry returns FailedPrecondition without sending PATCH",
+			getHTTPStatus: http.StatusOK,
+			getInstance: &filev1beta1.Instance{
+				Name:       "projects/proj/locations/loc/instances/inst1",
+				Tier:       "STANDARD",
+				FileShares: []*filev1beta1.FileShareConfig{nil},
+				Networks:   []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+			},
+			wantErrCode:     codes.FailedPrecondition,
+			wantPatchCalled: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var patchCalled bool
+			var capturedMask string
+			var capturedPatch filev1beta1.Instance
+			var capturedRawPatch map[string]any
+			var currentCapacity int64 = 1024
+
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, `{"name":"projects/proj/locations/loc/operations/op1","done":true}`)
+					return
+				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/instances/"):
+					if tc.getHTTPStatus != http.StatusOK {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(tc.getHTTPStatus)
+						fmt.Fprintf(w, `{"error":{"code":%d,"message":"mock error"}}`, tc.getHTTPStatus)
+						return
+					}
+					if tc.getInstance == nil {
+						http.Error(w, "nil mock instance", http.StatusInternalServerError)
+						return
+					}
+					mu.Lock()
+					capGb := currentCapacity
+					mu.Unlock()
+					resp := *tc.getInstance
+					if len(tc.getInstance.FileShares) > 0 {
+						resp.FileShares = make([]*filev1beta1.FileShareConfig, len(tc.getInstance.FileShares))
+						for i, fs := range tc.getInstance.FileShares {
+							if fs == nil {
+								continue
+							}
+							shareCopy := *fs
+							if i == 0 {
+								shareCopy.CapacityGb = capGb
+							}
+							resp.FileShares[i] = &shareCopy
+						}
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(&resp)
+					return
+				case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/instances/"):
+					rawBody, err := io.ReadAll(r.Body)
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					var decoded filev1beta1.Instance
+					if err := json.Unmarshal(rawBody, &decoded); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					var rawMap map[string]any
+					if err := json.Unmarshal(rawBody, &rawMap); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					mu.Lock()
+					patchCalled = true
+					capturedMask = r.URL.Query().Get("updateMask")
+					capturedPatch = decoded
+					capturedRawPatch = rawMap
+					if len(decoded.FileShares) > 0 && decoded.FileShares[0] != nil {
+						currentCapacity = decoded.FileShares[0].CapacityGb
+					}
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, `{"name":"projects/proj/locations/loc/operations/op1","done":false}`)
+					return
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+
+			svc, err := filev1beta1.NewService(ctx, option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(ts.Client()))
+			if err != nil {
+				t.Fatalf("failed to create file service: %v", err)
+			}
+			mgr := &gcfsServiceManager{
+				instancesService:  filev1beta1.NewProjectsLocationsInstancesService(svc),
+				operationsService: filev1beta1.NewProjectsLocationsOperationsService(svc),
+			}
+
+			si := &ServiceInstance{
+				Project:  "proj",
+				Location: "loc",
+				Name:     "inst1",
+				Tier:     "STANDARD",
+				Volume:   Volume{Name: "vol1", SizeBytes: 2048 * util.Gb},
+				Network:  Network{Name: "custom-vpc"},
+			}
+
+			callCtx := ctx
+			if tc.cancelCtx {
+				var cancel context.CancelFunc
+				callCtx, cancel = context.WithCancel(ctx)
+				cancel()
+				defer cancel()
+			} else if tc.expiredDeadline {
+				var cancel context.CancelFunc
+				callCtx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+			}
+			if tc.closeServerBeforeCall {
+				ts.Close()
+			}
+
+			got, err := mgr.ResizeInstance(callCtx, si)
+			ts.Close()
+
+			mu.Lock()
+			gotPatchCalled := patchCalled
+			gotMask := capturedMask
+			gotPatch := capturedPatch
+			gotRawPatch := capturedRawPatch
+			mu.Unlock()
+
+			if gotPatchCalled != tc.wantPatchCalled {
+				t.Fatalf("patchCalled = %v, want %v (err=%v)", gotPatchCalled, tc.wantPatchCalled, err)
+			}
+			if tc.wantErrCode != codes.OK {
+				if err == nil {
+					t.Fatalf("expected error with code %v, got nil", tc.wantErrCode)
+				}
+				gotCode := status.Code(StatusError(err))
+				if gotCode != tc.wantErrCode {
+					t.Fatalf("StatusError code = %v, want %v (err=%v)", gotCode, tc.wantErrCode, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResizeInstance returned unexpected error: %v", err)
+			}
+			if gotMask != fileShareUpdateMask {
+				t.Errorf("updateMask = %q, want %q", gotMask, fileShareUpdateMask)
+			}
+			if len(gotPatch.FileShares) != 1 {
+				t.Fatalf("patched FileShares len = %d, want 1", len(gotPatch.FileShares))
+			}
+			if gotPatch.FileShares[0].CapacityGb != 2048 {
+				t.Errorf("patched CapacityGb = %d, want 2048", gotPatch.FileShares[0].CapacityGb)
+			}
+			if gotPatch.FileShares[0].SourceBackup != "" {
+				t.Errorf("patched SourceBackup = %q, want empty", gotPatch.FileShares[0].SourceBackup)
+			}
+			rawShares, ok := gotRawPatch["fileShares"].([]any)
+			if !ok || len(rawShares) != 1 {
+				t.Fatalf("raw PATCH fileShares = %#v, want 1-element array", gotRawPatch["fileShares"])
+			}
+			rawShare, ok := rawShares[0].(map[string]any)
+			if !ok {
+				t.Fatalf("raw PATCH fileShares[0] = %#v, want object", rawShares[0])
+			}
+			if _, hasSourceBackup := rawShare["sourceBackup"]; hasSourceBackup {
+				t.Errorf("raw PATCH unexpectedly included sourceBackup key: %#v", rawShare["sourceBackup"])
+			}
+			if len(tc.wantPatchedOptions) == 0 {
+				if _, hasExportOpts := rawShare["nfsExportOptions"]; hasExportOpts {
+					t.Errorf("raw PATCH unexpectedly included nfsExportOptions key: %#v", rawShare["nfsExportOptions"])
+				}
+			}
+			if diff := cmp.Diff(tc.wantPatchedOptions, gotPatch.FileShares[0].NfsExportOptions); diff != "" {
+				t.Errorf("patched NfsExportOptions mismatch (-want +got):\n%s", diff)
+			}
+			if got == nil || got.Volume.SizeBytes != 2048*util.Gb {
+				t.Errorf("returned instance size = %+v, want %d", got, 2048*util.Gb)
+			}
+		})
+	}
+}
+
 func TestDeleteBackupAPIError(t *testing.T) {
 	backupID := "projects/proj/locations/loc/backups/backup-1"
 	tests := []struct {
