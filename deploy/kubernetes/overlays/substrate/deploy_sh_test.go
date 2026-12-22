@@ -37,14 +37,38 @@ import (
 // canned per-case responses from STUB_* environment variables. It saves the
 // manifests it receives to dryrun.yaml, applied.yaml and replaced.yaml. It
 // serves the Substrate v1.0.x CSIDriverConfig CRD, so deploy.sh, which finds no
-// kubectl-ate on the test PATH, takes the v1.0.x StorageClass path.
+// kubectl-ate on the test PATH, takes the v1.0.x StorageClass path. STUB_NODE_DS
+// ("present", "error", or anything else for missing) is the existing node
+// DaemonSet, and STUB_ROLLOUT_RC is the exit code of its rollout status.
 const stubKubectl = `#!/usr/bin/env bash
 set -euo pipefail
 echo "kubectl $*" >> "$STUB_DIR/calls"
 case "${1:-} ${2:-}" in
   "apply -k")
-    [[ $# -eq 3 && -d "$3" ]] || { echo "unexpected apply -k: $*" >&2; exit 2; }
+    [[ ( $# -eq 3 || ( $# -eq 4 && "$4" == "--selector=role=node-plugin" ) ) && -d "$3" ]] || { echo "unexpected apply -k: $*" >&2; exit 2; }
+    if [[ $# -eq 4 && "${STUB_NODE_APPLY_RC:-0}" -ne 0 ]]; then
+      echo "error: unable to recognize daemonset: the server is currently unable to handle the request" >&2
+      exit "${STUB_NODE_APPLY_RC}"
+    fi
     exit 0 ;;
+  "-n gcp-filestore-csi-driver")
+    case "${3:-} ${4:-}" in
+      "get daemonset")
+        [[ "$*" == "-n gcp-filestore-csi-driver get daemonset gcp-filestore-csi-node --ignore-not-found -o name" ]] || { echo "unexpected get daemonset: $*" >&2; exit 2; }
+        case "${STUB_NODE_DS:-}" in
+          present) echo "daemonset.apps/gcp-filestore-csi-node" ;;
+          error) echo "error: You must be logged in to the server (Unauthorized)" >&2; exit 1 ;;
+        esac
+        exit 0 ;;
+      "rollout status")
+        [[ $# -eq 6 && "$5" == "daemonset/gcp-filestore-csi-node" && "$6" == --timeout=* ]] || { echo "unexpected rollout status: $*" >&2; exit 2; }
+        if [[ "${STUB_ROLLOUT_RC:-0}" -ne 0 ]]; then
+          echo "error: timed out waiting for the condition" >&2
+          exit "${STUB_ROLLOUT_RC}"
+        fi
+        echo "daemon set \"gcp-filestore-csi-node\" successfully rolled out"
+        exit 0 ;;
+    esac ;;
   "get crd")
     [[ "$*" == "get crd csidriverconfigs.ate.dev" ]] || { echo "unexpected get crd: $*" >&2; exit 2; }
     exit 0 ;;
@@ -278,8 +302,15 @@ type deployOpts struct {
 	// template prints, for example "true/<no value>".
 	haveDefaultClass string
 	// exitsBeforeOverlay is set when deploy.sh should exit before it applies
-	// the overlay.
+	// the whole overlay.
 	exitsBeforeOverlay bool
+	// nodeDS is the existing node DaemonSet: "present", "error", or "" for
+	// missing (a new cluster).
+	nodeDS string
+	// rolloutRC is the exit code of the node DaemonSet rollout status.
+	rolloutRC int
+	// nodeApplyRC is the exit code of the node-first apply of the DaemonSet.
+	nodeApplyRC int
 	// noDefaultFlags omits the default --project-id proj
 	// --volumepool-location us-central1 --volumepool-name pool
 	// --storageclass-name sc1 flags.
@@ -379,6 +410,10 @@ func runDeploy(t *testing.T, o deployOpts) deployResult {
 		"STUB_CAN_I_CREATE="+o.canICreate,
 		fmt.Sprintf("STUB_GET_YAML_RC=%d", o.getYAMLRC),
 		"STUB_HAVE_DEFAULT_CLASS="+o.haveDefaultClass,
+		"STUB_NODE_DS="+o.nodeDS,
+		fmt.Sprintf("STUB_ROLLOUT_RC=%d", o.rolloutRC),
+		fmt.Sprintf("STUB_NODE_APPLY_RC=%d", o.nodeApplyRC),
+		"NODE_ROLLOUT_TIMEOUT=",
 		"PROJECT_ID=",
 		"GCP_SERVICE_ACCOUNT=",
 		"VOLUMEPOOL_LOCATION=",
@@ -406,10 +441,31 @@ func runDeploy(t *testing.T, o deployOpts) deployResult {
 	if (r.rc == 0) != strings.Contains(r.stdout, completeBanner) {
 		t.Errorf("completion banner presence = %t for exit %d; stdout:\n%s", strings.Contains(r.stdout, completeBanner), r.rc, r.stdout)
 	}
-	if got := strings.Contains(r.calls, "kubectl apply -k "); got == o.exitsBeforeOverlay {
+	if got := r.callIndex(fullOverlayApply) >= 0; got == o.exitsBeforeOverlay {
 		t.Errorf("overlay applied = %t, want %t; calls:\n%s", got, !o.exitsBeforeOverlay, r.calls)
 	}
 	return r
+}
+
+// fullOverlayApply matches the call that applies the whole overlay, as opposed
+// to the node-first call that applies only the node DaemonSet. The overlay
+// path can contain spaces, so both match on the directory's last elements.
+var fullOverlayApply = regexp.MustCompile(`^kubectl apply -k .*/overlays/substrate$`)
+
+// nodeFirstApply matches the call that applies only the node DaemonSet.
+var nodeFirstApply = regexp.MustCompile(`^kubectl apply -k .*/overlays/substrate --selector=role=node-plugin$`)
+
+// nodeRolloutStatus matches the call that waits for the node DaemonSet rollout.
+var nodeRolloutStatus = regexp.MustCompile(`^kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node --timeout=`)
+
+// callIndex returns the index of the first kubectl call matching re, or -1.
+func (r deployResult) callIndex(re *regexp.Regexp) int {
+	for i, line := range strings.Split(strings.TrimSpace(r.calls), "\n") {
+		if re.MatchString(line) {
+			return i
+		}
+	}
+	return -1
 }
 
 // wantExit fails the test now if deploy.sh didn't exit with want.
@@ -1203,6 +1259,126 @@ func TestDeployScriptImmutableTemplate(t *testing.T) {
 			if got.String() != want.String() {
 				t.Errorf("got:\n%s\nwant:\n%s", got.String(), want.String())
 			}
+		})
+	}
+}
+
+// TestDeployScriptNodeFirstRollout checks that on a cluster that already runs
+// the node DaemonSet, deploy.sh rolls it out to every node before it applies
+// the whole overlay (which updates the controller with
+// --feature-volume-pool-warm=true), that it skips this on a new cluster, and
+// that it leaves the controller unchanged when it can't check for the
+// DaemonSet or the rollout doesn't finish.
+func TestDeployScriptNodeFirstRollout(t *testing.T) {
+	t.Parallel()
+	const rolloutCall = "kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node --timeout="
+	type testCase struct {
+		name string
+		opts deployOpts
+		// wantNodeFirst is whether deploy.sh applies the node DaemonSet and
+		// waits for its rollout before the whole overlay.
+		wantNodeFirst bool
+		wantTimeout   string
+		wantExit      int
+		wantOut       []string
+		notWantOut    []string
+		// wantNoCalls is set when deploy.sh must exit before any kubectl call.
+		wantNoCalls bool
+	}
+	tests := []testCase{
+		{
+			name:       "new cluster applies the whole overlay without waiting for nodes",
+			opts:       deployOpts{state: "missing"},
+			wantOut:    []string{"Applying Substrate Filestore CSI Driver Overlay via Kustomize"},
+			notWantOut: []string{"Updating the node DaemonSet"},
+		},
+		{
+			name:          "existing cluster rolls out the node DaemonSet before the controller",
+			opts:          deployOpts{state: "missing", nodeDS: "present"},
+			wantNodeFirst: true,
+			wantTimeout:   "30m",
+			wantOut:       []string{"Updating the node DaemonSet on every node before the controller", "Waiting up to 30m", "successfully rolled out"},
+		},
+		{
+			name:          "NODE_ROLLOUT_TIMEOUT sets the rollout timeout",
+			opts:          deployOpts{state: "missing", nodeDS: "present", env: []string{"NODE_ROLLOUT_TIMEOUT=45m"}},
+			wantNodeFirst: true,
+			wantTimeout:   "45m",
+			wantOut:       []string{"Waiting up to 45m"},
+		},
+		{
+			name:          "unfinished node rollout leaves the controller unchanged",
+			opts:          deployOpts{state: "missing", nodeDS: "present", rolloutRC: 1, exitsBeforeOverlay: true},
+			wantNodeFirst: true,
+			wantTimeout:   "30m",
+			wantExit:      1,
+			wantOut:       []string{"The node DaemonSet rollout didn't finish, so the controller was left unchanged", "timed out waiting for the condition"},
+		},
+		{
+			name:       "failed DaemonSet check applies nothing",
+			opts:       deployOpts{state: "missing", nodeDS: "error", exitsBeforeOverlay: true},
+			wantExit:   1,
+			wantOut:    []string{"Couldn't check for DaemonSet gcp-filestore-csi-driver/gcp-filestore-csi-node, so the overlay was not applied"},
+			notWantOut: []string{"Updating the node DaemonSet"},
+		},
+		{
+			name:       "failed node-first apply leaves the controller unchanged",
+			opts:       deployOpts{state: "missing", nodeDS: "present", nodeApplyRC: 1, exitsBeforeOverlay: true},
+			wantExit:   1,
+			wantOut:    []string{"Updating the node DaemonSet", "the server is currently unable to handle the request", "Couldn't apply the node DaemonSet, so the controller was left unchanged"},
+			notWantOut: []string{"Waiting up to", "Applying Substrate CSIDriverConfig CRD"},
+		},
+		{
+			name:          "compound NODE_ROLLOUT_TIMEOUT is accepted",
+			opts:          deployOpts{state: "missing", nodeDS: "present", env: []string{"NODE_ROLLOUT_TIMEOUT=1h30m"}},
+			wantNodeFirst: true,
+			wantTimeout:   "1h30m",
+		},
+		{
+			name:          "NODE_ROLLOUT_TIMEOUT with a zero part is accepted",
+			opts:          deployOpts{state: "missing", nodeDS: "present", env: []string{"NODE_ROLLOUT_TIMEOUT=1h0m30s"}},
+			wantNodeFirst: true,
+			wantTimeout:   "1h0m30s",
+		},
+	}
+	// Invalid NODE_ROLLOUT_TIMEOUT values are rejected before any kubectl call.
+	for _, value := range []string{"30", "0m", "0h0m", "-5m", "+5m", "1.5m", "30d", "10ms", "1ns", "30m1h", "123456h", "3000000h", " 30m"} {
+		tests = append(tests, testCase{
+			name:        fmt.Sprintf("NODE_ROLLOUT_TIMEOUT=%q is rejected before any change", value),
+			opts:        deployOpts{nodeDS: "present", env: []string{"NODE_ROLLOUT_TIMEOUT=" + value}, exitsBeforeOverlay: true},
+			wantExit:    1,
+			wantOut:     []string{"NODE_ROLLOUT_TIMEOUT must be a non-zero duration in hours, minutes and seconds", "not '" + value + "'"},
+			notWantOut:  []string{"Updating the node DaemonSet", "Configuring Service Account"},
+			wantNoCalls: true,
+		})
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := runDeploy(t, tc.opts)
+			r.wantExit(t, tc.wantExit)
+			r.wantOutput(t, tc.wantOut, tc.notWantOut)
+			nodeApply, rollout, fullApply := r.callIndex(nodeFirstApply), r.callIndex(nodeRolloutStatus), r.callIndex(fullOverlayApply)
+			if tc.wantNoCalls && r.calls != "" {
+				t.Errorf("deploy.sh ran kubectl before rejecting NODE_ROLLOUT_TIMEOUT; calls:\n%s", r.calls)
+			}
+			if tc.opts.nodeApplyRC != 0 && nodeApply < 0 {
+				t.Errorf("node-first apply not attempted; calls:\n%s", r.calls)
+			}
+			if !tc.wantNodeFirst {
+				// A failed node-first apply is attempted but must stop the run.
+				if rollout >= 0 || (nodeApply >= 0 && tc.opts.nodeApplyRC == 0) {
+					t.Errorf("node-first calls made (apply at %d, rollout at %d), want none; calls:\n%s", nodeApply, rollout, r.calls)
+				}
+				return
+			}
+			if nodeApply < 0 || rollout < nodeApply {
+				t.Fatalf("want node DaemonSet apply then rollout status (apply at %d, rollout at %d); calls:\n%s", nodeApply, rollout, r.calls)
+			}
+			if fullApply >= 0 && fullApply < rollout {
+				t.Errorf("whole overlay applied at call %d, before the node rollout at %d; calls:\n%s", fullApply, rollout, r.calls)
+			}
+			r.wantCall(t, rolloutCall+tc.wantTimeout+"\n", true)
 		})
 	}
 }

@@ -6,7 +6,14 @@
 #
 # Usage (Manual):
 #   1. Render serviceaccount_patch.yaml from serviceaccount_patch.yaml.tmpl.
-#   2. Apply Kustomize:
+#   2. Apply Kustomize. On a cluster that already runs the node DaemonSet, update it on
+#      every node first, because controller_patch.yaml sets --feature-volume-pool-warm=true
+#      (see README.md "Upgrade order and rolling back"), and apply the whole overlay only
+#      if that succeeds:
+#        kubectl apply -k deploy/kubernetes/overlays/substrate/ --selector=role=node-plugin &&
+#          kubectl -n gcp-filestore-csi-driver rollout status daemonset/gcp-filestore-csi-node --timeout=30m &&
+#          kubectl apply -k deploy/kubernetes/overlays/substrate/
+#      On a new cluster, apply the whole overlay directly:
 #        kubectl apply -k deploy/kubernetes/overlays/substrate/
 #   3. Register the driver with Substrate (depends on Substrate version):
 #      - Substrate v1.1+:
