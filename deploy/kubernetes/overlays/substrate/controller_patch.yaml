@@ -48,6 +48,9 @@
 #      kubectl apply -k, follow README.md "Upgrade order and rolling back".
 #    - The volumepool overlay leaves this flag off: Kubernetes never publishes volumes
 #      (attachRequired: false), so nothing would make WARM or COLD volumes HOT.
+#    - Removing this line turns the flag off in place, and publishing a WARM or COLD
+#      volume then fails with FAILED_PRECONDITION. Before removing it, follow README.md
+#      "Turning --feature-volume-pool-warm off" to wake or delete those volumes.
 
 apiVersion: apps/v1
 kind: Deployment
