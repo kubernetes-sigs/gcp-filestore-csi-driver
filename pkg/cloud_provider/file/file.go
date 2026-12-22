@@ -338,6 +338,10 @@ type gcfsServiceManager struct {
 	// are polled, and bounds each individual HTTP request in an unfreeze. Zero
 	// values mean the defaults; see resolveVolumePoolPollOpts.
 	volumePoolPoll volumePoolPollOpts
+
+	// opPoll optionally overrides the interval and timeout used by waitForOp.
+	// Non-positive values default to {Interval: 5 * time.Second, Timeout: 5 * time.Minute}.
+	opPoll PollOpts
 }
 
 const (
@@ -527,7 +531,11 @@ func (manager *gcfsServiceManager) GetInstance(ctx context.Context, obj *Service
 
 	if instance != nil {
 		klog.V(4).Infof("GetInstance call fetched instance %+v", instance)
-		return cloudInstanceToServiceInstance(instance)
+		serviceInstance, err := cloudInstanceToServiceInstance(instance)
+		if err != nil {
+			return nil, common.NewTemporaryError(codes.Unavailable, err)
+		}
+		return serviceInstance, nil
 	}
 	return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to get instance %v", instanceUri))
 }
@@ -651,10 +659,13 @@ func (manager *gcfsServiceManager) ListInstances(ctx context.Context, obj *Servi
 		if err != nil {
 			return nil, err
 		}
+		if instances == nil {
+			return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to list instances in project %s: empty response", obj.Project))
+		}
 
 		for _, activeInstance := range instances.Instances {
 			if activeInstance == nil || len(activeInstance.FileShares) == 0 {
-				// skip multi-share instances
+				// skip nil and multi-share instances
 				continue
 			}
 			serviceInstance, err := cloudInstanceToServiceInstance(activeInstance)
@@ -732,9 +743,8 @@ func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *Serv
 
 	after, err := manager.instancesService.Get(instanceuri).Context(ctx).Do()
 	if err != nil {
-		klog.Errorf("Failed to get instance %v", instanceuri)
-		// Match both legacy discovery errors (reason "notFound") and AIP-193 HTTP 404 responses.
-		if IsNotFoundErr(err) || IsHTTPNotFoundErr(err) {
+		klog.Errorf("Failed to get instance %v after resize: %v", instanceuri, err)
+		if IsNotFoundErr(err) || isContextError(err) != nil {
 			return nil, fmt.Errorf("failed to get instance %s after resize: %w", instanceuri, err)
 		}
 		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to get instance %s after resize: %w", instanceuri, err))
@@ -742,11 +752,16 @@ func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *Serv
 	if after == nil {
 		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to get instance %s after resize", instanceuri))
 	}
-	if len(current.FileShares[0].NfsExportOptions) > 0 &&
-		(len(after.FileShares) != 1 || after.FileShares[0] == nil || len(after.FileShares[0].NfsExportOptions) == 0) {
-		klog.Errorf("Instance %s lost NFS export options after resize (had %d rule(s) before resize, got %d share(s) after resize)",
-			instanceuri, len(current.FileShares[0].NfsExportOptions), len(after.FileShares))
-		return nil, status.Errorf(codes.Internal, "instance %s lost NFS export options after resize", instanceuri)
+	if len(after.FileShares) != 1 || after.FileShares[0] == nil {
+		return nil, fmt.Errorf("instance %s does not have exactly one valid file share after resize (got %d)", instanceuri, len(after.FileShares))
+	}
+	// Log rather than fail the already-committed resize if export options became
+	// empty, to avoid false failures or SLO burn on concurrent intentional admin
+	// clears or server normalization. Only check len > 0 to avoid false positives
+	// on concurrent non-empty updates.
+	if len(current.FileShares[0].NfsExportOptions) > 0 && len(after.FileShares[0].NfsExportOptions) == 0 {
+		klog.Errorf("Instance %s has no NFS export options after resize (had %d rule(s) before resize)",
+			instanceuri, len(current.FileShares[0].NfsExportOptions))
 	}
 	instance, err := cloudInstanceToServiceInstance(after)
 	if err != nil {
@@ -869,7 +884,14 @@ func (manager *gcfsServiceManager) DeleteBackup(ctx context.Context, backupId st
 }
 
 func (manager *gcfsServiceManager) waitForOp(ctx context.Context, op *filev1beta1.Operation) error {
-	return pollOperation(ctx, manager.operationsService, op.Name, PollOpts{Interval: 5 * time.Second, Timeout: 5 * time.Minute}, isOpDone)
+	opts := manager.opPoll
+	if opts.Interval <= 0 {
+		opts.Interval = 5 * time.Second
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = 5 * time.Minute
+	}
+	return pollOperation(ctx, manager.operationsService, op.Name, opts, isOpDone)
 }
 
 func pollOperation(ctx context.Context, opSvc *filev1beta1.ProjectsLocationsOperationsService, opName string, opts PollOpts, isDone func(*filev1beta1.Operation) (bool, error)) error {
