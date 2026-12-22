@@ -811,11 +811,11 @@ func TestDeployScriptStorageClassWarnOnly(t *testing.T) {
 			r.wantCall(t, applyCall, false)
 			r.wantCall(t, "kubectl replace", false)
 			r.wantOutput(t,
-				[]string{diffWarning, "Current:", "Template:", "--storageclass-name", "when they're next staged on a node"},
+				[]string{diffWarning, "Current:", "Template:", "--storageclass-name", "when they're next staged on a node", "dedicated single-actor workspaces", "storageclass-shared.yaml.tmpl"},
 				append([]string{applyErrMsg, replacingMsg, "kubectl replace"}, tc.notWantOut...))
-			// The warning, the differing values and what replacing drops go to
-			// stderr, not stdout.
-			for _, s := range []string{diffWarning, "parameters.mount-options=", "storageclass.kubernetes.io/is-default-class", "new PVCs"} {
+			// The warning, the differing values, the single-actor caution and
+			// what replacing drops go to stderr, not stdout.
+			for _, s := range []string{diffWarning, "parameters.mount-options=", "dedicated single-actor workspaces", "storageclass.kubernetes.io/is-default-class", "new PVCs"} {
 				if !strings.Contains(r.stderr, s) {
 					t.Errorf("stderr missing %q;\n%s", s, r.stderr)
 				}

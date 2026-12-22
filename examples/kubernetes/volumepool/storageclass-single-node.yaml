@@ -1,0 +1,23 @@
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: volume-pool-single-node-sc
+provisioner: filestore.csi.storage.gke.io
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  volume-pool: "projects/demo-project/locations/us-central1/volumePools/demo-pool-1"
+# Mount options for a ReadWriteOncePod PVC (pvc-single-node.yaml) that one Pod
+# uses at a time. See "StorageClass & NFS Mount Options" in
+# deploy/kubernetes/overlays/substrate/README.md.
+mountOptions:
+  - vers=3
+  - proto=tcp
+  - mountproto=tcp
+  - port=2049
+  - mountport=2050
+  - nolock
+  - nconnect=8
+  - rsize=524288
+  - wsize=524288
+  - actimeo=60
