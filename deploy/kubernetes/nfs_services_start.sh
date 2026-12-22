@@ -2,7 +2,22 @@
 
 set -o errexit
 HOST_RPCBIND=no
-trap 'service nfs-common stop 2>/dev/null || true; [ "$HOST_RPCBIND" = yes ] || service rpcbind stop 2>/dev/null || true; exit 0' TERM INT
+# Stop rpcbind by process name, not with `service rpcbind stop`: the init script
+# matches /usr/sbin/rpcbind through /proc/<pid>/exe, which root cannot read for
+# the _rpc-owned rpcbind without CAP_SYS_PTRACE (not in the default container
+# capabilities). It then stops nothing, rpcbind never gets SIGTERM, and its -w
+# warm-start state is never written. --retry waits for each daemon to exit:
+# statd first, so its unregister reaches rpcbind before rpcbind dumps its
+# state (or before PID 1 exits in host-rpcbind mode), then rpcbind, so the
+# state files are complete before this script (PID 1) exits.
+stop_services() {
+  start-stop-daemon --stop --quiet --oknodo --retry=TERM/5/KILL/1 --name rpc.statd 2>/dev/null || true
+  service nfs-common stop 2>/dev/null || true
+  if [ "$HOST_RPCBIND" != yes ]; then
+    start-stop-daemon --stop --quiet --oknodo --retry=TERM/10/KILL/2 --name rpcbind 2>/dev/null || true
+  fi
+}
+trap 'stop_services; exit 0' TERM INT
 
 # 1. Ensure required runtime directories exist
 mkdir -p /run/sendsigs.omit.d
@@ -67,6 +82,10 @@ until rpcinfo -T udp 127.0.0.1 100024 >/dev/null 2>&1; do
     echo "Current RPC services registered with portmapper:" >&2
     rpcinfo -p 127.0.0.1 >&2 || true
     service nfs-common status >&2 || true
+    # Stop cleanly so rpcbind rewrites its warm-start state (it consumed the
+    # files at start); otherwise PID 1 exiting SIGKILLs it and the kernel
+    # lockd registration is lost.
+    stop_services
     exit 1
   fi
   echo "Waiting for statd registration (attempt $COUNT/$MAX_RETRIES)..."
