@@ -533,9 +533,18 @@ func (manager *gcfsServiceManager) GetInstance(ctx context.Context, obj *Service
 }
 
 func cloudInstanceToServiceInstance(instance *filev1beta1.Instance) (*ServiceInstance, error) {
+	if instance == nil {
+		return nil, fmt.Errorf("instance is nil")
+	}
 	project, location, name, err := GetInstanceNameFromURI(instance.Name)
 	if err != nil {
 		return nil, err
+	}
+	if len(instance.Networks) == 0 || instance.Networks[0] == nil {
+		return nil, fmt.Errorf("instance %q has no network configuration", instance.Name)
+	}
+	if len(instance.FileShares) == 0 || instance.FileShares[0] == nil {
+		return nil, fmt.Errorf("instance %q has no file shares", instance.Name)
 	}
 	ip := ""
 	if len(instance.Networks[0].IpAddresses) > 0 {
@@ -644,7 +653,7 @@ func (manager *gcfsServiceManager) ListInstances(ctx context.Context, obj *Servi
 		}
 
 		for _, activeInstance := range instances.Instances {
-			if len(activeInstance.FileShares) == 0 {
+			if activeInstance == nil || len(activeInstance.FileShares) == 0 {
 				// skip multi-share instances
 				continue
 			}
@@ -721,9 +730,27 @@ func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *Serv
 		return nil, fmt.Errorf("WaitFor patch op %s failed: %w", op.Name, err)
 	}
 
-	instance, err := manager.GetInstance(ctx, obj)
+	after, err := manager.instancesService.Get(instanceuri).Context(ctx).Do()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get instance after creation: %w", err)
+		klog.Errorf("Failed to get instance %v", instanceuri)
+		// Match both legacy discovery errors (reason "notFound") and AIP-193 HTTP 404 responses.
+		if IsNotFoundErr(err) || IsHTTPNotFoundErr(err) {
+			return nil, fmt.Errorf("failed to get instance %s after resize: %w", instanceuri, err)
+		}
+		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to get instance %s after resize: %w", instanceuri, err))
+	}
+	if after == nil {
+		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to get instance %s after resize", instanceuri))
+	}
+	if len(current.FileShares[0].NfsExportOptions) > 0 &&
+		(len(after.FileShares) != 1 || after.FileShares[0] == nil || len(after.FileShares[0].NfsExportOptions) == 0) {
+		klog.Errorf("Instance %s lost NFS export options after resize (had %d rule(s) before resize, got %d share(s) after resize)",
+			instanceuri, len(current.FileShares[0].NfsExportOptions), len(after.FileShares))
+		return nil, status.Errorf(codes.Internal, "instance %s lost NFS export options after resize", instanceuri)
+	}
+	instance, err := cloudInstanceToServiceInstance(after)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert instance %s after resize: %w", instanceuri, err)
 	}
 	klog.V(4).Infof("After resize got instance %#v", instance)
 	return instance, nil

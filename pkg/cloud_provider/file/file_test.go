@@ -4554,3 +4554,485 @@ func TestVolumePoolResponseBodyLimit(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudInstanceToServiceInstance_Validation(t *testing.T) {
+	t.Parallel()
+
+	const validURI = "projects/proj/locations/loc/instances/inst1"
+
+	cases := []struct {
+		name        string
+		instance    *filev1beta1.Instance
+		wantErrText string
+		want        *ServiceInstance
+	}{
+		{
+			name:        "nil instance",
+			instance:    nil,
+			wantErrText: "instance is nil",
+		},
+		{
+			name: "invalid URI",
+			instance: &filev1beta1.Instance{
+				Name:       "invalid-uri",
+				Networks:   []*filev1beta1.NetworkConfig{{Network: "net1"}},
+				FileShares: []*filev1beta1.FileShareConfig{{Name: "vol1", CapacityGb: 1024}},
+			},
+			wantErrText: "failed to parse uri",
+		},
+		{
+			name: "empty Networks",
+			instance: &filev1beta1.Instance{
+				Name:       validURI,
+				FileShares: []*filev1beta1.FileShareConfig{{Name: "vol1", CapacityGb: 1024}},
+			},
+			wantErrText: "has no network configuration",
+		},
+		{
+			name: "nil Networks[0]",
+			instance: &filev1beta1.Instance{
+				Name:       validURI,
+				Networks:   []*filev1beta1.NetworkConfig{nil},
+				FileShares: []*filev1beta1.FileShareConfig{{Name: "vol1", CapacityGb: 1024}},
+			},
+			wantErrText: "has no network configuration",
+		},
+		{
+			name: "empty FileShares",
+			instance: &filev1beta1.Instance{
+				Name:     validURI,
+				Networks: []*filev1beta1.NetworkConfig{{Network: "net1"}},
+			},
+			wantErrText: "has no file shares",
+		},
+		{
+			name: "nil FileShares[0]",
+			instance: &filev1beta1.Instance{
+				Name:       validURI,
+				Networks:   []*filev1beta1.NetworkConfig{{Network: "net1"}},
+				FileShares: []*filev1beta1.FileShareConfig{nil},
+			},
+			wantErrText: "has no file shares",
+		},
+		{
+			name: "valid instance",
+			instance: &filev1beta1.Instance{
+				Name:       validURI,
+				Tier:       "STANDARD",
+				KmsKeyName: "projects/proj/locations/loc/keyRings/kr/cryptoKeys/ck",
+				Labels:     map[string]string{"env": "test"},
+				State:      "READY",
+				Protocol:   "NFS_V3",
+				Networks: []*filev1beta1.NetworkConfig{
+					{
+						Network:         "net1",
+						IpAddresses:     []string{"10.0.0.2"},
+						ReservedIpRange: "10.0.0.0/29",
+						ConnectMode:     "DIRECT_PEERING",
+						PscConfig:       &filev1beta1.PscConfig{EndpointProject: "endpoint-proj"},
+					},
+				},
+				FileShares: []*filev1beta1.FileShareConfig{
+					{
+						Name:         "vol1",
+						CapacityGb:   1024,
+						SourceBackup: "projects/proj/locations/loc/backups/bk1",
+					},
+				},
+				PerformanceConfig: &filev1beta1.PerformanceConfig{
+					FixedIops: &filev1beta1.FixedIOPS{MaxIops: 4000},
+				},
+			},
+			want: &ServiceInstance{
+				Project:  "proj",
+				Location: "loc",
+				Name:     "inst1",
+				Tier:     "STANDARD",
+				Volume: Volume{
+					Name:      "vol1",
+					SizeBytes: 1024 * util.Gb,
+				},
+				Network: Network{
+					Name:               "net1",
+					Ip:                 "10.0.0.2",
+					ReservedIpRange:    "10.0.0.0/29",
+					ConnectMode:        "DIRECT_PEERING",
+					PscEndpointProject: "endpoint-proj",
+				},
+				KmsKeyName:        "projects/proj/locations/loc/keyRings/kr/cryptoKeys/ck",
+				Labels:            map[string]string{"env": "test"},
+				State:             "READY",
+				BackupSource:      "projects/proj/locations/loc/backups/bk1",
+				Protocol:          "NFS_V3",
+				PerformanceConfig: &PerformanceConfig{FixedIOPS: 4000},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := cloudInstanceToServiceInstance(tc.instance)
+			if tc.wantErrText != "" {
+				if err == nil {
+					t.Fatalf("cloudInstanceToServiceInstance() = %+v, nil; want error containing %q", got, tc.wantErrText)
+				}
+				if !strings.Contains(err.Error(), tc.wantErrText) {
+					t.Fatalf("cloudInstanceToServiceInstance() error = %q, want substring %q", err.Error(), tc.wantErrText)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("cloudInstanceToServiceInstance() unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("cloudInstanceToServiceInstance() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestListInstances_SkipsNilAndEmptyFileShares(t *testing.T) {
+	t.Parallel()
+
+	t.Run("skips nil and multi-share entries", func(t *testing.T) {
+		t.Parallel()
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/v1beta1/projects/proj/locations/-/instances" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{
+				"instances": [
+					null,
+					{
+						"name": "projects/proj/locations/loc/instances/multishare-inst",
+						"tier": "ENTERPRISE",
+						"networks": [{"network": "net1"}]
+					},
+					{
+						"name": "projects/proj/locations/loc/instances/single-inst",
+						"tier": "STANDARD",
+						"fileShares": [{"name": "vol1", "capacityGb": "1024"}],
+						"networks": [{"network": "net1", "ipAddresses": ["10.0.0.2"]}]
+					}
+				]
+			}`)
+		}))
+		defer ts.Close()
+
+		ctx := context.Background()
+		svc, err := filev1beta1.NewService(ctx, option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(ts.Client()))
+		if err != nil {
+			t.Fatalf("failed to create file service: %v", err)
+		}
+		mgr := &gcfsServiceManager{
+			instancesService: filev1beta1.NewProjectsLocationsInstancesService(svc),
+		}
+
+		got, err := mgr.ListInstances(ctx, &ServiceInstance{Project: "proj"})
+		if err != nil {
+			t.Fatalf("ListInstances() unexpected error: %v", err)
+		}
+		want := []*ServiceInstance{
+			{
+				Project:  "proj",
+				Location: "loc",
+				Name:     "single-inst",
+				Tier:     "STANDARD",
+				Volume:   Volume{Name: "vol1", SizeBytes: 1024 * util.Gb},
+				Network:  Network{Name: "net1", Ip: "10.0.0.2"},
+			},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("ListInstances() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("returns error on instance missing networks", func(t *testing.T) {
+		t.Parallel()
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/v1beta1/projects/proj/locations/-/instances" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{
+				"instances": [
+					{
+						"name": "projects/proj/locations/loc/instances/broken-inst",
+						"tier": "STANDARD",
+						"fileShares": [{"name": "vol1", "capacityGb": "1024"}]
+					}
+				]
+			}`)
+		}))
+		defer ts.Close()
+
+		ctx := context.Background()
+		svc, err := filev1beta1.NewService(ctx, option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(ts.Client()))
+		if err != nil {
+			t.Fatalf("failed to create file service: %v", err)
+		}
+		mgr := &gcfsServiceManager{
+			instancesService: filev1beta1.NewProjectsLocationsInstancesService(svc),
+		}
+
+		if _, err := mgr.ListInstances(ctx, &ServiceInstance{Project: "proj"}); err == nil || !strings.Contains(err.Error(), "has no network configuration") {
+			t.Fatalf("ListInstances() error = %v, want error containing %q", err, "has no network configuration")
+		}
+	})
+}
+
+func TestResizeInstancePostResizeVerification(t *testing.T) {
+	t.Parallel()
+
+	const (
+		instancePath  = "/v1beta1/projects/proj/locations/loc/instances/inst1"
+		operationPath = "/v1beta1/projects/proj/locations/loc/operations/op1"
+	)
+
+	preRules := []*filev1beta1.NfsExportOptions{
+		{
+			AccessMode: "READ_WRITE",
+			IpRanges:   []string{"10.10.0.4/32"},
+			SquashMode: "ROOT_SQUASH",
+			AnonUid:    1000,
+			AnonGid:    2000,
+			Network:    "projects/proj/global/networks/custom-vpc",
+		},
+	}
+	modifiedRules := []*filev1beta1.NfsExportOptions{
+		{
+			AccessMode: "READ_ONLY",
+			IpRanges:   []string{"10.20.0.0/24"},
+			SquashMode: "NO_ROOT_SQUASH",
+			Network:    "projects/proj/global/networks/custom-vpc",
+		},
+	}
+
+	makeInstance := func(capGb int64, opts []*filev1beta1.NfsExportOptions) *filev1beta1.Instance {
+		return &filev1beta1.Instance{
+			Name: "projects/proj/locations/loc/instances/inst1",
+			Tier: "STANDARD",
+			FileShares: []*filev1beta1.FileShareConfig{
+				{
+					Name:             "vol1",
+					CapacityGb:       capGb,
+					NfsExportOptions: opts,
+				},
+			},
+			Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+		}
+	}
+
+	tests := []struct {
+		name               string
+		preInstance        *filev1beta1.Instance
+		postHTTPStatus     int
+		postRawBody        string
+		postInstance       *filev1beta1.Instance
+		wantErrCode        codes.Code
+		wantErrSubstring   string
+		wantIsNotFound     bool
+		wantIsHTTPNotFound bool
+	}{
+		{
+			name:             "cleared export options after resize returns Internal",
+			preInstance:      makeInstance(1024, preRules),
+			postHTTPStatus:   http.StatusOK,
+			postInstance:     makeInstance(2048, nil),
+			wantErrCode:      codes.Internal,
+			wantErrSubstring: "lost NFS export options after resize",
+		},
+		{
+			name:           "empty fileShares after resize returns Internal when pre-resize had export options",
+			preInstance:    makeInstance(1024, preRules),
+			postHTTPStatus: http.StatusOK,
+			postInstance: &filev1beta1.Instance{
+				Name:     "projects/proj/locations/loc/instances/inst1",
+				Tier:     "STANDARD",
+				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+			},
+			wantErrCode:      codes.Internal,
+			wantErrSubstring: "lost NFS export options after resize",
+		},
+		{
+			name:             "nil fileShares entry after resize returns Internal when pre-resize had export options",
+			preInstance:      makeInstance(1024, preRules),
+			postHTTPStatus:   http.StatusOK,
+			postRawBody:      `{"name":"projects/proj/locations/loc/instances/inst1","tier":"STANDARD","fileShares":[null],"networks":[{"network":"custom-vpc"}]}`,
+			wantErrCode:      codes.Internal,
+			wantErrSubstring: "lost NFS export options after resize",
+		},
+		{
+			name:           "different non-empty export options after resize succeeds",
+			preInstance:    makeInstance(1024, preRules),
+			postHTTPStatus: http.StatusOK,
+			postInstance:   makeInstance(2048, modifiedRules),
+		},
+		{
+			name:           "no export options before and after resize succeeds",
+			preInstance:    makeInstance(1024, nil),
+			postHTTPStatus: http.StatusOK,
+			postInstance:   makeInstance(2048, nil),
+		},
+		{
+			name:               "post-resize GET HTTP 404 with notFound reason returns NotFound",
+			preInstance:        makeInstance(1024, preRules),
+			postHTTPStatus:     http.StatusNotFound,
+			postRawBody:        `{"error":{"code":404,"message":"not found","errors":[{"reason":"notFound","message":"not found"}]}}`,
+			wantErrCode:        codes.NotFound,
+			wantErrSubstring:   "after resize",
+			wantIsNotFound:     true,
+			wantIsHTTPNotFound: true,
+		},
+		{
+			name:               "post-resize GET AIP-193 HTTP 404 returns NotFound",
+			preInstance:        makeInstance(1024, preRules),
+			postHTTPStatus:     http.StatusNotFound,
+			postRawBody:        `{"error":{"code":404,"message":"Resource not found.","status":"NOT_FOUND"}}`,
+			wantErrCode:        codes.NotFound,
+			wantErrSubstring:   "after resize",
+			wantIsHTTPNotFound: true,
+		},
+		{
+			name:             "post-resize GET HTTP 500 returns Unavailable",
+			preInstance:      makeInstance(1024, preRules),
+			postHTTPStatus:   http.StatusInternalServerError,
+			postRawBody:      `{"error":{"code":500,"message":"internal error"}}`,
+			wantErrCode:      codes.Unavailable,
+			wantErrSubstring: "after resize",
+		},
+		{
+			name:             "post-resize GET null JSON body returns Unavailable",
+			preInstance:      makeInstance(1024, preRules),
+			postHTTPStatus:   http.StatusOK,
+			postRawBody:      `null`,
+			wantErrCode:      codes.Unavailable,
+			wantErrSubstring: "after resize",
+		},
+		{
+			name:           "post-resize GET instance missing networks returns error without panic",
+			preInstance:    makeInstance(1024, nil),
+			postHTTPStatus: http.StatusOK,
+			postInstance: &filev1beta1.Instance{
+				Name:       "projects/proj/locations/loc/instances/inst1",
+				Tier:       "STANDARD",
+				FileShares: []*filev1beta1.FileShareConfig{{Name: "vol1", CapacityGb: 2048}},
+			},
+			wantErrCode:      codes.Internal,
+			wantErrSubstring: "has no network configuration",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mu sync.Mutex
+			var getCount, patchCount, opGetCount int
+
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == operationPath:
+					mu.Lock()
+					opGetCount++
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, `{"name":"projects/proj/locations/loc/operations/op1","done":true}`)
+					return
+				case r.Method == http.MethodPatch && r.URL.Path == instancePath:
+					mu.Lock()
+					patchCount++
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, `{"name":"projects/proj/locations/loc/operations/op1","done":false}`)
+					return
+				case r.Method == http.MethodGet && r.URL.Path == instancePath:
+					mu.Lock()
+					getCount++
+					callNum := getCount
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					if callNum == 1 {
+						_ = json.NewEncoder(w).Encode(tc.preInstance)
+						return
+					}
+					if tc.postHTTPStatus != http.StatusOK {
+						w.WriteHeader(tc.postHTTPStatus)
+					}
+					if tc.postRawBody != "" {
+						fmt.Fprint(w, tc.postRawBody)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(tc.postInstance)
+					return
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+
+			ctx := context.Background()
+			svc, err := filev1beta1.NewService(ctx, option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(ts.Client()))
+			if err != nil {
+				t.Fatalf("failed to create file service: %v", err)
+			}
+			mgr := &gcfsServiceManager{
+				instancesService:  filev1beta1.NewProjectsLocationsInstancesService(svc),
+				operationsService: filev1beta1.NewProjectsLocationsOperationsService(svc),
+			}
+
+			si := &ServiceInstance{
+				Project:  "proj",
+				Location: "loc",
+				Name:     "inst1",
+				Tier:     "STANDARD",
+				Volume:   Volume{Name: "vol1", SizeBytes: 2048 * util.Gb},
+				Network:  Network{Name: "custom-vpc"},
+			}
+
+			got, err := mgr.ResizeInstance(ctx, si)
+			ts.Close()
+
+			mu.Lock()
+			gotGets, gotPatches, gotOpGets := getCount, patchCount, opGetCount
+			mu.Unlock()
+
+			if gotGets != 2 || gotPatches != 1 || gotOpGets != 1 {
+				t.Errorf("request counts = (GET=%d, PATCH=%d, OpGET=%d), want (2, 1, 1)", gotGets, gotPatches, gotOpGets)
+			}
+
+			if tc.wantErrCode != codes.OK {
+				if err == nil {
+					t.Fatalf("ResizeInstance() = %+v, nil; want error with code %v", got, tc.wantErrCode)
+				}
+				if got != nil {
+					t.Errorf("ResizeInstance() returned non-nil instance %+v on error", got)
+				}
+				if gotCode := status.Code(StatusError(err)); gotCode != tc.wantErrCode {
+					t.Fatalf("StatusError code = %v, want %v (err=%v)", gotCode, tc.wantErrCode, err)
+				}
+				if tc.wantErrSubstring != "" && !strings.Contains(err.Error(), tc.wantErrSubstring) {
+					t.Errorf("ResizeInstance() error = %q, want substring %q", err.Error(), tc.wantErrSubstring)
+				}
+				if tc.wantIsNotFound && !IsNotFoundErr(err) {
+					t.Errorf("IsNotFoundErr(%v) = false, want true", err)
+				}
+				if tc.wantIsHTTPNotFound && !IsHTTPNotFoundErr(err) {
+					t.Errorf("IsHTTPNotFoundErr(%v) = false, want true", err)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("ResizeInstance() unexpected error: %v", err)
+			}
+			if got == nil || got.Volume.SizeBytes != 2048*util.Gb {
+				t.Errorf("ResizeInstance() returned %+v, want SizeBytes %d", got, 2048*util.Gb)
+			}
+		})
+	}
+}
