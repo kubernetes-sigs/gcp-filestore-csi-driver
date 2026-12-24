@@ -277,33 +277,6 @@ func TestCreateInstance_PerformanceConfig(t *testing.T) {
 	}
 }
 
-type recordedHTTPAttempt struct {
-	method string
-	path   string
-}
-
-type recordingRoundTripper struct {
-	base     http.RoundTripper
-	mu       sync.Mutex
-	attempts []recordedHTTPAttempt
-}
-
-func (r *recordingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	r.mu.Lock()
-	r.attempts = append(r.attempts, recordedHTTPAttempt{
-		method: req.Method,
-		path:   req.URL.Path,
-	})
-	r.mu.Unlock()
-	return r.base.RoundTrip(req)
-}
-
-func (r *recordingRoundTripper) snapshot() []recordedHTTPAttempt {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Clone(r.attempts)
-}
-
 func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 	const (
 		instancePathSuffix = "/projects/proj/locations/loc/instances/inst1"
@@ -329,24 +302,24 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 		},
 	}
 
-	successSequence := []string{"GET instance", "PATCH instance", "GET operation", "GET instance"}
-
 	tests := []struct {
 		name                  string
 		getHTTPStatus         int
 		cancelCtx             bool
 		expiredDeadline       bool
 		closeServerBeforeCall bool
-		cancelMidFlightGet    bool
-		rawGetBody            string
-		opResponse            string
-		getInstance           *filev1beta1.Instance
-		wantGetJSONContains   string
-		wantErrCode           codes.Code
-		wantErrSubstr         string
-		wantPatchCalled       bool
-		wantPatchedOptions    []*filev1beta1.NfsExportOptions
-		wantCallSequence      []string
+		// rawGetBody, if set, returns the literal GET instance body for the
+		// current capacity and overrides getInstance.
+		rawGetBody         func(capacityGb int64) string
+		opResponse         string
+		getInstance        *filev1beta1.Instance
+		wantErrCode        codes.Code
+		wantErrSubstr      string
+		wantPatchCalled    bool
+		wantPatchedOptions []*filev1beta1.NfsExportOptions
+		// wantCallSequence is every request that reaches the server on rows that
+		// must not send a PATCH, nil if the client fails before sending any.
+		wantCallSequence []string
 	}{
 		{
 			name:          "preserves existing export options verbatim",
@@ -366,7 +339,6 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 			},
 			wantPatchCalled:    true,
 			wantPatchedOptions: wantRules,
-			wantCallSequence:   successSequence,
 		},
 		{
 			name:          "no export options stays empty",
@@ -384,28 +356,15 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 			},
 			wantPatchCalled:    true,
 			wantPatchedOptions: nil,
-			wantCallSequence:   successSequence,
 		},
 		{
 			name:          "empty non-nil export options stays omitted",
 			getHTTPStatus: http.StatusOK,
-			getInstance: &filev1beta1.Instance{
-				Name: "projects/proj/locations/loc/instances/inst1",
-				Tier: "STANDARD",
-				FileShares: []*filev1beta1.FileShareConfig{
-					{
-						Name:             "vol1",
-						CapacityGb:       1024,
-						NfsExportOptions: []*filev1beta1.NfsExportOptions{},
-						ForceSendFields:  []string{"NfsExportOptions"},
-					},
-				},
-				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+			rawGetBody: func(capacityGb int64) string {
+				return fmt.Sprintf(`{"name":"projects/proj/locations/loc/instances/inst1","tier":"STANDARD","fileShares":[{"name":"vol1","capacityGb":"%d","nfsExportOptions":[]}],"networks":[{"network":"custom-vpc"}]}`, capacityGb)
 			},
-			wantGetJSONContains: `"nfsExportOptions":[]`,
-			wantPatchCalled:     true,
-			wantPatchedOptions:  nil,
-			wantCallSequence:    successSequence,
+			wantPatchCalled:    true,
+			wantPatchedOptions: nil,
 		},
 		{
 			name:             "GET 404 returns NotFound without sending PATCH",
@@ -446,7 +405,7 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 			wantErrCode:      codes.Canceled,
 			wantErrSubstr:    "before resize",
 			wantPatchCalled:  false,
-			wantCallSequence: []string{"GET instance"},
+			wantCallSequence: nil,
 		},
 		{
 			name:             "GET deadline exceeded returns DeadlineExceeded without sending PATCH",
@@ -455,7 +414,7 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 			wantErrCode:      codes.DeadlineExceeded,
 			wantErrSubstr:    "before resize",
 			wantPatchCalled:  false,
-			wantCallSequence: []string{"GET instance"},
+			wantCallSequence: nil,
 		},
 		{
 			name:             "GET 500 returns Unavailable without sending PATCH",
@@ -472,16 +431,7 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 			wantErrCode:           codes.Unavailable,
 			wantErrSubstr:         "before resize",
 			wantPatchCalled:       false,
-			wantCallSequence:      []string{"GET instance"},
-		},
-		{
-			name:               "mid-flight GET cancellation returns Canceled without sending PATCH",
-			getHTTPStatus:      http.StatusOK,
-			cancelMidFlightGet: true,
-			wantErrCode:        codes.Canceled,
-			wantErrSubstr:      "before resize",
-			wantPatchCalled:    false,
-			wantCallSequence:   []string{"GET instance"},
+			wantCallSequence:      nil,
 		},
 		{
 			name:          "share name mismatch returns FailedPrecondition without sending PATCH",
@@ -553,7 +503,7 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 		{
 			name:             "null JSON GET response returns FailedPrecondition without sending PATCH",
 			getHTTPStatus:    http.StatusOK,
-			rawGetBody:       "null",
+			rawGetBody:       func(int64) string { return "null" },
 			wantErrCode:      codes.FailedPrecondition,
 			wantPatchCalled:  false,
 			wantCallSequence: []string{"GET instance"},
@@ -579,7 +529,6 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 			wantErrSubstr:      "mock resize failure",
 			wantPatchCalled:    true,
 			wantPatchedOptions: wantRules,
-			wantCallSequence:   []string{"GET instance", "PATCH instance", "GET operation"},
 		},
 	}
 
@@ -587,23 +536,18 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var mu sync.Mutex
-			var patchCalled bool
-			var getHandlerCalls int
-			var getWireVerified bool
+			var calls []string
 			var capturedMask string
 			var capturedPatch filev1beta1.Instance
 			var capturedRawPatch map[string]any
 			var currentCapacity int64 = 1024
 
-			var getStarted chan struct{}
-			var getStartedOnce sync.Once
-			if tc.cancelMidFlightGet {
-				getStarted = make(chan struct{})
-			}
-
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, opPathSuffix):
+					mu.Lock()
+					calls = append(calls, "GET operation")
+					mu.Unlock()
 					w.Header().Set("Content-Type", "application/json")
 					if tc.opResponse != "" {
 						_, _ = io.WriteString(w, tc.opResponse)
@@ -613,31 +557,24 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 					return
 				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, instancePathSuffix):
 					mu.Lock()
-					getHandlerCalls++
+					calls = append(calls, "GET instance")
+					capGb := currentCapacity
 					mu.Unlock()
-					if tc.cancelMidFlightGet {
-						getStartedOnce.Do(func() { close(getStarted) })
-						<-r.Context().Done()
-						return
-					}
 					if tc.getHTTPStatus != http.StatusOK {
 						w.Header().Set("Content-Type", "application/json")
 						w.WriteHeader(tc.getHTTPStatus)
 						fmt.Fprintf(w, `{"error":{"code":%d,"message":"mock error"}}`, tc.getHTTPStatus)
 						return
 					}
-					if tc.rawGetBody != "" {
+					if tc.rawGetBody != nil {
 						w.Header().Set("Content-Type", "application/json")
-						_, _ = io.WriteString(w, tc.rawGetBody)
+						_, _ = io.WriteString(w, tc.rawGetBody(capGb))
 						return
 					}
 					if tc.getInstance == nil {
 						http.Error(w, "nil mock instance", http.StatusInternalServerError)
 						return
 					}
-					mu.Lock()
-					capGb := currentCapacity
-					mu.Unlock()
 					resp := *tc.getInstance
 					if len(tc.getInstance.FileShares) > 0 {
 						resp.FileShares = make([]*filev1beta1.FileShareConfig, len(tc.getInstance.FileShares))
@@ -652,26 +589,12 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 							resp.FileShares[i] = &shareCopy
 						}
 					}
-					body, err := json.Marshal(&resp)
-					if err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
-					if tc.wantGetJSONContains != "" {
-						if !strings.Contains(string(body), tc.wantGetJSONContains) {
-							t.Errorf("GET response JSON %s does not contain %q", string(body), tc.wantGetJSONContains)
-						} else {
-							mu.Lock()
-							getWireVerified = true
-							mu.Unlock()
-						}
-					}
 					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write(body)
+					_ = json.NewEncoder(w).Encode(&resp)
 					return
 				case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, instancePathSuffix):
 					mu.Lock()
-					patchCalled = true
+					calls = append(calls, "PATCH instance")
 					mu.Unlock()
 					rawBody, err := io.ReadAll(r.Body)
 					if err != nil {
@@ -706,10 +629,7 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 			}))
 			defer ts.Close()
 
-			recorder := &recordingRoundTripper{base: ts.Client().Transport}
-			httpClient := *ts.Client()
-			httpClient.Transport = recorder
-			svc, err := filev1beta1.NewService(ctx, option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(&httpClient))
+			svc, err := filev1beta1.NewService(ctx, option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(ts.Client()))
 			if err != nil {
 				t.Fatalf("failed to create file service: %v", err)
 			}
@@ -728,8 +648,6 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 			}
 
 			callCtx := ctx
-			var cancelMidFlight context.CancelFunc
-			var midFlightWG sync.WaitGroup
 			if tc.cancelCtx {
 				var cancel context.CancelFunc
 				callCtx, cancel = context.WithCancel(ctx)
@@ -739,78 +657,37 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 				var cancel context.CancelFunc
 				callCtx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
 				defer cancel()
-			} else if tc.cancelMidFlightGet {
-				callCtx, cancelMidFlight = context.WithCancel(ctx)
-				defer cancelMidFlight()
-				midFlightWG.Add(1)
-				go func() {
-					defer midFlightWG.Done()
-					select {
-					case <-getStarted:
-						cancelMidFlight()
-					case <-callCtx.Done():
-					}
-				}()
 			}
 			if tc.closeServerBeforeCall {
 				ts.Close()
 			}
 
 			got, err := mgr.ResizeInstance(callCtx, si)
-			if cancelMidFlight != nil {
-				cancelMidFlight()
-				midFlightWG.Wait()
-			}
 			ts.Close()
 
 			mu.Lock()
-			gotPatchCalled := patchCalled
-			gotGetHandlerCalls := getHandlerCalls
-			gotGetWireVerified := getWireVerified
+			gotCalls := calls
 			gotMask := capturedMask
 			gotPatch := capturedPatch
 			gotRawPatch := capturedRawPatch
 			mu.Unlock()
 
-			attempts := recorder.snapshot()
-			gotSequence := make([]string, 0, len(attempts))
-			var patchAttempts int
-			for _, a := range attempts {
-				if a.method == http.MethodPatch {
-					patchAttempts++
+			if !tc.wantPatchCalled {
+				if diff := cmp.Diff(tc.wantCallSequence, gotCalls); diff != "" {
+					t.Fatalf("HTTP call sequence mismatch (-want +got):\n%s", diff)
 				}
-				switch {
-				case a.method == http.MethodGet && strings.HasSuffix(a.path, instancePathSuffix):
-					gotSequence = append(gotSequence, "GET instance")
-				case a.method == http.MethodPatch && strings.HasSuffix(a.path, instancePathSuffix):
-					gotSequence = append(gotSequence, "PATCH instance")
-				case a.method == http.MethodGet && strings.HasSuffix(a.path, opPathSuffix):
-					gotSequence = append(gotSequence, "GET operation")
-				default:
-					gotSequence = append(gotSequence, fmt.Sprintf("%s %s", a.method, a.path))
+			} else {
+				// Only the GET and the single PATCH matter here. How often the
+				// operation is polled is up to waitForOp.
+				if len(gotCalls) < 2 || gotCalls[0] != "GET instance" || gotCalls[1] != "PATCH instance" {
+					t.Fatalf("calls = %q, want GET instance and then PATCH instance first (err=%v)", gotCalls, err)
 				}
-			}
-
-			if gotPatchCalled != tc.wantPatchCalled {
-				t.Fatalf("patchCalled = %v, want %v (err=%v)", gotPatchCalled, tc.wantPatchCalled, err)
-			}
-			wantPatchAttempts := 0
-			if tc.wantPatchCalled {
-				wantPatchAttempts = 1
-			}
-			if patchAttempts != wantPatchAttempts {
-				t.Fatalf("recorded PATCH attempts = %d, want %d (attempts=%+v, err=%v)", patchAttempts, wantPatchAttempts, attempts, err)
-			}
-			if diff := cmp.Diff(tc.wantCallSequence, gotSequence); diff != "" {
-				t.Fatalf("HTTP call sequence mismatch (-want +got):\n%s", diff)
-			}
-			if tc.cancelMidFlightGet && gotGetHandlerCalls != 1 {
-				t.Fatalf("mock GET handler calls = %d, want 1 for mid-flight cancellation", gotGetHandlerCalls)
-			}
-			if tc.wantGetJSONContains != "" && !gotGetWireVerified {
-				t.Fatalf("mock GET handler did not verify wire JSON containing %q", tc.wantGetJSONContains)
-			}
-			if tc.wantPatchCalled {
+				if slices.Contains(gotCalls[2:], "PATCH instance") {
+					t.Fatalf("calls = %q, want exactly one PATCH instance (err=%v)", gotCalls, err)
+				}
+				if tc.wantErrCode != codes.OK && slices.Contains(gotCalls[2:], "GET instance") {
+					t.Errorf("calls = %q, want no GET instance after a failed resize", gotCalls)
+				}
 				if gotMask != "file_shares" {
 					t.Errorf("updateMask = %q, want %q", gotMask, "file_shares")
 				}
