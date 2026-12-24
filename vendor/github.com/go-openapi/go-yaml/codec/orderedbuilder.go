@@ -3,7 +3,13 @@
 
 package codec
 
-import "github.com/go-openapi/go-yaml/codec/internal/codecutils"
+import (
+	"fmt"
+
+	"github.com/go-openapi/go-yaml/codec/internal/codecutils"
+	yamlerrors "github.com/go-openapi/go-yaml/errors"
+	"github.com/go-openapi/go-yaml/token"
+)
 
 // orderedBuilder builds a [MapSlice] one entry at a time.
 //
@@ -11,6 +17,10 @@ import "github.com/go-openapi/go-yaml/codec/internal/codecutils"
 type orderedBuilder struct {
 	items []MapItem
 	index codecutils.KeyIndex
+	// floats records the name of each float64 an own key decoded to, and floatErr the first collision. See
+	// codecutils.FloatNames.
+	floats   codecutils.FloatNames
+	floatErr error
 }
 
 // value returns the mapping built so far.
@@ -37,4 +47,16 @@ func (b *orderedBuilder) set(key, value any) error {
 	b.items = append(b.items, MapItem{Key: key, Value: value})
 
 	return nil
+}
+
+// refuseFloatCollision returns an error when an "!!omap" entry's key is a float64 the map holds already.
+//
+// The parse has refused a key written twice under one name before the entries are read, so a float64 found here
+// came from another name: "1.0" and "1.00000000000000000001". Under AllowDuplicateMapKey the last value wins.
+func (b *orderedBuilder) refuseFloatCollision(key any, allowRepeats bool, at *token.Token) error {
+	if _, isFloat := key.(float64); !isFloat || allowRepeats || !b.holds(key) {
+		return nil
+	}
+
+	return yamlerrors.NewDuplicateKey(fmt.Sprintf(`duplicate key "%v"`, key), at)
 }

@@ -72,6 +72,8 @@ type walkState struct {
 	stringKeys bool
 	// ordered builds every "any" mapping as a MapSlice. See codec.UseOrderedMap.
 	ordered bool
+	// allowRepeats passes codec.AllowDuplicateMapKey to the "any" builder.
+	allowRepeats bool
 	// strs holds the text of the strings built by typedBuilder.
 	strs codecutils.Arena
 	// text counts the text copied for an alias over the whole stream.
@@ -138,6 +140,8 @@ func newWalkState(d *Decoder, src []byte, p *parser.Parser) *walkState {
 		budget:     budget,
 		stringKeys: d.useStringKeys,
 		ordered:    d.useOrderedMap,
+
+		allowRepeats: d.allowDuplicateMapKey,
 	}
 	st.b = typedBuilder{
 		mode:            d.tagMode(),
@@ -150,6 +154,7 @@ func newWalkState(d *Decoder, src []byte, p *parser.Parser) *walkState {
 		mergeBudget:     mergeBudget,
 		stringKeys:      d.useStringKeys,
 		ordered:         d.useOrderedMap,
+		allowRepeats:    d.allowDuplicateMapKey,
 		validator:       d.validator,
 		declared:        st.declared,
 		opts:            d.opts,
@@ -290,7 +295,8 @@ func (st *walkState) reset(v reflect.Value) {
 		st.anyInto = dst
 		st.values = &valueBuilder{
 			text: &st.text, share: st.share, declared: st.declared, stringKeys: st.stringKeys, ordered: st.ordered,
-			built: st.built, budget: st.budget, merged: st.merged, mergeBudget: st.mergeBudget,
+			allowRepeats: st.allowRepeats,
+			built:        st.built, budget: st.budget, merged: st.merged, mergeBudget: st.mergeBudget,
 		}
 
 		return

@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"reflect"
 	"slices"
 	"strings"
+	"unsafe"
 
 	"github.com/go-openapi/go-yaml/codec/internal/codecutils"
 
@@ -66,6 +68,12 @@ type valueBuilder struct {
 	stringKeys bool
 	// ordered builds every mapping as a MapSlice. See codec.UseOrderedMap.
 	ordered bool
+	// allowRepeats keeps the last of two float keys that decode to one float64. See codec.AllowDuplicateMapKey.
+	allowRepeats bool
+	// floatSources holds the key names of each mapping built in this document that holds a float key with more
+	// digits than its float64 keeps, by the address of the built map. A "<<" reads them back to name the keys it
+	// brings in. copyValue gives a copy the names of its original.
+	floatSources map[unsafe.Pointer]codecutils.FloatNames
 	// built counts the values copied for an alias, and budget bounds them. A
 	// chain of aliases multiplies the copies, and a document written to exhaust
 	// memory abuses exactly that.
@@ -132,6 +140,11 @@ type buildFrame struct {
 	// cannot match by value: a time.Time, a *big.Int, a *big.Float. An own key
 	// equal to it in YAML then replaces that entry.
 	broughtByValue bool
+	// floatKeys holds, for each float64 an own key decoded to, the name of that key. Two YAML keys may decode to
+	// one float64: "1.0" and "1.00000000000000000001". The parse records no repeat for them, so the mapping checks.
+	// keyTk holds the token of the key being written, for the error.
+	floatKeys codecutils.FloatNames
+	keyTk     *token.Token
 	// keyErr holds the error for a key that this destination cannot hold, kept
 	// until the mapping closes. The parser attaches a mapping's repeated keys to
 	// it as it closes. Returning the unusable key at once would hide a repeat:
@@ -185,6 +198,7 @@ func (b *valueBuilder) Enter(node ast.Node, at parser.Cursor) error {
 			return parser.ErrSkipNode
 		}
 		b.named, b.placed, b.costs = nil, nil, nil
+		b.floatSources = nil
 	}
 
 	switch node.(type) {
@@ -274,10 +288,16 @@ func (b *valueBuilder) Leave(node ast.Node, _ parser.Closing) error {
 			return b.fail(err)
 		}
 		if frame.keyErr != nil {
+			if errors.Is(frame.keyErr, yamlerrors.ErrDuplicateKey) {
+				b.stack = append(b.stack, frame) // stands as decoded, like a repeat the parse records
+			}
+
 			return b.fail(frame.keyErr)
 		}
 		b.source = 1 + frame.entries
-		b.deliver(frame.value(), node, frame.asKey)
+		built := frame.value()
+		b.keepFloatNames(built, frame.floatKeys)
+		b.deliver(built, node, frame.asKey)
 	case frameSequence:
 		b.source = frame.sources
 		b.deliver(frame.seq, node, frame.asKey)
@@ -609,12 +629,19 @@ func (b *valueBuilder) copyValue(v any, at ast.Node) any {
 		for k, e := range t {
 			out[k] = b.copyValue(e, at)
 		}
+		b.copyFloatNames(t, out)
 
 		return out
 	case MapSlice:
-		return b.copyItems(t, at)
+		out := b.copyItems(t, at)
+		b.copyFloatNames(t, out)
+
+		return out
 	case MapSliceSeq:
-		return MapSliceSeq(b.copyItems(MapSlice(t), at))
+		out := MapSliceSeq(b.copyItems(MapSlice(t), at))
+		b.copyFloatNames(t, out)
+
+		return out
 	case []any:
 		out := make([]any, len(t))
 		for i, e := range t {
@@ -703,6 +730,7 @@ func (b *valueBuilder) deliverToMapping(top *buildFrame, v any, node ast.Node, k
 			return
 		}
 		name = b.strs.Clone(name)
+		top.keyTk = node.GetToken()
 		if b.stringKeys {
 			// UseStringKeys keys the entry by its name, as mapKeyNodeToValue does on the tree.
 			top.keyed(name, name)
@@ -721,8 +749,26 @@ func (b *valueBuilder) deliverToMapping(top *buildFrame, v any, node ast.Node, k
 
 		return
 	}
+	if err := b.sameFloat(top); err != nil && top.keyErr == nil {
+		top.keyErr = err
+	}
 	top.put(v)
 	top.key, top.hasKey = "", false
+}
+
+// sameFloat returns an error when the key of the entry being written decodes to the float64 of an earlier key of
+// the mapping, under another name. The second value would otherwise replace the first with no error. A
+// map[float64]T destination refuses the pair in validateDuplicateKey.
+func (b *valueBuilder) sameFloat(top *buildFrame) error {
+	if top.keyIsString || b.allowRepeats || b.stringKeys {
+		return nil
+	}
+	held, collides := top.floatKeys.Collision(top.keyValue, top.key)
+	if !collides {
+		return nil
+	}
+
+	return yamlerrors.NewDuplicateKey(codecutils.FloatCollision(held, top.key), top.keyTk)
 }
 
 // keyed records the key of the entry being written, and whether it is a
@@ -878,13 +924,17 @@ func (b *valueBuilder) merge(top *buildFrame, v any, node ast.Node) {
 	switch t := v.(type) {
 	case MapSlice:
 		// Under UseOrderedMap every mapping the walk builds is a MapSlice, and so is every frame.
+		names := b.floatNamesOf(t)
 		for _, item := range t.items {
+			b.bringFloat(top, item.Key, names, node)
 			top.bringOrdered(item)
 		}
 	case MapSliceSeq:
 		// An "!!omap" is a sequence of one-entry mappings, and the merge reads each in turn. Its keys are unique,
 		// so the order of the entries decides nothing between them.
+		names := b.floatNamesOf(t)
 		for _, item := range t.items {
+			b.bringFloat(top, item.Key, names, node)
 			b.bringItem(top, item)
 		}
 	case map[string]any:
@@ -894,7 +944,9 @@ func (b *valueBuilder) merge(top *buildFrame, v any, node ast.Node) {
 			}
 		}
 	case map[any]any:
+		names := b.floatNamesOf(t)
 		for key, value := range t {
+			b.bringFloat(top, key, names, node)
 			if !top.holds(key) {
 				top.bring(key, value)
 			}
@@ -915,6 +967,87 @@ func (b *valueBuilder) merge(top *buildFrame, v any, node ast.Node) {
 		// "<<" takes a mapping or a sequence of them, and nothing else. A null
 		// is no mapping: merge rejects "<<:" with no value, as the tree does.
 		top.refuseMerge(b.notAMapping(node))
+	}
+}
+
+// bringFloat records the name of a float key that a "<<" brings in, and keeps an error for the mapping when another
+// key of the mapping, its own or brought in before, decodes to the same float64 under another name.
+//
+// names holds the names recorded for the source mapping. A key with no recorded name has the name its float64
+// gives, because its digits fit the float64.
+func (b *valueBuilder) bringFloat(top *buildFrame, key any, names codecutils.FloatNames, at ast.Node) {
+	f, isFloat := key.(float64)
+	if !isFloat || b.allowRepeats || b.stringKeys {
+		return
+	}
+	name := names.NameOf(f)
+	if held, collides := top.floatKeys.Collision(f, name); collides && top.keyErr == nil {
+		top.keyErr = yamlerrors.NewDuplicateKey(codecutils.FloatCollision(held, name), at.GetToken())
+	}
+}
+
+// keepFloatNames records names for the mapping built, when one of its float keys has more digits than its float64
+// keeps. Every other mapping costs nothing.
+func (b *valueBuilder) keepFloatNames(built any, names codecutils.FloatNames) {
+	if !names.HoldsMoreDigits() {
+		return
+	}
+	at, ok := mappingAddress(built)
+	if !ok {
+		return
+	}
+	if b.floatSources == nil {
+		b.floatSources = make(map[unsafe.Pointer]codecutils.FloatNames)
+	}
+	b.floatSources[at] = names
+}
+
+// floatNamesOf returns the names kept for a mapping built in this document, or nil.
+func (b *valueBuilder) floatNamesOf(built any) codecutils.FloatNames {
+	if len(b.floatSources) == 0 {
+		return nil
+	}
+	at, ok := mappingAddress(built)
+	if !ok {
+		return nil
+	}
+
+	return b.floatSources[at]
+}
+
+// copyFloatNames gives a copy of a mapping the names kept for its original.
+func (b *valueBuilder) copyFloatNames(original, copied any) {
+	if names := b.floatNamesOf(original); names != nil {
+		if at, ok := mappingAddress(copied); ok {
+			b.floatSources[at] = names
+		}
+	}
+}
+
+// mappingAddress returns the address that identifies a mapping the walk built: the map itself, or the first entry
+// of a MapSlice. It reports false for anything else, and for a mapping with no entry.
+func mappingAddress(built any) (unsafe.Pointer, bool) {
+	switch t := built.(type) {
+	case map[any]any:
+		if len(t) == 0 {
+			return nil, false
+		}
+
+		return reflect.ValueOf(t).UnsafePointer(), true
+	case MapSlice:
+		if len(t.items) == 0 {
+			return nil, false
+		}
+
+		return unsafe.Pointer(unsafe.SliceData(t.items)), true
+	case MapSliceSeq:
+		if len(t.items) == 0 {
+			return nil, false
+		}
+
+		return unsafe.Pointer(unsafe.SliceData(t.items)), true
+	default:
+		return nil, false
 	}
 }
 
@@ -1143,7 +1276,7 @@ func (b *valueBuilder) taggedWalkValue(n *ast.TagNode, value any) (any, error) {
 
 		return t, nil
 	case token.OrderedMapTag:
-		return orderedMapOfWalked(value, n)
+		return orderedMapOfWalked(value, n, b.allowRepeats)
 	default:
 		// A tag naming a kind (!!seq, !!map, !!set, !!merge) takes the node
 		// as it stands.
@@ -1195,7 +1328,7 @@ func oneEntryOf(value any) (MapItem, bool) {
 // The key keeps its resolved value, as it does on the tree: a mapping widens
 // to map[any]any on the first key that is not a string, so "!!omap [{1: a}]"
 // reads uint64(1) here as well and "!!omap [:]" reads nil.
-func orderedMapOfWalked(value any, n *ast.TagNode) (any, error) {
+func orderedMapOfWalked(value any, n *ast.TagNode, allowRepeats bool) (any, error) {
 	seq, isSeq := value.([]any)
 	if !isSeq {
 		return nil, astutils.NotAnOrderedMap(n.Value)
@@ -1213,6 +1346,9 @@ func orderedMapOfWalked(value any, n *ast.TagNode) (any, error) {
 	var m orderedBuilder
 	for _, entry := range seq {
 		one, _ := oneEntryOf(entry)
+		if err := m.refuseFloatCollision(one.Key, allowRepeats, n.GetToken()); err != nil {
+			return nil, err
+		}
 		if err := m.set(one.Key, one.Value); err != nil {
 			return nil, err
 		}
