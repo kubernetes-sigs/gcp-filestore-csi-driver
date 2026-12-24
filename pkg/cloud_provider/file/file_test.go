@@ -278,6 +278,11 @@ func TestCreateInstance_PerformanceConfig(t *testing.T) {
 }
 
 func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
+	const (
+		instancePathSuffix = "/projects/proj/locations/loc/instances/inst1"
+		opPathSuffix       = "/projects/proj/locations/loc/operations/op1"
+	)
+
 	ctx := context.Background()
 	wantRules := []*filev1beta1.NfsExportOptions{
 		{
@@ -285,7 +290,7 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 			IpRanges:   []string{"10.10.0.4/32"},
 			SquashMode: "ROOT_SQUASH",
 			AnonUid:    1000,
-			AnonGid:    1000,
+			AnonGid:    2000,
 			Network:    "projects/proj/global/networks/custom-vpc",
 		},
 		{
@@ -303,10 +308,18 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 		cancelCtx             bool
 		expiredDeadline       bool
 		closeServerBeforeCall bool
-		getInstance           *filev1beta1.Instance
-		wantErrCode           codes.Code
-		wantPatchCalled       bool
-		wantPatchedOptions    []*filev1beta1.NfsExportOptions
+		// rawGetBody, if set, returns the literal GET instance body for the
+		// current capacity and overrides getInstance.
+		rawGetBody         func(capacityGb int64) string
+		opResponse         string
+		getInstance        *filev1beta1.Instance
+		wantErrCode        codes.Code
+		wantErrSubstr      string
+		wantPatchCalled    bool
+		wantPatchedOptions []*filev1beta1.NfsExportOptions
+		// wantCallSequence is every request that reaches the server on rows that
+		// must not send a PATCH, nil if the client fails before sending any.
+		wantCallSequence []string
 	}{
 		{
 			name:          "preserves existing export options verbatim",
@@ -347,71 +360,78 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 		{
 			name:          "empty non-nil export options stays omitted",
 			getHTTPStatus: http.StatusOK,
-			getInstance: &filev1beta1.Instance{
-				Name: "projects/proj/locations/loc/instances/inst1",
-				Tier: "STANDARD",
-				FileShares: []*filev1beta1.FileShareConfig{
-					{
-						Name:             "vol1",
-						CapacityGb:       1024,
-						NfsExportOptions: []*filev1beta1.NfsExportOptions{},
-					},
-				},
-				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+			rawGetBody: func(capacityGb int64) string {
+				return fmt.Sprintf(`{"name":"projects/proj/locations/loc/instances/inst1","tier":"STANDARD","fileShares":[{"name":"vol1","capacityGb":"%d","nfsExportOptions":[]}],"networks":[{"network":"custom-vpc"}]}`, capacityGb)
 			},
 			wantPatchCalled:    true,
 			wantPatchedOptions: nil,
 		},
 		{
-			name:            "GET 404 returns NotFound without sending PATCH",
-			getHTTPStatus:   http.StatusNotFound,
-			wantErrCode:     codes.NotFound,
-			wantPatchCalled: false,
+			name:             "GET 404 returns NotFound without sending PATCH",
+			getHTTPStatus:    http.StatusNotFound,
+			wantErrCode:      codes.NotFound,
+			wantErrSubstr:    "before resize",
+			wantPatchCalled:  false,
+			wantCallSequence: []string{"GET instance"},
 		},
 		{
-			name:            "GET 403 returns PermissionDenied without sending PATCH",
-			getHTTPStatus:   http.StatusForbidden,
-			wantErrCode:     codes.PermissionDenied,
-			wantPatchCalled: false,
+			name:             "GET 403 returns PermissionDenied without sending PATCH",
+			getHTTPStatus:    http.StatusForbidden,
+			wantErrCode:      codes.PermissionDenied,
+			wantErrSubstr:    "before resize",
+			wantPatchCalled:  false,
+			wantCallSequence: []string{"GET instance"},
 		},
 		{
-			name:            "GET 400 returns InvalidArgument without sending PATCH",
-			getHTTPStatus:   http.StatusBadRequest,
-			wantErrCode:     codes.InvalidArgument,
-			wantPatchCalled: false,
+			name:             "GET 400 returns InvalidArgument without sending PATCH",
+			getHTTPStatus:    http.StatusBadRequest,
+			wantErrCode:      codes.InvalidArgument,
+			wantErrSubstr:    "before resize",
+			wantPatchCalled:  false,
+			wantCallSequence: []string{"GET instance"},
 		},
 		{
-			name:            "GET 429 returns ResourceExhausted without sending PATCH",
-			getHTTPStatus:   http.StatusTooManyRequests,
-			wantErrCode:     codes.ResourceExhausted,
-			wantPatchCalled: false,
+			name:             "GET 429 returns ResourceExhausted without sending PATCH",
+			getHTTPStatus:    http.StatusTooManyRequests,
+			wantErrCode:      codes.ResourceExhausted,
+			wantErrSubstr:    "before resize",
+			wantPatchCalled:  false,
+			wantCallSequence: []string{"GET instance"},
 		},
 		{
-			name:            "GET canceled context returns Canceled without sending PATCH",
-			getHTTPStatus:   http.StatusOK,
-			cancelCtx:       true,
-			wantErrCode:     codes.Canceled,
-			wantPatchCalled: false,
+			name:             "GET canceled context returns Canceled without sending PATCH",
+			getHTTPStatus:    http.StatusOK,
+			cancelCtx:        true,
+			wantErrCode:      codes.Canceled,
+			wantErrSubstr:    "before resize",
+			wantPatchCalled:  false,
+			wantCallSequence: nil,
 		},
 		{
-			name:            "GET deadline exceeded returns DeadlineExceeded without sending PATCH",
-			getHTTPStatus:   http.StatusOK,
-			expiredDeadline: true,
-			wantErrCode:     codes.DeadlineExceeded,
-			wantPatchCalled: false,
+			name:             "GET deadline exceeded returns DeadlineExceeded without sending PATCH",
+			getHTTPStatus:    http.StatusOK,
+			expiredDeadline:  true,
+			wantErrCode:      codes.DeadlineExceeded,
+			wantErrSubstr:    "before resize",
+			wantPatchCalled:  false,
+			wantCallSequence: nil,
 		},
 		{
-			name:            "GET 500 returns Unavailable without sending PATCH",
-			getHTTPStatus:   http.StatusInternalServerError,
-			wantErrCode:     codes.Unavailable,
-			wantPatchCalled: false,
+			name:             "GET 500 returns Unavailable without sending PATCH",
+			getHTTPStatus:    http.StatusInternalServerError,
+			wantErrCode:      codes.Unavailable,
+			wantErrSubstr:    "before resize",
+			wantPatchCalled:  false,
+			wantCallSequence: []string{"GET instance"},
 		},
 		{
 			name:                  "GET transport error returns Unavailable without sending PATCH",
 			getHTTPStatus:         http.StatusOK,
 			closeServerBeforeCall: true,
 			wantErrCode:           codes.Unavailable,
+			wantErrSubstr:         "before resize",
 			wantPatchCalled:       false,
+			wantCallSequence:      nil,
 		},
 		{
 			name:          "share name mismatch returns FailedPrecondition without sending PATCH",
@@ -428,8 +448,9 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 				},
 				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
 			},
-			wantErrCode:     codes.FailedPrecondition,
-			wantPatchCalled: false,
+			wantErrCode:      codes.FailedPrecondition,
+			wantPatchCalled:  false,
+			wantCallSequence: []string{"GET instance"},
 		},
 		{
 			name:          "empty FileShares returns FailedPrecondition without sending PATCH",
@@ -439,8 +460,9 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 				Tier:     "STANDARD",
 				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
 			},
-			wantErrCode:     codes.FailedPrecondition,
-			wantPatchCalled: false,
+			wantErrCode:      codes.FailedPrecondition,
+			wantPatchCalled:  false,
+			wantCallSequence: []string{"GET instance"},
 		},
 		{
 			name:          "multiple FileShares returns FailedPrecondition without sending PATCH",
@@ -461,8 +483,9 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 				},
 				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
 			},
-			wantErrCode:     codes.FailedPrecondition,
-			wantPatchCalled: false,
+			wantErrCode:      codes.FailedPrecondition,
+			wantPatchCalled:  false,
+			wantCallSequence: []string{"GET instance"},
 		},
 		{
 			name:          "nil FileShares entry returns FailedPrecondition without sending PATCH",
@@ -473,8 +496,39 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 				FileShares: []*filev1beta1.FileShareConfig{nil},
 				Networks:   []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
 			},
-			wantErrCode:     codes.FailedPrecondition,
-			wantPatchCalled: false,
+			wantErrCode:      codes.FailedPrecondition,
+			wantPatchCalled:  false,
+			wantCallSequence: []string{"GET instance"},
+		},
+		{
+			name:             "null JSON GET response returns FailedPrecondition without sending PATCH",
+			getHTTPStatus:    http.StatusOK,
+			rawGetBody:       func(int64) string { return "null" },
+			wantErrCode:      codes.FailedPrecondition,
+			wantPatchCalled:  false,
+			wantCallSequence: []string{"GET instance"},
+		},
+		{
+			name:          "failing resize operation returns error after PATCH without post-resize GET",
+			getHTTPStatus: http.StatusOK,
+			getInstance: &filev1beta1.Instance{
+				Name: "projects/proj/locations/loc/instances/inst1",
+				Tier: "STANDARD",
+				FileShares: []*filev1beta1.FileShareConfig{
+					{
+						Name:             "vol1",
+						CapacityGb:       1024,
+						NfsExportOptions: wantRules,
+						SourceBackup:     "projects/proj/locations/loc/backups/bk1",
+					},
+				},
+				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
+			},
+			opResponse:         `{"name":"projects/proj/locations/loc/operations/op1","done":true,"error":{"code":13,"message":"mock resize failure"}}`,
+			wantErrCode:        codes.Internal,
+			wantErrSubstr:      "mock resize failure",
+			wantPatchCalled:    true,
+			wantPatchedOptions: wantRules,
 		},
 	}
 
@@ -482,7 +536,7 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var mu sync.Mutex
-			var patchCalled bool
+			var calls []string
 			var capturedMask string
 			var capturedPatch filev1beta1.Instance
 			var capturedRawPatch map[string]any
@@ -490,24 +544,37 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
-				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, opPathSuffix):
+					mu.Lock()
+					calls = append(calls, "GET operation")
+					mu.Unlock()
 					w.Header().Set("Content-Type", "application/json")
+					if tc.opResponse != "" {
+						_, _ = io.WriteString(w, tc.opResponse)
+						return
+					}
 					fmt.Fprint(w, `{"name":"projects/proj/locations/loc/operations/op1","done":true}`)
 					return
-				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/instances/"):
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, instancePathSuffix):
+					mu.Lock()
+					calls = append(calls, "GET instance")
+					capGb := currentCapacity
+					mu.Unlock()
 					if tc.getHTTPStatus != http.StatusOK {
 						w.Header().Set("Content-Type", "application/json")
 						w.WriteHeader(tc.getHTTPStatus)
 						fmt.Fprintf(w, `{"error":{"code":%d,"message":"mock error"}}`, tc.getHTTPStatus)
 						return
 					}
+					if tc.rawGetBody != nil {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, tc.rawGetBody(capGb))
+						return
+					}
 					if tc.getInstance == nil {
 						http.Error(w, "nil mock instance", http.StatusInternalServerError)
 						return
 					}
-					mu.Lock()
-					capGb := currentCapacity
-					mu.Unlock()
 					resp := *tc.getInstance
 					if len(tc.getInstance.FileShares) > 0 {
 						resp.FileShares = make([]*filev1beta1.FileShareConfig, len(tc.getInstance.FileShares))
@@ -525,7 +592,10 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(&resp)
 					return
-				case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/instances/"):
+				case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, instancePathSuffix):
+					mu.Lock()
+					calls = append(calls, "PATCH instance")
+					mu.Unlock()
 					rawBody, err := io.ReadAll(r.Body)
 					if err != nil {
 						http.Error(w, err.Error(), http.StatusBadRequest)
@@ -542,7 +612,6 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 						return
 					}
 					mu.Lock()
-					patchCalled = true
 					capturedMask = r.URL.Query().Get("updateMask")
 					capturedPatch = decoded
 					capturedRawPatch = rawMap
@@ -554,6 +623,7 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 					fmt.Fprint(w, `{"name":"projects/proj/locations/loc/operations/op1","done":false}`)
 					return
 				default:
+					t.Errorf("unexpected HTTP request: %s %s", r.Method, r.URL.Path)
 					http.NotFound(w, r)
 				}
 			}))
@@ -596,58 +666,81 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 			ts.Close()
 
 			mu.Lock()
-			gotPatchCalled := patchCalled
+			gotCalls := calls
 			gotMask := capturedMask
 			gotPatch := capturedPatch
 			gotRawPatch := capturedRawPatch
 			mu.Unlock()
 
-			if gotPatchCalled != tc.wantPatchCalled {
-				t.Fatalf("patchCalled = %v, want %v (err=%v)", gotPatchCalled, tc.wantPatchCalled, err)
+			if !tc.wantPatchCalled {
+				if diff := cmp.Diff(tc.wantCallSequence, gotCalls); diff != "" {
+					t.Fatalf("HTTP call sequence mismatch (-want +got):\n%s", diff)
+				}
+			} else {
+				// Only the GET and the single PATCH matter here. How often the
+				// operation is polled is up to waitForOp.
+				if len(gotCalls) < 2 || gotCalls[0] != "GET instance" || gotCalls[1] != "PATCH instance" {
+					t.Fatalf("calls = %q, want GET instance and then PATCH instance first (err=%v)", gotCalls, err)
+				}
+				if slices.Contains(gotCalls[2:], "PATCH instance") {
+					t.Fatalf("calls = %q, want exactly one PATCH instance (err=%v)", gotCalls, err)
+				}
+				if tc.wantErrCode != codes.OK && slices.Contains(gotCalls[2:], "GET instance") {
+					t.Errorf("calls = %q, want no GET instance after a failed resize", gotCalls)
+				}
+				if gotMask != "file_shares" {
+					t.Errorf("updateMask = %q, want %q", gotMask, "file_shares")
+				}
+				if len(gotPatch.FileShares) != 1 {
+					t.Fatalf("patched FileShares len = %d, want 1 (err=%v)", len(gotPatch.FileShares), err)
+				}
+				if gotPatch.FileShares[0].Name != "vol1" {
+					t.Errorf("patched FileShares[0].Name = %q, want %q", gotPatch.FileShares[0].Name, "vol1")
+				}
+				if gotPatch.FileShares[0].CapacityGb != 2048 {
+					t.Errorf("patched CapacityGb = %d, want 2048", gotPatch.FileShares[0].CapacityGb)
+				}
+				if gotPatch.FileShares[0].SourceBackup != "" {
+					t.Errorf("patched SourceBackup = %q, want empty", gotPatch.FileShares[0].SourceBackup)
+				}
+				rawShares, ok := gotRawPatch["fileShares"].([]any)
+				if !ok || len(rawShares) != 1 {
+					t.Fatalf("raw PATCH fileShares = %#v, want 1-element array", gotRawPatch["fileShares"])
+				}
+				rawShare, ok := rawShares[0].(map[string]any)
+				if !ok {
+					t.Fatalf("raw PATCH fileShares[0] = %#v, want object", rawShares[0])
+				}
+				if _, hasSourceBackup := rawShare["sourceBackup"]; hasSourceBackup {
+					t.Errorf("raw PATCH unexpectedly included sourceBackup key: %#v", rawShare["sourceBackup"])
+				}
+				if len(tc.wantPatchedOptions) == 0 {
+					if _, hasExportOpts := rawShare["nfsExportOptions"]; hasExportOpts {
+						t.Errorf("raw PATCH unexpectedly included nfsExportOptions key: %#v", rawShare["nfsExportOptions"])
+					}
+				}
+				if diff := cmp.Diff(tc.wantPatchedOptions, gotPatch.FileShares[0].NfsExportOptions); diff != "" {
+					t.Errorf("patched NfsExportOptions mismatch (-want +got):\n%s", diff)
+				}
 			}
 			if tc.wantErrCode != codes.OK {
 				if err == nil {
 					t.Fatalf("expected error with code %v, got nil", tc.wantErrCode)
 				}
+				if got != nil {
+					t.Errorf("expected nil instance on error, got %+v", got)
+				}
 				gotCode := status.Code(StatusError(err))
 				if gotCode != tc.wantErrCode {
 					t.Fatalf("StatusError code = %v, want %v (err=%v)", gotCode, tc.wantErrCode, err)
+				}
+				if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
+					t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErrSubstr)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("ResizeInstance returned unexpected error: %v", err)
-			}
-			if gotMask != fileShareUpdateMask {
-				t.Errorf("updateMask = %q, want %q", gotMask, fileShareUpdateMask)
-			}
-			if len(gotPatch.FileShares) != 1 {
-				t.Fatalf("patched FileShares len = %d, want 1", len(gotPatch.FileShares))
-			}
-			if gotPatch.FileShares[0].CapacityGb != 2048 {
-				t.Errorf("patched CapacityGb = %d, want 2048", gotPatch.FileShares[0].CapacityGb)
-			}
-			if gotPatch.FileShares[0].SourceBackup != "" {
-				t.Errorf("patched SourceBackup = %q, want empty", gotPatch.FileShares[0].SourceBackup)
-			}
-			rawShares, ok := gotRawPatch["fileShares"].([]any)
-			if !ok || len(rawShares) != 1 {
-				t.Fatalf("raw PATCH fileShares = %#v, want 1-element array", gotRawPatch["fileShares"])
-			}
-			rawShare, ok := rawShares[0].(map[string]any)
-			if !ok {
-				t.Fatalf("raw PATCH fileShares[0] = %#v, want object", rawShares[0])
-			}
-			if _, hasSourceBackup := rawShare["sourceBackup"]; hasSourceBackup {
-				t.Errorf("raw PATCH unexpectedly included sourceBackup key: %#v", rawShare["sourceBackup"])
-			}
-			if len(tc.wantPatchedOptions) == 0 {
-				if _, hasExportOpts := rawShare["nfsExportOptions"]; hasExportOpts {
-					t.Errorf("raw PATCH unexpectedly included nfsExportOptions key: %#v", rawShare["nfsExportOptions"])
-				}
-			}
-			if diff := cmp.Diff(tc.wantPatchedOptions, gotPatch.FileShares[0].NfsExportOptions); diff != "" {
-				t.Errorf("patched NfsExportOptions mismatch (-want +got):\n%s", diff)
 			}
 			if got == nil || got.Volume.SizeBytes != 2048*util.Gb {
 				t.Errorf("returned instance size = %+v, want %d", got, 2048*util.Gb)
