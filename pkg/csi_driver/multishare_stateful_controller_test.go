@@ -18,6 +18,7 @@ package driver
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -202,5 +203,132 @@ func TestStatefulCreateVolume(t *testing.T) {
 				t.Errorf("expected si object %+v not found", expected)
 			}
 		}
+	}
+}
+
+func TestStatefulCreateVolume_ReadyShare(t *testing.T) {
+	tests := []struct {
+		name         string
+		ip           string
+		protocol     string
+		wantProtocol string
+		capacity     int64
+	}{
+		{
+			name:         "ready NFSv3 share returns live IP, protocol, and capacity",
+			ip:           "10.10.0.5",
+			protocol:     v3FileProtocol,
+			wantProtocol: v3FileProtocol,
+			capacity:     100 * util.Gb,
+		},
+		{
+			name:         "ready NFSv4.1 share returns live IP, protocol, and capacity",
+			ip:           "10.40.0.2",
+			protocol:     v4_1FileProtocol,
+			wantProtocol: v4_1FileProtocol,
+			capacity:     200 * util.Gb,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			testVolName := "pvc-" + string(uuid.NewUUID())
+			testShareName := util.ConvertVolToShareName(testVolName)
+			testInstanceName := "fs-" + string(uuid.NewUUID())
+			instanceHandle := fmt.Sprintf("projects/%s/locations/%s/instances/%s", testProject, testRegion, testInstanceName)
+
+			parent := &file.MultishareInstance{
+				Project:       testProject,
+				Location:      testRegion,
+				Name:          testInstanceName,
+				Tier:          enterpriseTier,
+				CapacityBytes: util.MinMultishareInstanceSizeBytes,
+				Network: file.Network{
+					Name:        defaultNetwork,
+					ConnectMode: directPeering,
+					Ip:          tc.ip,
+				},
+				State:    "READY",
+				Protocol: tc.protocol,
+			}
+			storedShare := &file.Share{
+				Name:           testShareName,
+				Parent:         parent,
+				CapacityBytes:  tc.capacity,
+				MountPointName: testShareName,
+				State:          "READY",
+			}
+
+			s, err := file.NewFakeServiceForMultishare([]*file.MultishareInstance{parent}, []*file.Share{storedShare}, nil)
+			if err != nil {
+				t.Fatalf("NewFakeServiceForMultishare failed: %v", err)
+			}
+			msc := initTestMultishareStatefulController(t)
+			msc.mc.cloud.File = s
+			msc.mc.fileService = s
+
+			si := &v1.ShareInfo{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       testVolName,
+					Finalizers: []string{util.FilestoreResourceCleanupFinalizer},
+					Labels:     map[string]string{},
+				},
+				Spec: v1.ShareInfoSpec{
+					ShareName:       testShareName,
+					CapacityBytes:   tc.capacity,
+					InstancePoolTag: testInstanceScPrefix,
+					Region:          testRegion,
+					Parameters: map[string]string{
+						ParamMultishareInstanceScLabel: testInstanceScPrefix,
+					},
+				},
+				Status: &v1.ShareInfoStatus{
+					InstanceHandle: instanceHandle,
+					CapacityBytes:  tc.capacity,
+					ShareStatus:    v1.READY,
+				},
+			}
+			if _, err := msc.clientset.MultishareV1().ShareInfos(util.ManagedFilestoreCSINamespace).Create(context.Background(), si, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("failed to create ShareInfo: %v", err)
+			}
+
+			resp, err := msc.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+				Name: testVolName,
+				CapacityRange: &csi.CapacityRange{
+					RequiredBytes: tc.capacity,
+				},
+				Parameters: map[string]string{
+					ParamMultishareInstanceScLabel: testInstanceScPrefix,
+					paramFileProtocol:              tc.protocol,
+				},
+				VolumeCapabilities: []*csi.VolumeCapability{
+					{
+						AccessType: &csi.VolumeCapability_Mount{
+							Mount: &csi.VolumeCapability_MountVolume{},
+						},
+						AccessMode: &csi.VolumeCapability_AccessMode{
+							Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+						},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("CreateVolume failed: %v", err)
+			}
+
+			wantVolID := fmt.Sprintf("%s/%s/%s/%s/%s/%s", modeMultishare, testInstanceScPrefix, testProject, testRegion, testInstanceName, testShareName)
+			if resp.Volume.VolumeId != wantVolID {
+				t.Errorf("VolumeId = %q, want %q", resp.Volume.VolumeId, wantVolID)
+			}
+			if resp.Volume.CapacityBytes != tc.capacity {
+				t.Errorf("CapacityBytes = %d, want %d", resp.Volume.CapacityBytes, tc.capacity)
+			}
+			if got := resp.Volume.VolumeContext[attrIP]; got != tc.ip {
+				t.Errorf("VolumeContext[%q] = %q, want %q", attrIP, got, tc.ip)
+			}
+			if got := resp.Volume.VolumeContext[attrFileProtocol]; got != tc.wantProtocol {
+				t.Errorf("VolumeContext[%q] = %q, want %q", attrFileProtocol, got, tc.wantProtocol)
+			}
+		})
 	}
 }
