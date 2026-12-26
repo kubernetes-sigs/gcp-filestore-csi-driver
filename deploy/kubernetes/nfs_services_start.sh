@@ -1,17 +1,42 @@
 #!/bin/sh
 
 set -o errexit
-trap 'service nfs-common stop 2>/dev/null || true; service rpcbind stop 2>/dev/null || true; exit 0' TERM INT
+HOST_RPCBIND=no
+# Stop rpcbind by process name, not with `service rpcbind stop`: the init script
+# matches /usr/sbin/rpcbind through /proc/<pid>/exe, which root cannot read for
+# the _rpc-owned rpcbind without CAP_SYS_PTRACE (not in the default container
+# capabilities). It then stops nothing, rpcbind never gets SIGTERM, and its -w
+# warm-start state is never written. --retry waits for each daemon to exit:
+# statd first, so its unregister reaches rpcbind before rpcbind dumps its
+# state (or before PID 1 exits in host-rpcbind mode), then rpcbind, so the
+# state files are complete before this script (PID 1) exits.
+stop_services() {
+  start-stop-daemon --stop --quiet --oknodo --retry=TERM/5/KILL/1 --name rpc.statd 2>/dev/null || true
+  service nfs-common stop 2>/dev/null || true
+  if [ "$HOST_RPCBIND" != yes ]; then
+    start-stop-daemon --stop --quiet --oknodo --retry=TERM/10/KILL/2 --name rpcbind 2>/dev/null || true
+  fi
+}
+trap 'stop_services; exit 0' TERM INT
 
 # 1. Ensure required runtime directories exist
 mkdir -p /run/sendsigs.omit.d
 mkdir -p /run/rpc_pipefs
-mkdir -p /run/rpcbind
-chown _rpc:root /run/rpcbind 2>/dev/null || true
-chmod 0755 /run/rpcbind 2>/dev/null || true
 
-# 2. Start rpcbind safely (don't fail errexit if port 111 is already bound)
-if ! rpcinfo -p 127.0.0.1 >/dev/null 2>&1; then
+# 2. Start our own rpcbind unless one already answers on port 111. With
+#    hostNetwork, that can be the host's rpcbind, whose unix socket is in the
+#    host's /run, not ours. nfs-common only checks the socket (rpcinfo -p with
+#    no host), so detect that case here and start rpc.statd ourselves in step 4.
+if rpcinfo -p 127.0.0.1 >/dev/null 2>&1; then
+  if ! rpcinfo -p >/dev/null 2>&1; then
+    HOST_RPCBIND=yes
+    echo "using the host rpcbind on port 111"
+  fi
+else
+  # Only touch /run/rpcbind when this container runs rpcbind.
+  mkdir -p /run/rpcbind
+  chown _rpc:root /run/rpcbind 2>/dev/null || true
+  chmod 0755 /run/rpcbind 2>/dev/null || true
   service rpcbind start || echo "rpcbind start returned non-zero, continuing..."
 fi
 
@@ -26,8 +51,25 @@ else
   echo "NEED_STATD=yes" >> /etc/default/nfs-common
 fi
 
-# 4. Attempt to start the service normally
-service nfs-common start
+# 4. Attempt to start the service normally. With the host rpcbind, start
+#    rpc.statd directly. Without a unix socket, statd registers over TCP to the
+#    last inet entry in /etc/netconfig (tcp6, [::1]:111). Step 2 showed that
+#    127.0.0.1:111 answers, so list the IPv4 entries last to register there;
+#    [::1] may be missing (IPv6 disabled on lo) or not served by the host.
+if [ "$HOST_RPCBIND" = yes ] && grep -q '^NEED_STATD=yes' /etc/default/nfs-common; then
+  # Write next to /etc/netconfig and rename, so a failed write never leaves a
+  # partial file. The change is container-local and rebuilt on every start.
+  if { grep -Ev '^(udp|tcp)[[:space:]]' /etc/netconfig; grep -E '^(udp|tcp)[[:space:]]' /etc/netconfig; } >/etc/netconfig.ipv4-last; then
+    mv -f /etc/netconfig.ipv4-last /etc/netconfig || echo "could not update /etc/netconfig" >&2
+  else
+    rm -f /etc/netconfig.ipv4-last
+    echo "could not prepare /etc/netconfig" >&2
+  fi
+  start-stop-daemon --start --oknodo --quiet --pidfile /run/rpc.statd.pid --exec /usr/sbin/rpc.statd \
+    || echo "rpc.statd failed to start with the host rpcbind" >&2
+else
+  service nfs-common start
+fi
 
 # 5. Verification Loop
 MAX_RETRIES=5
@@ -40,6 +82,10 @@ until rpcinfo -T udp 127.0.0.1 100024 >/dev/null 2>&1; do
     echo "Current RPC services registered with portmapper:" >&2
     rpcinfo -p 127.0.0.1 >&2 || true
     service nfs-common status >&2 || true
+    # Stop cleanly so rpcbind rewrites its warm-start state (it consumed the
+    # files at start); otherwise PID 1 exiting SIGKILLs it and the kernel
+    # lockd registration is lost.
+    stop_services
     exit 1
   fi
   echo "Waiting for statd registration (attempt $COUNT/$MAX_RETRIES)..."

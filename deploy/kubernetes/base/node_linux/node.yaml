@@ -85,6 +85,9 @@ spec:
             path: /var/lib/kubelet/plugins/filestore.csi.storage.gke.io/
             type: DirectoryOrCreate
         - name: rpc-run-dir
+          # Driver-owned directory for rpcbind -w warm-start state, mounted at
+          # /run/rpcbind in nfs-services. Kept separate from the host's own
+          # /run/rpcbind so it never shares state with a host rpcbind.
           hostPath:
-            path: /run/rpcbind
+            path: /run/gcp-filestore-csi/rpcbind
             type: DirectoryOrCreate

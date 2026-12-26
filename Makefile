@@ -210,6 +210,12 @@ csi-client-windows:
 test-k8s-integration:
 	go build -mod=vendor -o bin/k8s-integration-test ./test/k8s-integration
 
+# Tests deploy/kubernetes/nfs_services_start.sh in Docker under nfs-services
+# conditions (hostNetwork, default capabilities). Requires docker.
+# Override the image with NFS_SERVICES_TEST_IMAGE=<image>.
+test-nfs-services:
+	IMAGE=$(NFS_SERVICES_TEST_IMAGE) ./test/nfs-services/run.sh
+
 init-buildx:
 	docker run --rm --privileged multiarch/qemu-user-static --reset --credential yes --persistent yes
 	# Ensure we use a builder that can leverage it (the default on linux will not)
