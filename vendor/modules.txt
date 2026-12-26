@@ -1,7 +1,7 @@
 # cloud.google.com/go v0.123.0
 ## explicit; go 1.24.0
 cloud.google.com/go
-# cloud.google.com/go/auth v0.24.7
+# cloud.google.com/go/auth v0.24.8
 ## explicit; go 1.26.0
 cloud.google.com/go/auth
 cloud.google.com/go/auth/credentials
@@ -94,7 +94,7 @@ github.com/go-openapi/core/json/lexers/internal/scan
 github.com/go-openapi/core/json/lexers/token
 github.com/go-openapi/core/json/stores/values
 github.com/go-openapi/core/json/types
-# github.com/go-openapi/go-yaml v0.0.6
+# github.com/go-openapi/go-yaml v0.0.8
 ## explicit; go 1.26.0
 github.com/go-openapi/go-yaml/ast
 github.com/go-openapi/go-yaml/codec
@@ -126,47 +126,47 @@ github.com/go-openapi/jsonpointer/jsonname
 ## explicit; go 1.26.0
 github.com/go-openapi/jsonreference
 github.com/go-openapi/jsonreference/internal
-# github.com/go-openapi/swag v0.30.1
+# github.com/go-openapi/swag v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag
-# github.com/go-openapi/swag/cmdutils v0.30.1
+# github.com/go-openapi/swag/cmdutils v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/cmdutils
-# github.com/go-openapi/swag/conv v0.30.1
+# github.com/go-openapi/swag/conv v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/conv
-# github.com/go-openapi/swag/fileutils v0.30.1
+# github.com/go-openapi/swag/fileutils v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/fileutils
-# github.com/go-openapi/swag/jsonutils v0.30.1
+# github.com/go-openapi/swag/jsonutils v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/jsonutils
 github.com/go-openapi/swag/jsonutils/adapters
 github.com/go-openapi/swag/jsonutils/adapters/ifaces
 github.com/go-openapi/swag/jsonutils/adapters/stdlib/json
-# github.com/go-openapi/swag/loading v0.30.1
+# github.com/go-openapi/swag/loading v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/loading
-# github.com/go-openapi/swag/mangling v0.30.1
+# github.com/go-openapi/swag/mangling v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/mangling
-# github.com/go-openapi/swag/netutils v0.30.1
+# github.com/go-openapi/swag/netutils v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/netutils
-# github.com/go-openapi/swag/pools v0.30.1
+# github.com/go-openapi/swag/pools v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/pools
-# github.com/go-openapi/swag/stringutils v0.30.1
+# github.com/go-openapi/swag/stringutils v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/stringutils
-# github.com/go-openapi/swag/typeutils v0.30.1
+# github.com/go-openapi/swag/typeutils v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/typeutils
-# github.com/go-openapi/swag/yamlutils v0.30.1
+# github.com/go-openapi/swag/yamlutils v0.31.0
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/yamlutils
 github.com/go-openapi/swag/yamlutils/internal/legacy
-# github.com/go-viper/mapstructure/v2 v2.5.0
+# github.com/go-viper/mapstructure/v2 v2.6.0
 ## explicit; go 1.18
 github.com/go-viper/mapstructure/v2
 github.com/go-viper/mapstructure/v2/internal/errors

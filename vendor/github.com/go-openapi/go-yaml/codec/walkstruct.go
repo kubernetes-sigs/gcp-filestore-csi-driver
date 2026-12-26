@@ -147,6 +147,8 @@ type typedFrame struct {
 	// the caller's entries when it opened. A merge uses it to tell the two apart.
 	// It is nil for a map that opened empty, where the walk wrote every key.
 	wrote map[string]struct{}
+	// kindBase indexes the first entry of this frame in typedBuilder.keyKinds.
+	kindBase int
 	// unknown holds the first key of a struct's mapping that names no field, own or merged, under
 	// DisallowUnknownField. fieldFailed records a field error inside the struct, which the tree returns
 	// in place of the unknown key. See closeStruct.
@@ -186,6 +188,9 @@ type typedBuilder struct {
 	root            reflect.Value
 	stack           []typedFrame
 	strs            *codecutils.Arena
+	// keyKinds holds the kinds of the keys that are not strings, written by the struct and map frames on the
+	// stack. Each frame owns the entries from its kindBase, and its Leave drops them.
+	keyKinds []namedKind
 	// text counts the bytes copied for an alias. nodes shares it.
 	text *aliasText
 	err  error
@@ -202,6 +207,8 @@ type typedBuilder struct {
 	// stringKeys passes codec.UseStringKeys to values, and ordered codec.UseOrderedMap.
 	stringKeys bool
 	ordered    bool
+	// allowRepeats passes codec.AllowDuplicateMapKey to values.
+	allowRepeats bool
 	// budget bounds the values decoded again for an alias over the whole
 	// stream, and built counts them. See limits.Values.
 	budget int
@@ -313,6 +320,7 @@ func (b *typedBuilder) Enter(node ast.Node, at parser.Cursor) error {
 		b.anyInto = dst
 		b.values = &valueBuilder{
 			share: b.share, budget: b.budget, stringKeys: b.stringKeys, ordered: b.ordered, text: b.text,
+			allowRepeats: b.allowRepeats,
 		}
 		b.values.strs.ShareWith(b.strs)
 
@@ -382,6 +390,9 @@ func (b *typedBuilder) Leave(node ast.Node, at parser.Closing) error {
 
 	frame := b.stack[len(b.stack)-1]
 	b.stack = b.stack[:len(b.stack)-1]
+	if frame.kind == typedStruct || frame.kind == typedMap {
+		b.keyKinds = b.keyKinds[:frame.kindBase]
+	}
 	if frame.dropped {
 		b.settle(reflect.Value{})
 
@@ -944,6 +955,47 @@ func (b *typedBuilder) mergeNested(i int, value ast.Node, alias *token.Token) er
 	return nil
 }
 
+// namedKind records the kind of a key that is not a string, written by a struct or a map frame. See mergeOver.
+type namedKind struct {
+	name string
+	kind token.KeyKind
+}
+
+// noteKind records the kind of a key named name written by the frame on top of the stack, own or merged. A string
+// key records nothing, because mergeOver takes a name it does not find for a string. clone copies a name that may
+// still point into a recycled token.
+func (b *typedBuilder) noteKind(name string, kind token.KeyKind, clone bool) {
+	if kind == token.KeyString {
+		return
+	}
+	if clone {
+		name = b.strs.Clone(name)
+	}
+	b.keyKinds = append(b.keyKinds, namedKind{name: name, kind: kind})
+}
+
+// mergeOver checks a merged key named name over the entry the frame already wrote under that name. The same kind is
+// the override a merge allows. Another kind, such as 1 over "1", is a second key the destination holds once. The
+// tree returns that error with both positions, which the walk did not keep, so the walk falls back to it.
+func (b *typedBuilder) mergeOver(top *typedFrame, name string, kind token.KeyKind) error {
+	if b.allowRepeats {
+		return nil
+	}
+	held := token.KeyString
+	for _, one := range b.keyKinds[top.kindBase:] {
+		if one.name == name {
+			held = one.kind
+
+			break
+		}
+	}
+	if held != kind {
+		return b.fail(errNeedsTheTree)
+	}
+
+	return nil
+}
+
 // mergeEntry writes one merged entry into the frame at index i, unless the
 // mapping or an earlier merge wrote it. A struct skips a field marked in written.
 // A map that opened empty skips a key it holds. A map that opened with the
@@ -974,9 +1026,10 @@ func (b *typedBuilder) mergeEntry(i int, keyNode, value ast.Node, alias *token.T
 			return nil
 		}
 		if top.written.has(ff.Ord) {
-			return nil
+			return b.mergeOver(top, name, kind)
 		}
 		top.written.mark(ff.Ord)
+		b.noteKind(name, kind, true)
 		top.field = ff
 		top.place.mergedKey(keyNode)
 		top.place.expect(name)
@@ -993,12 +1046,13 @@ func (b *typedBuilder) mergeEntry(i int, keyNode, value ast.Node, alias *token.T
 		key := reflect.ValueOf(name).Convert(top.dst.Type().Key())
 		if top.wrote != nil {
 			if _, wrote := top.wrote[name]; wrote {
-				return nil
+				return b.mergeOver(top, name, kind)
 			}
 			top.wrote[name] = struct{}{}
 		} else if top.dst.MapIndex(key).IsValid() {
-			return nil
+			return b.mergeOver(top, name, kind)
 		}
+		b.noteKind(name, kind, false)
 		top.skip, top.key = false, key
 		top.target = reflect.New(top.dst.Type().Elem()).Elem()
 		top.place.mergedKey(keyNode)
@@ -1029,7 +1083,7 @@ func (c replayCursor) HoldsKey(string) bool { return false }
 func (b *typedBuilder) openMapping(dst reflect.Value, wanted bool, node ast.Node) error {
 	if !wanted {
 		// Inside an entry that no field claims. Read the mapping and drop it.
-		b.stack = append(b.stack, typedFrame{kind: typedStruct, dropped: true})
+		b.stack = append(b.stack, typedFrame{kind: typedStruct, dropped: true, kindBase: len(b.keyKinds)})
 
 		return nil
 	}
@@ -1046,7 +1100,9 @@ func (b *typedBuilder) openMapping(dst reflect.Value, wanted bool, node ast.Node
 	}
 	switch dst.Kind() {
 	case reflect.Struct:
-		b.stack = append(b.stack, typedFrame{kind: typedStruct, dst: dst, out: out, place: b.newPlaces(node)})
+		b.stack = append(b.stack, typedFrame{
+			kind: typedStruct, dst: dst, out: out, place: b.newPlaces(node), kindBase: len(b.keyKinds),
+		})
 
 		return nil
 	case reflect.Map:
@@ -1060,7 +1116,7 @@ func (b *typedBuilder) openMapping(dst reflect.Value, wanted bool, node ast.Node
 			}
 			dst.Set(reflect.MakeMap(dst.Type()))
 		}
-		frame := typedFrame{kind: typedMap, dst: dst, out: out, place: b.newPlaces(node)}
+		frame := typedFrame{kind: typedMap, dst: dst, out: out, place: b.newPlaces(node), kindBase: len(b.keyKinds)}
 		if dst.Len() > 0 {
 			frame.wrote = map[string]struct{}{}
 		}
@@ -1512,6 +1568,7 @@ func (b *typedBuilder) openEntry(top *typedFrame, keyNode ast.Node) error {
 			return parser.ErrSkipNode
 		}
 		top.written.mark(ff.Ord)
+		b.noteKind(name, kind, true)
 		top.field = ff
 		top.place.expect(name)
 		if ff.At != nil {
@@ -1532,6 +1589,7 @@ func (b *typedBuilder) openEntry(top *typedFrame, keyNode ast.Node) error {
 		if top.wrote != nil {
 			top.wrote[name] = struct{}{}
 		}
+		b.noteKind(name, kind, false)
 		top.key = reflect.ValueOf(name).Convert(top.dst.Type().Key())
 		top.target = reflect.New(top.dst.Type().Elem()).Elem()
 	case typedSlice:
@@ -1823,6 +1881,7 @@ func implementsAny(t, pointer reflect.Type, interfaces []reflect.Type) bool {
 func (b *typedBuilder) reset(root reflect.Value) {
 	b.root = root
 	b.stack = b.stack[:0]
+	b.keyKinds = b.keyKinds[:0]
 	b.err = nil
 	b.values, b.anyInto = nil, reflect.Value{}
 	clear(b.anchors)

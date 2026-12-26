@@ -67,6 +67,15 @@ func WithAllowDuplicateMapKey() Option {
 	}
 }
 
+// AllowsDuplicateMapKey reports whether p runs under [WithAllowDuplicateMapKey].
+//
+// A [Visitor] on [Parser.Walk] that keeps one of two repeated keys itself needs it:
+// [github.com/go-openapi/go-yaml/codec.ToJSONTokens] keeps an own key over a merged key of another kind that
+// writes the same JSON member, where by default it returns an error.
+func (p *Parser) AllowsDuplicateMapKey() bool {
+	return p.opts.allowDuplicateMapKey
+}
+
 // WithOmitNodePaths stops [Parser.Parse] recording each node's path in the document.
 //
 // [ast.Node.GetPath] then returns "".
