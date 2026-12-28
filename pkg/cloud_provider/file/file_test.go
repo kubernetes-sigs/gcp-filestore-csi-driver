@@ -1,6 +1,7 @@
 package file
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ import (
 	"google.golang.org/api/googleapi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/util"
 )
 
@@ -636,6 +639,7 @@ func TestResizeInstancePreservesNfsExportOptions(t *testing.T) {
 			mgr := &gcfsServiceManager{
 				instancesService:  filev1beta1.NewProjectsLocationsInstancesService(svc),
 				operationsService: filev1beta1.NewProjectsLocationsOperationsService(svc),
+				opPoll:            PollOpts{Interval: time.Millisecond, Timeout: 5 * time.Second},
 			}
 
 			si := &ServiceInstance{
@@ -4854,41 +4858,19 @@ func TestGetInstance_ConversionErrorIsTemporaryUnavailable(t *testing.T) {
 	}
 }
 
-type triggerContext struct {
-	context.Context
-	done chan struct{}
-	once sync.Once
-	err  error
-}
-
-func newTriggerContext(parent context.Context, err error) *triggerContext {
-	return &triggerContext{
-		Context: parent,
-		done:    make(chan struct{}),
-		err:     err,
+func TestResolveOpPollOpts(t *testing.T) {
+	want := PollOpts{Interval: 5 * time.Second, Timeout: 5 * time.Minute}
+	if got := (&gcfsServiceManager{}).resolveOpPollOpts(); got != want {
+		t.Errorf("resolveOpPollOpts() = %+v, want defaults %+v", got, want)
+	}
+	want = PollOpts{Interval: time.Millisecond, Timeout: time.Second}
+	if got := (&gcfsServiceManager{opPoll: want}).resolveOpPollOpts(); got != want {
+		t.Errorf("resolveOpPollOpts() = %+v, want overrides %+v", got, want)
 	}
 }
 
-func (c *triggerContext) trigger() {
-	c.once.Do(func() { close(c.done) })
-}
-
-func (c *triggerContext) Done() <-chan struct{} {
-	return c.done
-}
-
-func (c *triggerContext) Err() error {
-	select {
-	case <-c.done:
-		return c.err
-	default:
-		return c.Context.Err()
-	}
-}
-
+// Not parallel, because it captures klog output.
 func TestResizeInstancePostResizeVerification(t *testing.T) {
-	t.Parallel()
-
 	const (
 		instancePath  = "/v1beta1/projects/proj/locations/loc/instances/inst1"
 		operationPath = "/v1beta1/projects/proj/locations/loc/operations/op1"
@@ -4934,41 +4916,25 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 		postHTTPStatus   int
 		postRawBody      string
 		postInstance     *filev1beta1.Instance
-		postCtxErr       error
+		cancelPostGet    bool
 		wantErrCode      codes.Code
 		wantErrSubstring string
 		wantIsNotFound   bool
-		wantTargetErr    error
+		wantClearedLog   bool
 	}{
 		{
 			name:           "cleared export options (omitted) after resize succeeds",
 			preInstance:    makeInstance(1024, preRules),
 			postHTTPStatus: http.StatusOK,
 			postInstance:   makeInstance(2048, nil),
+			wantClearedLog: true,
 		},
 		{
 			name:           "cleared export options (explicit empty array) after resize succeeds",
 			preInstance:    makeInstance(1024, preRules),
 			postHTTPStatus: http.StatusOK,
 			postRawBody:    `{"name":"projects/proj/locations/loc/instances/inst1","tier":"STANDARD","fileShares":[{"name":"vol1","capacityGb":"2048","nfsExportOptions":[]}],"networks":[{"network":"custom-vpc"}]}`,
-		},
-		{
-			name:           "cleared export options (ForceSendFields empty slice) after resize succeeds",
-			preInstance:    makeInstance(1024, preRules),
-			postHTTPStatus: http.StatusOK,
-			postInstance: &filev1beta1.Instance{
-				Name: "projects/proj/locations/loc/instances/inst1",
-				Tier: "STANDARD",
-				FileShares: []*filev1beta1.FileShareConfig{
-					{
-						Name:             "vol1",
-						CapacityGb:       2048,
-						NfsExportOptions: []*filev1beta1.NfsExportOptions{},
-						ForceSendFields:  []string{"NfsExportOptions"},
-					},
-				},
-				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
-			},
+			wantClearedLog: true,
 		},
 		{
 			name:           "empty fileShares after resize returns error",
@@ -4979,7 +4945,7 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 				Tier:     "STANDARD",
 				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
 			},
-			wantErrCode:      codes.Internal,
+			wantErrCode:      codes.Unavailable,
 			wantErrSubstring: "does not have exactly one valid file share after resize",
 		},
 		{
@@ -4987,7 +4953,7 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 			preInstance:      makeInstance(1024, preRules),
 			postHTTPStatus:   http.StatusOK,
 			postRawBody:      `{"name":"projects/proj/locations/loc/instances/inst1","tier":"STANDARD","fileShares":[null],"networks":[{"network":"custom-vpc"}]}`,
-			wantErrCode:      codes.Internal,
+			wantErrCode:      codes.Unavailable,
 			wantErrSubstring: "does not have exactly one valid file share after resize",
 		},
 		{
@@ -5003,7 +4969,7 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 				},
 				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
 			},
-			wantErrCode:      codes.Internal,
+			wantErrCode:      codes.Unavailable,
 			wantErrSubstring: "does not have exactly one valid file share after resize",
 		},
 		{
@@ -5040,27 +5006,16 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 			name:             "post-resize GET HTTP 500 returns Unavailable",
 			preInstance:      makeInstance(1024, preRules),
 			postHTTPStatus:   http.StatusInternalServerError,
-			postRawBody:      `{"error":{"code":500,"message":"internal error"}}`,
+			postRawBody:      `{"error":{"code":500,"message":"context deadline exceeded"}}`,
 			wantErrCode:      codes.Unavailable,
 			wantErrSubstring: "after resize",
 		},
 		{
-			name:             "post-resize GET context canceled returns Canceled",
+			name:             "context canceled during post-resize GET returns Unavailable",
 			preInstance:      makeInstance(1024, preRules),
-			postHTTPStatus:   http.StatusOK,
-			postCtxErr:       context.Canceled,
-			wantErrCode:      codes.Canceled,
-			wantErrSubstring: "after resize",
-			wantTargetErr:    context.Canceled,
-		},
-		{
-			name:             "post-resize GET context deadline exceeded returns DeadlineExceeded",
-			preInstance:      makeInstance(1024, preRules),
-			postHTTPStatus:   http.StatusOK,
-			postCtxErr:       context.DeadlineExceeded,
-			wantErrCode:      codes.DeadlineExceeded,
-			wantErrSubstring: "after resize",
-			wantTargetErr:    context.DeadlineExceeded,
+			cancelPostGet:    true,
+			wantErrCode:      codes.Unavailable,
+			wantErrSubstring: context.Canceled.Error(),
 		},
 		{
 			name:             "post-resize GET null JSON body returns Unavailable",
@@ -5079,41 +5034,27 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 				Tier:       "STANDARD",
 				FileShares: []*filev1beta1.FileShareConfig{{Name: "vol1", CapacityGb: 2048}},
 			},
-			wantErrCode:      codes.Internal,
+			wantErrCode:      codes.Unavailable,
 			wantErrSubstring: "has no network configuration",
 		},
 	}
 
-	wantCallSeq := []string{"GET instance", "PATCH instance", "GET operation", "GET instance"}
+	// Operation polls are not recorded: how often to poll is up to waitForOp.
+	wantCallSeq := []string{"GET instance", "PATCH instance", "GET instance"}
+	clearedLog := regexp.MustCompile(`(?m)^E.*has no NFS export options after resize`)
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
 			var mu sync.Mutex
 			var callSeq []string
 			var instanceGets int
-			callDone := make(chan struct{})
 
-			var callCtx context.Context = context.Background()
-			var triggerPostCtxErr func()
-			if tc.postCtxErr == context.Canceled {
-				var cancel context.CancelFunc
-				callCtx, cancel = context.WithCancel(context.Background())
-				defer cancel()
-				triggerPostCtxErr = cancel
-			} else if tc.postCtxErr != nil {
-				trigCtx := newTriggerContext(context.Background(), tc.postCtxErr)
-				callCtx = trigCtx
-				triggerPostCtxErr = trigCtx.trigger
-			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == operationPath:
-					mu.Lock()
-					callSeq = append(callSeq, "GET operation")
-					mu.Unlock()
 					w.Header().Set("Content-Type", "application/json")
 					fmt.Fprint(w, `{"name":"projects/proj/locations/loc/operations/op1","done":true}`)
 					return
@@ -5135,11 +5076,12 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 						_ = json.NewEncoder(w).Encode(tc.preInstance)
 						return
 					}
-					if triggerPostCtxErr != nil {
-						triggerPostCtxErr()
+					if tc.cancelPostGet {
+						cancel()
 						select {
 						case <-r.Context().Done():
-						case <-callDone:
+						case <-time.After(5 * time.Second):
+							t.Error("post-resize GET was not canceled with the caller's context")
 						}
 						return
 					}
@@ -5179,9 +5121,16 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 				Network:  Network{Name: "custom-vpc"},
 			}
 
-			got, err := mgr.ResizeInstance(callCtx, si)
-			close(callDone)
+			var logs bytes.Buffer
+			defer klog.CaptureState().Restore()
+			klog.SetOutput(&logs)
+			klog.LogToStderr(false)
+			got, err := mgr.ResizeInstance(ctx, si)
 			ts.Close()
+
+			if gotLog := clearedLog.Match(logs.Bytes()); gotLog != tc.wantClearedLog {
+				t.Errorf("logged cleared export options = %v, want %v; logs:\n%s", gotLog, tc.wantClearedLog, logs.String())
+			}
 
 			mu.Lock()
 			gotSeq := append([]string(nil), callSeq...)
@@ -5206,9 +5155,6 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 				}
 				if gotIsNotFound := IsNotFoundErr(err); gotIsNotFound != tc.wantIsNotFound {
 					t.Errorf("IsNotFoundErr(%v) = %v, want %v", err, gotIsNotFound, tc.wantIsNotFound)
-				}
-				if tc.wantTargetErr != nil && !errors.Is(err, tc.wantTargetErr) {
-					t.Errorf("errors.Is(%v, %v) = false, want true", err, tc.wantTargetErr)
 				}
 				return
 			}

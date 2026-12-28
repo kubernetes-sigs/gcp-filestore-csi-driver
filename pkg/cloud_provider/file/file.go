@@ -338,8 +338,8 @@ type gcfsServiceManager struct {
 	// values mean the defaults; see resolveVolumePoolPollOpts.
 	volumePoolPoll volumePoolPollOpts
 
-	// opPoll optionally overrides the interval and timeout used by waitForOp.
-	// Non-positive values default to {Interval: 5 * time.Second, Timeout: 5 * time.Minute}.
+	// opPoll optionally overrides the interval and timeout used by waitForOp;
+	// see resolveOpPollOpts.
 	opPoll PollOpts
 }
 
@@ -741,7 +741,7 @@ func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *Serv
 	after, err := manager.instancesService.Get(instanceuri).Context(ctx).Do()
 	if err != nil {
 		klog.Errorf("Failed to get instance %v after resize: %v", instanceuri, err)
-		if IsNotFoundErr(err) || isContextError(err) != nil {
+		if IsNotFoundErr(err) {
 			return nil, fmt.Errorf("failed to get instance %s after resize: %w", instanceuri, err)
 		}
 		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to get instance %s after resize: %w", instanceuri, err))
@@ -750,19 +750,17 @@ func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *Serv
 		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to get instance %s after resize", instanceuri))
 	}
 	if len(after.FileShares) != 1 || after.FileShares[0] == nil {
-		return nil, fmt.Errorf("instance %s does not have exactly one valid file share after resize (got %d)", instanceuri, len(after.FileShares))
+		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("instance %s does not have exactly one valid file share after resize (got %d)", instanceuri, len(after.FileShares)))
 	}
-	// Log rather than fail the already-committed resize if export options became
-	// empty, to avoid false failures or SLO burn on concurrent intentional admin
-	// clears or server normalization. Only check len > 0 to avoid false positives
-	// on concurrent non-empty updates.
+	// Only log if the export options are gone: the resize is already done, a
+	// retry would not restore them, and they may have been removed on purpose.
 	if len(current.FileShares[0].NfsExportOptions) > 0 && len(after.FileShares[0].NfsExportOptions) == 0 {
-		klog.Errorf("Instance %s has no NFS export options after resize (had %d rule(s) before resize)",
+		klog.Errorf("Instance %s has no NFS export options after resize (had %d rule(s) before resize); check that its access rules are as intended",
 			instanceuri, len(current.FileShares[0].NfsExportOptions))
 	}
 	instance, err := cloudInstanceToServiceInstance(after)
 	if err != nil {
-		return nil, fmt.Errorf("failed to convert instance %s after resize: %w", instanceuri, err)
+		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to convert instance %s after resize: %w", instanceuri, err))
 	}
 	klog.V(4).Infof("After resize got instance %#v", instance)
 	return instance, nil
@@ -881,6 +879,11 @@ func (manager *gcfsServiceManager) DeleteBackup(ctx context.Context, backupId st
 }
 
 func (manager *gcfsServiceManager) waitForOp(ctx context.Context, op *filev1beta1.Operation) error {
+	return pollOperation(ctx, manager.operationsService, op.Name, manager.resolveOpPollOpts(), isOpDone)
+}
+
+// resolveOpPollOpts returns opPoll with defaults in place of non-positive values.
+func (manager *gcfsServiceManager) resolveOpPollOpts() PollOpts {
 	opts := manager.opPoll
 	if opts.Interval <= 0 {
 		opts.Interval = 5 * time.Second
@@ -888,7 +891,7 @@ func (manager *gcfsServiceManager) waitForOp(ctx context.Context, op *filev1beta
 	if opts.Timeout <= 0 {
 		opts.Timeout = 5 * time.Minute
 	}
-	return pollOperation(ctx, manager.operationsService, op.Name, opts, isOpDone)
+	return opts
 }
 
 func pollOperation(ctx context.Context, opSvc *filev1beta1.ProjectsLocationsOperationsService, opName string, opts PollOpts, isDone func(*filev1beta1.Operation) (bool, error)) error {
