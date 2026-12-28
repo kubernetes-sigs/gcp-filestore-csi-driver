@@ -37,7 +37,7 @@ readonly REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly IMAGE="${IMAGE:-registry.k8s.io/cloud-provider-gcp/gcp-filestore-csi-driver:v1.14.5}"
 readonly SCRIPT="$(cd "$(dirname "${SCRIPT:-${REPO_ROOT}/deploy/kubernetes/nfs_services_start.sh}")" && pwd)/$(basename "${SCRIPT:-nfs_services_start.sh}")"
 readonly PREFIX="nfs-services-test-$$"
-readonly ALL_SCENARIOS=(own_rpcbind host_rpcbind host_rpcbind_ipv6_off host_rpcbind_ipv4_only host_statd host_statd_lost host_statd_after)
+readonly ALL_SCENARIOS=(own_rpcbind legacy_host_rpcbind_dir host_rpcbind host_rpcbind_ipv6_off host_rpcbind_ipv4_only host_statd host_statd_lost host_statd_after)
 
 WORKDIR=""
 FAILURES=0
@@ -47,6 +47,7 @@ fail() { echo "FAIL: $*" >&2; FAILURES=$((FAILURES + 1)); }
 
 cleanup() {
   docker ps -aq --filter "name=^${PREFIX}-" | xargs -r docker rm -f >/dev/null 2>&1 || true
+  docker volume ls -q --filter "name=^${PREFIX}-" | xargs -r docker volume rm >/dev/null 2>&1 || true
   if [[ -n "${WORKDIR}" ]]; then
     # Files in the warm-start directory are owned by the image's _rpc user.
     docker run --rm -v "${WORKDIR}:/w" --entrypoint sh "${IMAGE}" -c 'rm -rf /w/*' >/dev/null 2>&1 || true
@@ -97,13 +98,23 @@ logged() {
   grep -qF "$2" <<<"${out}"
 }
 
-# start_nfs_services NAME HOST
+# start_nfs_services NAME HOST [MOUNT]: MOUNT is a docker --mount spec for
+# /run/rpcbind (default: bind-mount ${WORKDIR}/rpcbind, like rpc-run-dir).
 start_nfs_services() {
+  local mount="${3:-type=bind,src=${WORKDIR}/rpcbind,dst=/run/rpcbind}"
   docker run -d --name "$1" --network "container:$2" \
     --security-opt no-new-privileges \
     -v "${SCRIPT}:/nfs_services_start.sh:ro" \
-    -v "${WORKDIR}/rpcbind:/run/rpcbind" \
+    --mount "${mount}" \
     --entrypoint /bin/sh "${IMAGE}" /nfs_services_start.sh >/dev/null
+}
+
+# xdr_has_statd DIR: rpcbind's warm-start files in host directory DIR contain
+# an rpc.statd (program 100024 = 0x000186b8) registration. The files are
+# owned by the image's _rpc user, so read them from a container.
+xdr_has_statd() {
+  docker run --rm -v "$1:/w:ro" --entrypoint sh "${IMAGE}" -c \
+    'od -An -v -tx1 /w/rpcbind.xdr /w/portmap.xdr | tr -d " \n"' | grep -q 000186b8
 }
 
 # statd_registered HOST: rpc.statd answers on the shared port 111 (the liveness probe).
@@ -145,20 +156,49 @@ new_workdir() {
 # --- scenarios ---------------------------------------------------------------
 
 # No host rpcbind: the container runs its own rpcbind and statd. A graceful
-# stop writes rpcbind's warm-start files, and the next start loads them.
+# stop writes rpcbind's warm-start files after rpc.statd has unregistered, and
+# the next start loads them.
 scenario_own_rpcbind() {
   local host="${PREFIX}-host" ctr="${PREFIX}-ctr"
   start_host "${host}" no no no no
   start_nfs_services "${ctr}" "${host}"
   wait_healthy "${ctr}" "${host}" || { fail "own rpcbind: statd did not register"; return; }
   stop_and_check "${ctr}"
-  [[ -s "${WORKDIR}/rpcbind/rpcbind.xdr" && -s "${WORKDIR}/rpcbind/portmap.xdr" ]] \
-    || fail "own rpcbind: no warm-start files after SIGTERM: $(ls -A "${WORKDIR}/rpcbind")"
+  if [[ -s "${WORKDIR}/rpcbind/rpcbind.xdr" && -s "${WORKDIR}/rpcbind/portmap.xdr" ]]; then
+    # rpc.statd must be stopped (and unregistered) before rpcbind writes its
+    # state, or the next start would restore a registration for a dead statd.
+    ! xdr_has_statd "${WORKDIR}/rpcbind" \
+      || fail "own rpcbind: warm-start files contain an rpc.statd registration (rpcbind stopped before statd)"
+  else
+    fail "own rpcbind: no warm-start files after SIGTERM: $(ls -A "${WORKDIR}/rpcbind")"
+  fi
   docker rm -f "${ctr}" >/dev/null
   start_nfs_services "${ctr}" "${host}"
   wait_healthy "${ctr}" "${host}" || fail "own rpcbind: restart with warm-start state failed"
   [[ ! -e "${WORKDIR}/rpcbind/rpcbind.xdr" && ! -e "${WORKDIR}/rpcbind/portmap.xdr" ]] \
     || fail "own rpcbind: warm-start files were not loaded on restart: $(ls -A "${WORKDIR}/rpcbind")"
+}
+
+# Older manifests mounted the host's own /run/rpcbind at /run/rpcbind. The
+# container must then run rpcbind without warm-start state, so it never writes
+# (or reads) state files in the host rpcbind's directory. A tmpfs volume
+# mounted with volume-subpath=rpcbind gives the mount the same source path
+# ("/rpcbind" in /proc/self/mountinfo) as a hostPath of the host's /run/rpcbind.
+scenario_legacy_host_rpcbind_dir() {
+  local host="${PREFIX}-host" ctr="${PREFIX}-ctr" vol="${PREFIX}-run" root
+  docker volume create --driver local --opt type=tmpfs --opt device=tmpfs --opt o=size=4m "${vol}" >/dev/null
+  # The "host" keeps the tmpfs mounted and holds its rpcbind directory.
+  docker run -d --name "${host}" -v "${vol}:/hostrun" --entrypoint sh "${IMAGE}" \
+    -c 'mkdir -p /hostrun/rpcbind && exec sleep infinity' >/dev/null
+  wait_for "${host}" 'test -d /hostrun/rpcbind' || { fail "legacy dir: host container did not start"; return; }
+  start_nfs_services "${ctr}" "${host}" "type=volume,src=${vol},dst=/run/rpcbind,volume-subpath=rpcbind"
+  root="$(docker exec "${ctr}" awk '$5 == "/run/rpcbind" { print $4 }' /proc/self/mountinfo 2>/dev/null || true)"
+  [[ "${root}" == /rpcbind ]] || { fail "legacy dir: test setup gave mount root '${root}', want /rpcbind"; return; }
+  wait_healthy "${ctr}" "${host}" || { fail "legacy dir: statd did not register"; return; }
+  logged "${ctr}" "starting rpcbind without warm-start state" || fail "legacy dir: host /run/rpcbind mount not detected"
+  stop_and_check "${ctr}"
+  [[ -z "$(docker exec "${host}" ls -A /hostrun/rpcbind)" ]] \
+    || fail "legacy dir: container wrote state into the host's /run/rpcbind: $(docker exec "${host}" ls -A /hostrun/rpcbind)"
 }
 
 # A host rpcbind owns port 111 and no statd is registered (issue #1499).
@@ -209,16 +249,20 @@ scenario_host_statd_lost() {
 }
 
 # Known limitation: a host rpc.statd started after the container's statd
-# registered with the host rpcbind refuses to start. NFSv3 locking keeps
-# working through the container's statd. This documents the behavior.
+# registered with the host rpcbind refuses to start ("Statd service already
+# running!"), and NFSv3 locking keeps working through the container's statd.
 scenario_host_statd_after() {
   local host="${PREFIX}-host" ctr="${PREFIX}-ctr"
   start_host "${host}" no no yes no
   start_nfs_services "${ctr}" "${host}"
   wait_healthy "${ctr}" "${host}" || { fail "host statd after: container failed"; return; }
   if docker exec "${host}" /usr/sbin/rpc.statd >/dev/null 2>&1; then
-    log "note: host rpc.statd started after the container's statd (known limitation not hit)"
+    fail "host statd after: a host rpc.statd started next to the container's statd"
   fi
+  docker exec "${host}" sh -c '! pidof rpc.statd' >/dev/null 2>&1 \
+    || fail "host statd after: a host rpc.statd is running"
+  docker exec "${ctr}" pidof rpc.statd >/dev/null 2>&1 \
+    || fail "host statd after: the container's rpc.statd is no longer running"
   statd_registered "${host}" || fail "host statd after: no statd registered"
 }
 

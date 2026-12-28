@@ -2,6 +2,7 @@
 
 set -o errexit
 HOST_RPCBIND=no
+RPCBIND_KEEP_STATE=yes
 # Stop rpcbind by process name, not with `service rpcbind stop`: the init script
 # matches /usr/sbin/rpcbind through /proc/<pid>/exe, which root cannot read for
 # the _rpc-owned rpcbind without CAP_SYS_PTRACE (not in the default container
@@ -14,10 +15,29 @@ stop_services() {
   start-stop-daemon --stop --quiet --oknodo --retry=TERM/5/KILL/1 --name rpc.statd 2>/dev/null || true
   service nfs-common stop 2>/dev/null || true
   if [ "$HOST_RPCBIND" != yes ]; then
-    start-stop-daemon --stop --quiet --oknodo --retry=TERM/10/KILL/2 --name rpcbind 2>/dev/null || true
+    if [ "$RPCBIND_KEEP_STATE" = yes ]; then
+      start-stop-daemon --stop --quiet --oknodo --retry=TERM/10/KILL/2 --name rpcbind 2>/dev/null || true
+    else
+      # rpcbind writes its state files whenever it gets SIGTERM (-w only
+      # controls reading them at start), so stop it with SIGKILL when they
+      # would land in the host rpcbind's directory.
+      start-stop-daemon --stop --quiet --oknodo --signal KILL --retry=2 --name rpcbind 2>/dev/null || true
+    fi
   fi
 }
 trap 'stop_services; exit 0' TERM INT
+
+# The node DaemonSet mounts a driver-owned host directory at /run/rpcbind for
+# rpcbind's -w warm-start state. Manifests from earlier releases mounted the
+# host's own /run/rpcbind there instead. Detect that from the mount's source
+# path (field 4 of /proc/self/mountinfo, relative to its filesystem) so this
+# image never reads or writes rpcbind state files in the host rpcbind's
+# directory when it runs with an older manifest.
+rpcbind_dir_is_host_rpcbind() {
+  awk '$5 == "/run/rpcbind" { root = $4 }
+       END { exit !(root == "/rpcbind" || root == "/run/rpcbind" || root == "/var/run/rpcbind") }' \
+    /proc/self/mountinfo 2>/dev/null
+}
 
 # 1. Ensure required runtime directories exist
 mkdir -p /run/sendsigs.omit.d
@@ -37,6 +57,11 @@ else
   mkdir -p /run/rpcbind
   chown _rpc:root /run/rpcbind 2>/dev/null || true
   chmod 0755 /run/rpcbind 2>/dev/null || true
+  if rpcbind_dir_is_host_rpcbind; then
+    echo "/run/rpcbind is the host's rpcbind directory (older manifest); starting rpcbind without warm-start state"
+    RPCBIND_KEEP_STATE=no
+    sed -i 's/^OPTIONS=.*/OPTIONS=""/' /etc/default/rpcbind 2>/dev/null || true
+  fi
   service rpcbind start || echo "rpcbind start returned non-zero, continuing..."
 fi
 

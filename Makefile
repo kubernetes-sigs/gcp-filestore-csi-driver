@@ -212,9 +212,9 @@ test-k8s-integration:
 
 # Tests deploy/kubernetes/nfs_services_start.sh in Docker under nfs-services
 # conditions (hostNetwork, default capabilities). Requires docker.
-# Override the image with NFS_SERVICES_TEST_IMAGE=<image>.
+# Override the image with NFS_SERVICES_TEST_IMAGE=<image> or IMAGE=<image>.
 test-nfs-services:
-	IMAGE=$(NFS_SERVICES_TEST_IMAGE) ./test/nfs-services/run.sh
+	IMAGE=$(or $(NFS_SERVICES_TEST_IMAGE),$(IMAGE)) ./test/nfs-services/run.sh
 
 init-buildx:
 	docker run --rm --privileged multiarch/qemu-user-static --reset --credential yes --persistent yes
