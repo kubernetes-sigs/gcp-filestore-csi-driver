@@ -358,6 +358,9 @@ func (m *MultishareController) DeleteVolume(ctx context.Context, req *csi.Delete
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if project != m.cloud.Project {
+		return nil, status.Errorf(codes.PermissionDenied, "volume project %q does not match controller project %q", project, m.cloud.Project)
+	}
 	klog.V(4).Infof("DeleteVolume called for multishare with request %+v", req)
 
 	if acquired := m.volumeLocks.TryAcquire(req.VolumeId); !acquired {
@@ -411,6 +414,9 @@ func (m *MultishareController) startAndWaitForInstanceDeleteOrShrink(ctx context
 	if err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
+	if project != m.cloud.Project {
+		return status.Errorf(codes.PermissionDenied, "volume project %q does not match controller project %q", project, m.cloud.Project)
+	}
 
 	// Check whether instance can be shrinked or deleted.
 	workflow, err := m.opsManager.checkAndStartInstanceDeleteOrShrinkWorkflow(ctx, &file.MultishareInstance{
@@ -462,6 +468,9 @@ func (m *MultishareController) ControllerExpandVolume(ctx context.Context, req *
 	_, project, location, instanceName, shareName, err := parseMultishareVolId(req.VolumeId)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if project != m.cloud.Project {
+		return nil, status.Errorf(codes.PermissionDenied, "volume project %q does not match controller project %q", project, m.cloud.Project)
 	}
 
 	klog.Infof("ControllerExpandVolume called for multishare with request %+v", req)
