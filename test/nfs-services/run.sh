@@ -185,20 +185,36 @@ scenario_own_rpcbind() {
 # mounted with volume-subpath=rpcbind gives the mount the same source path
 # ("/rpcbind" in /proc/self/mountinfo) as a hostPath of the host's /run/rpcbind.
 scenario_legacy_host_rpcbind_dir() {
-  local host="${PREFIX}-host" ctr="${PREFIX}-ctr" vol="${PREFIX}-run" root
+  local host="${PREFIX}-host" ctr="${PREFIX}-ctr" vol="${PREFIX}-run" root before after cmdline
   docker volume create --driver local --opt type=tmpfs --opt device=tmpfs --opt o=size=4m "${vol}" >/dev/null
   # The "host" keeps the tmpfs mounted and holds its rpcbind directory.
   docker run -d --name "${host}" -v "${vol}:/hostrun" --entrypoint sh "${IMAGE}" \
     -c 'mkdir -p /hostrun/rpcbind && exec sleep infinity' >/dev/null
   wait_for "${host}" 'test -d /hostrun/rpcbind' || { fail "legacy dir: host container did not start"; return; }
+  # Give the host directory real warm-start files, as a host rpcbind leaves
+  # them: run rpcbind -w in its own network namespace and stop it with SIGTERM.
+  docker run --rm --mount "type=volume,src=${vol},dst=/run/rpcbind,volume-subpath=rpcbind" \
+    --entrypoint sh "${IMAGE}" -c \
+    'chown _rpc:root /run/rpcbind && /usr/sbin/rpcbind -w -f & p=$!; sleep 1; kill -TERM $p; wait $p; true' >/dev/null 2>&1
+  before="$(docker exec "${host}" sh -c 'cd /hostrun/rpcbind && md5sum rpcbind.xdr portmap.xdr' 2>/dev/null || true)"
+  [[ -n "${before}" ]] || { fail "legacy dir: test setup could not create host warm-start files"; return; }
   start_nfs_services "${ctr}" "${host}" "type=volume,src=${vol},dst=/run/rpcbind,volume-subpath=rpcbind"
   root="$(docker exec "${ctr}" awk '$5 == "/run/rpcbind" { print $4 }' /proc/self/mountinfo 2>/dev/null || true)"
   [[ "${root}" == /rpcbind ]] || { fail "legacy dir: test setup gave mount root '${root}', want /rpcbind"; return; }
   wait_healthy "${ctr}" "${host}" || { fail "legacy dir: statd did not register"; return; }
   logged "${ctr}" "starting rpcbind without warm-start state" || fail "legacy dir: host /run/rpcbind mount not detected"
+  # rpcbind must not run with -w, which would load (and delete) the host
+  # rpcbind's state files at start.
+  cmdline="$(docker exec "${ctr}" sh -c 'tr "\0" " " </proc/$(pidof rpcbind)/cmdline' 2>/dev/null || true)"
+  [[ -n "${cmdline}" ]] || fail "legacy dir: could not read rpcbind's command line"
+  [[ " ${cmdline} " != *" -w "* ]] || fail "legacy dir: rpcbind runs with -w: ${cmdline}"
   stop_and_check "${ctr}"
-  [[ -z "$(docker exec "${host}" ls -A /hostrun/rpcbind)" ]] \
-    || fail "legacy dir: container wrote state into the host's /run/rpcbind: $(docker exec "${host}" ls -A /hostrun/rpcbind)"
+  # The host rpcbind's files must be neither read (consumed) nor rewritten.
+  after="$(docker exec "${host}" sh -c 'cd /hostrun/rpcbind && md5sum rpcbind.xdr portmap.xdr' 2>/dev/null || true)"
+  [[ "${after}" == "${before}" ]] \
+    || fail "legacy dir: the host's warm-start files changed: before [${before}] after [${after}]"
+  [[ "$(docker exec "${host}" ls -A /hostrun/rpcbind | sort | tr '\n' ' ')" == "portmap.xdr rpcbind.xdr " ]] \
+    || fail "legacy dir: unexpected files in the host's /run/rpcbind: $(docker exec "${host}" ls -A /hostrun/rpcbind)"
 }
 
 # A host rpcbind owns port 111 and no statd is registered (issue #1499).
