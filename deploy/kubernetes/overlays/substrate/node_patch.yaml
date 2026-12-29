@@ -4,6 +4,11 @@
 # 1. role: node-plugin label
 #    - Differentiates Node DaemonSet pods from Controller Deployment pods so that the
 #      csi-filestore-controller Service does not route gRPC controller requests to nodes.
+#    - deploy.sh selects the DaemonSet by this label to update it on every node before the
+#      controller, so keep it on the DaemonSet only (controller_rollout_test.go checks this).
+#      If the DaemonSet newly depends on another object (a ServiceAccount, ConfigMap,
+#      PriorityClass or RBAC), label that object too and update the test, or the node-first
+#      rollout can't finish.
 #
 # 2. Bidirectional Mount Propagation (/var/lib/ateom-gvisor and /var/lib/ate)
 #    - Substrate's node agent asks the CSI node plugin to mount actor volumes under its
