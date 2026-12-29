@@ -749,18 +749,15 @@ func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *Serv
 	if after == nil {
 		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to get instance %s after resize", instanceuri))
 	}
-	if len(after.FileShares) != 1 || after.FileShares[0] == nil {
-		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("instance %s does not have exactly one valid file share after resize (got %d)", instanceuri, len(after.FileShares)))
+	instance, err := cloudInstanceToServiceInstance(after)
+	if err != nil {
+		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to convert instance %s after resize: %w", instanceuri, err))
 	}
 	// Only log if the export options are gone: the resize is already done, a
 	// retry would not restore them, and they may have been removed on purpose.
 	if len(current.FileShares[0].NfsExportOptions) > 0 && len(after.FileShares[0].NfsExportOptions) == 0 {
 		klog.Errorf("Instance %s has no NFS export options after resize (had %d rule(s) before resize); check that its access rules are as intended",
 			instanceuri, len(current.FileShares[0].NfsExportOptions))
-	}
-	instance, err := cloudInstanceToServiceInstance(after)
-	if err != nil {
-		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to convert instance %s after resize: %w", instanceuri, err))
 	}
 	klog.V(4).Infof("After resize got instance %#v", instance)
 	return instance, nil
