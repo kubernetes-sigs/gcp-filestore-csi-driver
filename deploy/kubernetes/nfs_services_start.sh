@@ -31,8 +31,8 @@ trap 'stop_services; exit 0' TERM INT
 # rpcbind's -w warm-start state. Manifests from earlier releases mounted the
 # host's own /run/rpcbind there instead. Detect that from the mount's source
 # path (field 4 of /proc/self/mountinfo, relative to its filesystem) so this
-# image never reads or writes rpcbind state files in the host rpcbind's
-# directory when it runs with an older manifest.
+# image never changes the ownership of the host rpcbind's directory, or reads
+# or writes rpcbind state files in it, when it runs with an older manifest.
 rpcbind_dir_is_host_rpcbind() {
   awk '$5 == "/run/rpcbind" { root = $4 }
        END { exit !(root == "/rpcbind" || root == "/run/rpcbind" || root == "/var/run/rpcbind") }' \
@@ -52,16 +52,19 @@ if rpcinfo -p 127.0.0.1 >/dev/null 2>&1; then
     HOST_RPCBIND=yes
     echo "using the host rpcbind on port 111"
   fi
+elif rpcbind_dir_is_host_rpcbind; then
+  # Leave the host's directory as it is: the image's _rpc user can be a
+  # different user on the host. Start rpcbind directly, without -w, since the
+  # init script requires /run/rpcbind to be owned by _rpc.
+  echo "/run/rpcbind is the host's rpcbind directory (older manifest); starting rpcbind without warm-start state"
+  RPCBIND_KEEP_STATE=no
+  start-stop-daemon --start --quiet --oknodo --exec /usr/sbin/rpcbind \
+    || echo "rpcbind start returned non-zero, continuing..."
 else
   # Only touch /run/rpcbind when this container runs rpcbind.
   mkdir -p /run/rpcbind
   chown _rpc:root /run/rpcbind 2>/dev/null || true
   chmod 0755 /run/rpcbind 2>/dev/null || true
-  if rpcbind_dir_is_host_rpcbind; then
-    echo "/run/rpcbind is the host's rpcbind directory (older manifest); starting rpcbind without warm-start state"
-    RPCBIND_KEEP_STATE=no
-    sed -i 's/^OPTIONS=.*/OPTIONS=""/' /etc/default/rpcbind 2>/dev/null || true
-  fi
   service rpcbind start || echo "rpcbind start returned non-zero, continuing..."
 fi
 
