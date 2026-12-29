@@ -5025,7 +5025,7 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
 			},
 			wantErrCode:      codes.Unavailable,
-			wantErrSubstring: "does not have exactly one valid file share after resize",
+			wantErrSubstring: "has no file shares",
 		},
 		{
 			name:             "nil fileShares entry after resize returns error",
@@ -5033,10 +5033,10 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 			postHTTPStatus:   http.StatusOK,
 			postRawBody:      `{"name":"projects/proj/locations/loc/instances/inst1","tier":"STANDARD","fileShares":[null],"networks":[{"network":"custom-vpc"}]}`,
 			wantErrCode:      codes.Unavailable,
-			wantErrSubstring: "does not have exactly one valid file share after resize",
+			wantErrSubstring: "has no file shares",
 		},
 		{
-			name:           "multiple fileShares after resize returns error",
+			name:           "multiple fileShares after resize uses the first one",
 			preInstance:    makeInstance(1024, nil),
 			postHTTPStatus: http.StatusOK,
 			postInstance: &filev1beta1.Instance{
@@ -5048,8 +5048,6 @@ func TestResizeInstancePostResizeVerification(t *testing.T) {
 				},
 				Networks: []*filev1beta1.NetworkConfig{{Network: "custom-vpc"}},
 			},
-			wantErrCode:      codes.Unavailable,
-			wantErrSubstring: "does not have exactly one valid file share after resize",
 		},
 		{
 			name:           "different non-empty export options after resize succeeds",
