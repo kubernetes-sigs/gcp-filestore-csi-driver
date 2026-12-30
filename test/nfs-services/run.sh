@@ -37,7 +37,7 @@ readonly REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly IMAGE="${IMAGE:-registry.k8s.io/cloud-provider-gcp/gcp-filestore-csi-driver:v1.14.5}"
 readonly SCRIPT="$(cd "$(dirname "${SCRIPT:-${REPO_ROOT}/deploy/kubernetes/nfs_services_start.sh}")" && pwd)/$(basename "${SCRIPT:-nfs_services_start.sh}")"
 readonly PREFIX="nfs-services-test-$$"
-readonly ALL_SCENARIOS=(own_rpcbind no_rpcbind_mount legacy_host_rpcbind_dir legacy_host_run_dir unknown_rpcbind_mount legacy_host_rpcbind_dir_host_rpcbind legacy_statd_fails host_rpcbind host_rpcbind_ipv6_off host_rpcbind_ipv4_only host_statd host_statd_lost host_statd_after)
+readonly ALL_SCENARIOS=(rpcbind_dir_kind own_rpcbind no_rpcbind_mount legacy_host_rpcbind_dir legacy_host_run_dir unknown_rpcbind_mount legacy_host_rpcbind_dir_host_rpcbind legacy_statd_fails host_rpcbind host_rpcbind_ipv6_off host_rpcbind_ipv4_only host_statd host_statd_lost host_statd_after)
 
 WORKDIR=""
 RPCDIR=""
@@ -236,7 +236,9 @@ host_xdr_state() {
 #                 the script doesn't recognize
 #   UID:GID MODE: owner and mode of the host's rpcbind directory
 #   HOST_RPCBIND=yes: a host rpcbind owns port 111
-#   STATD_FAILS=yes: rpc.statd can't start, so the script takes its failure exit
+#   STATD_FAILS: no; exit1 (rpc.statd exits 1, so `service nfs-common start`
+#     fails and errexit ends the script); noregister (rpc.statd exits 0
+#     without registering, so the script retries and takes its failure exit)
 host_dir_common() {
   local name="$1" kind="$2" want="$3 $4" host_rpcbind="$5" statd_fails="$6"
   local host="${PREFIX}-host-$1" ctr="${PREFIX}-ctr-$1" vol="${PREFIX}-run-$1"
@@ -278,19 +280,25 @@ host_dir_common() {
   docker exec "${host}" chmod "$4" /hostrun/rpcbind
   owner="$(docker exec "${host}" stat -c '%u:%g %a' /hostrun/rpcbind)"
   [[ "${owner}" == "${want}" ]] || { fail "${name}: test setup gave owner '${owner}', want '${want}'"; return; }
-  if [[ "${statd_fails}" == yes ]]; then
-    printf '#!/bin/sh\nexit 1\n' >"${WORKDIR}/rpc.statd"
+  if [[ "${statd_fails}" != no ]]; then
+    printf '#!/bin/sh\necho "test rpc.statd stub ran" >&2\nexit %s\n' "$([[ "${statd_fails}" == exit1 ]] && echo 1 || echo 0)" >"${WORKDIR}/rpc.statd"
     chmod 0755 "${WORKDIR}/rpc.statd"
     extra=(-v "${WORKDIR}/rpc.statd:/usr/sbin/rpc.statd:ro")
   fi
   start_nfs_services "${ctr}" "${host}" "${mount}" ${extra[@]+"${extra[@]}"}
-  if [[ "${statd_fails}" == yes ]]; then
-    for i in $(seq 1 40); do
+  if [[ "${statd_fails}" != no ]]; then
+    for i in $(seq 1 60); do
       [[ "$(docker inspect -f '{{.State.Running}}' "${ctr}")" == true ]] || break
       sleep 0.5
     done
     state="$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "${ctr}")"
-    [[ "${state}" =~ ^false\ [1-9] ]] || fail "${name}: want the container to exit non-zero when rpc.statd can't start, got '${state}'"
+    [[ "${state}" =~ ^false\ [1-9] ]] || fail "${name}: want the container to exit non-zero when rpc.statd fails, got '${state}'"
+    logged "${ctr}" "test rpc.statd stub ran" || fail "${name}: the rpc.statd stub didn't run"
+    logged "${ctr}" "starting rpcbind without warm-start state" \
+      || fail "${name}: /run/rpcbind not treated as a possible host directory"
+    if [[ "${statd_fails}" == noregister ]]; then
+      logged "${ctr}" "DIAGNOSTIC FAILURE" || fail "${name}: the script didn't take its registration-failure exit"
+    fi
   else
     root="$(docker exec "${ctr}" awk '$5 == "/run/rpcbind" || $5 == "/run" { m = $5 " " $4 } END { print m }' /proc/self/mountinfo 2>/dev/null || true)"
     [[ "${root}" == "${expect}" ]] || { fail "${name}: test setup gave mount '${root}', want '${expect}'"; return; }
@@ -332,9 +340,49 @@ scenario_legacy_host_run_dir() { host_dir_common run-dir run "4242:4243" 750 no 
 scenario_unknown_rpcbind_mount() { host_dir_common fs-root root "4242:4243" 750 no no; }
 # The host's /run/rpcbind at /run/rpcbind and a host rpcbind on port 111.
 scenario_legacy_host_rpcbind_dir_host_rpcbind() { host_dir_common host-rpcbind rpcbind "4242:4243" 750 yes no; }
-# The host's /run/rpcbind at /run/rpcbind and rpc.statd can't start: the
-# failure exit leaves the host directory as it is too.
-scenario_legacy_statd_fails() { host_dir_common statd-fails rpcbind "100:0" 755 no yes; }
+# The host's /run/rpcbind at /run/rpcbind and rpc.statd fails, either at start
+# or by never registering: both exits leave the host directory as it is too.
+scenario_legacy_statd_fails() {
+  host_dir_common statd-exit1 rpcbind "100:0" 755 no exit1
+  host_dir_common statd-noregister rpcbind "100:0" 755 no noregister
+}
+
+# rpcbind_dir_kind on mount tables the Docker scenarios can't build. Each case
+# is NAME|WANT|mountinfo lines separated by ";".
+scenario_rpcbind_dir_kind() {
+  local out
+  out="$(docker run --rm -v "${SCRIPT}:/s.sh:ro" --entrypoint bash "${IMAGE}" -c '
+    eval "$(sed -n "/^rpcbind_dir_kind()/,/^}/p" /s.sh | sed "s#/proc/self/mountinfo#/tmp/mi#")"
+    r="1 0 0:1 / / rw - overlay overlay rw"
+    d="2 1 0:2 /gcp-filestore-csi/rpcbind /run/rpcbind rw - tmpfs tmpfs rw"
+    while IFS="|" read -r name want lines; do
+      [ -n "${name}" ] || continue
+      printf "%s\n" "${lines}" | tr ";" "\n" >/tmp/mi
+      got="$(rpcbind_dir_kind 2>/dev/null)" || got="(failed)"
+      [ "${got}" = "${want}" ] || echo "${name}: got [${got}], want [${want}]"
+    done <<EOF
+no mount|container|${r}
+serviceaccount under /run|container|${r};3 1 0:4 / /run/secrets/kubernetes.io/serviceaccount ro - tmpfs tmpfs ro
+driver, host /run is tmpfs|driver /gcp-filestore-csi/rpcbind|${r};${d}
+driver, host /run on rootfs|driver /run/gcp-filestore-csi/rpcbind|${r};2 1 8:1 /run/gcp-filestore-csi/rpcbind /run/rpcbind rw - ext4 /dev/sda1 rw
+v1.14.3-5 host /run/rpcbind|other /run/rpcbind:/rpcbind|${r};2 1 0:2 /rpcbind /run/rpcbind rw - tmpfs tmpfs rw
+host /var/run/rpcbind|other /run/rpcbind:/var/run/rpcbind|${r};2 1 8:1 /var/run/rpcbind /run/rpcbind rw - ext4 /dev/sda1 rw
+v1.14.2 host /run|other /run:/|${r};2 1 0:2 / /run rw - tmpfs tmpfs rw
+filesystem root at /run/rpcbind|other /run/rpcbind:/|${r};2 1 0:3 / /run/rpcbind rw - tmpfs tmpfs rw
+look-alike name|other /run/rpcbind:/x-gcp-filestore-csi/rpcbind|${r};2 1 0:2 /x-gcp-filestore-csi/rpcbind /run/rpcbind rw - tmpfs tmpfs rw
+driver subdirectory|other /run/rpcbind:/gcp-filestore-csi/rpcbind/sub|${r};2 1 0:2 /gcp-filestore-csi/rpcbind/sub /run/rpcbind rw - tmpfs tmpfs rw
+host dir over driver|other /run/rpcbind:/rpcbind|${r};${d};3 1 0:2 /rpcbind /run/rpcbind rw - tmpfs tmpfs rw
+driver over host dir|driver /gcp-filestore-csi/rpcbind|${r};3 1 0:2 /rpcbind /run/rpcbind rw - tmpfs tmpfs rw;${d}
+/run mounted over driver|other /run:/|${r};${d};3 1 0:2 / /run rw - tmpfs tmpfs rw
+driver without a root mount line|driver /gcp-filestore-csi/rpcbind|${d}
+empty mountinfo|other no root mount|
+EOF
+    rm -f /tmp/mi
+    got="$(rpcbind_dir_kind 2>/dev/null)" || got="(failed)"
+    [ "${got}" = "(failed)" ] || echo "unreadable mountinfo: got [${got}], want a failure"
+  ' 2>&1)" || out+=" (docker run failed)"
+  [[ -z "${out}" ]] || fail "rpcbind_dir_kind: ${out}"
+}
 
 # A host rpcbind owns port 111 and no statd is registered (issue #1499).
 host_rpcbind_common() {

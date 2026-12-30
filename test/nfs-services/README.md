@@ -29,13 +29,14 @@ IMAGE=registry.k8s.io/cloud-provider-gcp/gcp-filestore-csi-driver:v1.14.5 \
 
 | Scenario | Node state | Expected |
 |---|---|---|
+| `rpcbind_dir_kind` | (No containers) | The script's mount check classifies 16 cases: the container's own directory, `rpc-run-dir` (host `/run` on tmpfs or on the root filesystem), older manifests, other mounts, overmounts, and an empty or unreadable `/proc/self/mountinfo` |
 | `own_rpcbind` | No host rpcbind | The script starts rpcbind (with `-w`) and rpc.statd. SIGTERM exits 0 and rpcbind writes its warm-start files without an rpc.statd entry (statd stops first); the next start loads them |
-| `no_rpcbind_mount` | No volume at `/run/rpcbind` | The script starts rpcbind with `-w` in the container's own `/run/rpcbind` |
+| `no_rpcbind_mount` | No mount at `/run` or `/run/rpcbind` | The script starts rpcbind with `-w` in the container's own `/run/rpcbind` |
 | `legacy_host_rpcbind_dir` | Older manifest: the host's own `/run/rpcbind` is mounted at `/run/rpcbind`, owned by the image's `_rpc` UID or by an unknown UID | The script runs rpcbind without warm-start state, doesn't read, write or replace state files in the host directory, and leaves its owner and mode unchanged |
 | `legacy_host_run_dir` | v1.14.2 manifest: all of the host's `/run` is mounted at `/run` | Same |
 | `unknown_rpcbind_mount` | A mount at `/run/rpcbind` that isn't `rpc-run-dir` | Same |
 | `legacy_host_rpcbind_dir_host_rpcbind` | Older manifest and a host rpcbind owns port 111 | The script starts rpc.statd on the host rpcbind and leaves the host directory unchanged |
-| `legacy_statd_fails` | Older manifest and rpc.statd can't start | The container exits non-zero and leaves the host directory unchanged |
+| `legacy_statd_fails` | Older manifest and rpc.statd fails to start, or starts without registering | The container exits non-zero (through errexit, or through the script's registration-failure exit) and leaves the host directory unchanged |
 | `host_rpcbind` | Host rpcbind owns port 111, no statd | The script starts rpc.statd on the host rpcbind and leaves `rpc-run-dir` alone |
 | `host_rpcbind_ipv6_off` | Same, IPv6 disabled on lo | Same |
 | `host_rpcbind_ipv4_only` | Same, host rpcbind on IPv4 only | Same |

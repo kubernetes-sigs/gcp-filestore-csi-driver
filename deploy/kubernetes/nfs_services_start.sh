@@ -34,12 +34,14 @@ trap 'stop_services; exit 0' TERM INT
 # /run/rpcbind, or all of the host's /run; any mount this script doesn't
 # recognize may be a host directory too. Prints "container", "driver <root>"
 # or "other <mount point>:<root>" from /proc/self/mountinfo (field 4 is the
-# mount's source path within its filesystem, field 5 the mount point).
+# mount's source path within its filesystem, field 5 the mount point). Of
+# several mounts at one point, the last listed is on top; a /run mount listed
+# after the /run/rpcbind one hides it.
 rpcbind_dir_kind() {
-  awk '$5 == "/" || $5 == "/run" || $5 == "/run/rpcbind" { root[$5] = $4 }
+  awk '$5 == "/" || $5 == "/run" || $5 == "/run/rpcbind" { root[$5] = $4; line[$5] = NR }
        END {
          suffix = "/gcp-filestore-csi/rpcbind"
-         if ("/run/rpcbind" in root) {
+         if (("/run/rpcbind" in root) && !(("/run" in root) && line["/run"] > line["/run/rpcbind"])) {
            r = root["/run/rpcbind"]
            if (length(r) >= length(suffix) && substr(r, length(r) - length(suffix) + 1) == suffix)
              print "driver " r
