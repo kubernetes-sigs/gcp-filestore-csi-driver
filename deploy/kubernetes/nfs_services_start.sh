@@ -33,15 +33,18 @@ trap 'stop_services; exit 0' TERM INT
 # (/run/gcp-filestore-csi/rpcbind). Older manifests mounted the host's own
 # /run/rpcbind, or all of the host's /run; any mount this script doesn't
 # recognize may be a host directory too. Prints "container", "driver <root>"
-# or "other <mount point>:<root>" from /proc/self/mountinfo (field 4 is the
-# mount's source path within its filesystem, field 5 the mount point). Of
-# several mounts at one point, the last listed is on top; a /run mount listed
-# after the /run/rpcbind one hides it.
+# or "other <mount point>:<root>" from /proc/self/mountinfo (field 1 is the
+# mount ID, field 2 its parent's, field 4 the mount's source path within its
+# filesystem, field 5 the mount point). Stacked mounts at /run or
+# /run/rpcbind count as "other"; with mounts at both, the /run/rpcbind one
+# counts only if it is mounted on the /run one, so not hidden by it.
 rpcbind_dir_kind() {
-  awk '$5 == "/" || $5 == "/run" || $5 == "/run/rpcbind" { root[$5] = $4; line[$5] = NR }
+  awk '$5 == "/" || $5 == "/run" || $5 == "/run/rpcbind" { n[$5]++; root[$5] = $4; id[$5] = $1; parent[$5] = $2 }
        END {
          suffix = "/gcp-filestore-csi/rpcbind"
-         if (("/run/rpcbind" in root) && !(("/run" in root) && line["/run"] > line["/run/rpcbind"])) {
+         if (n["/run/rpcbind"] > 1 || n["/run"] > 1) {
+           print "other more than one mount at /run or /run/rpcbind"
+         } else if (("/run/rpcbind" in root) && (!("/run" in root) || parent["/run/rpcbind"] == id["/run"])) {
            r = root["/run/rpcbind"]
            if (length(r) >= length(suffix) && substr(r, length(r) - length(suffix) + 1) == suffix)
              print "driver " r

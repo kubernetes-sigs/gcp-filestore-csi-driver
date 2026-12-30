@@ -29,7 +29,7 @@ IMAGE=registry.k8s.io/cloud-provider-gcp/gcp-filestore-csi-driver:v1.14.5 \
 
 | Scenario | Node state | Expected |
 |---|---|---|
-| `rpcbind_dir_kind` | (No containers) | The script's mount check classifies 16 cases: the container's own directory, `rpc-run-dir` (host `/run` on tmpfs or on the root filesystem), older manifests, other mounts, overmounts, and an empty or unreadable `/proc/self/mountinfo` |
+| `rpcbind_dir_kind` | Synthetic mount tables, no daemons | The script's mount check classifies 19 cases: the container's own directory, `rpc-run-dir` (host `/run` on tmpfs or on the root filesystem), older manifests, other mounts, stacked and hidden mounts, and an empty or unreadable `/proc/self/mountinfo` |
 | `own_rpcbind` | No host rpcbind | The script starts rpcbind (with `-w`) and rpc.statd. SIGTERM exits 0 and rpcbind writes its warm-start files without an rpc.statd entry (statd stops first); the next start loads them |
 | `no_rpcbind_mount` | No mount at `/run` or `/run/rpcbind` | The script starts rpcbind with `-w` in the container's own `/run/rpcbind` |
 | `legacy_host_rpcbind_dir` | Older manifest: the host's own `/run/rpcbind` is mounted at `/run/rpcbind`, owned by the image's `_rpc` UID or by an unknown UID | The script runs rpcbind without warm-start state, doesn't read, write or replace state files in the host directory, and leaves its owner and mode unchanged |

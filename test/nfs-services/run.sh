@@ -371,9 +371,12 @@ v1.14.2 host /run|other /run:/|${r};2 1 0:2 / /run rw - tmpfs tmpfs rw
 filesystem root at /run/rpcbind|other /run/rpcbind:/|${r};2 1 0:3 / /run/rpcbind rw - tmpfs tmpfs rw
 look-alike name|other /run/rpcbind:/x-gcp-filestore-csi/rpcbind|${r};2 1 0:2 /x-gcp-filestore-csi/rpcbind /run/rpcbind rw - tmpfs tmpfs rw
 driver subdirectory|other /run/rpcbind:/gcp-filestore-csi/rpcbind/sub|${r};2 1 0:2 /gcp-filestore-csi/rpcbind/sub /run/rpcbind rw - tmpfs tmpfs rw
-host dir over driver|other /run/rpcbind:/rpcbind|${r};${d};3 1 0:2 /rpcbind /run/rpcbind rw - tmpfs tmpfs rw
-driver over host dir|driver /gcp-filestore-csi/rpcbind|${r};3 1 0:2 /rpcbind /run/rpcbind rw - tmpfs tmpfs rw;${d}
+host dir stacked on driver|other more than one mount at /run or /run/rpcbind|${r};${d};3 2 0:2 /rpcbind /run/rpcbind rw - tmpfs tmpfs rw
+driver stacked on host dir|other more than one mount at /run or /run/rpcbind|${r};2 1 0:2 /rpcbind /run/rpcbind rw - tmpfs tmpfs rw;3 2 0:2 /gcp-filestore-csi/rpcbind /run/rpcbind rw - tmpfs tmpfs rw
+two mounts at /run|other more than one mount at /run or /run/rpcbind|${r};2 1 0:2 / /run rw - tmpfs tmpfs rw;3 2 0:5 / /run rw - tmpfs tmpfs rw
 /run mounted over driver|other /run:/|${r};${d};3 1 0:2 / /run rw - tmpfs tmpfs rw
+driver mounted on a /run mount|driver /gcp-filestore-csi/rpcbind|${r};2 1 0:2 / /run rw - tmpfs tmpfs rw;3 2 0:2 /gcp-filestore-csi/rpcbind /run/rpcbind rw - tmpfs tmpfs rw
+driver hidden under a /run mount|other /run:/|${r};2 1 0:2 / /run rw - tmpfs tmpfs rw;3 1 0:2 /gcp-filestore-csi/rpcbind /run/rpcbind rw - tmpfs tmpfs rw
 driver without a root mount line|driver /gcp-filestore-csi/rpcbind|${d}
 empty mountinfo|other no root mount|
 EOF
