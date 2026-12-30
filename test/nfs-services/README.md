@@ -9,7 +9,10 @@ DaemonSet:
   namespaces, like a node and a hostNetwork pod.
 - **Default container capabilities** (no `CAP_SYS_PTRACE`), plus `no-new-privileges`,
   which is stricter than the manifest.
-- **`rpc-run-dir`:** a temporary directory is bind-mounted at `/run/rpcbind`.
+- **`rpc-run-dir`:** a temporary directory ending in `gcp-filestore-csi/rpcbind`,
+  like the manifest's hostPath, is bind-mounted at `/run/rpcbind`. The script
+  keeps rpcbind's warm-start state only there or in the container's own
+  `/run/rpcbind`.
 
 The script under test is bind-mounted over `/nfs_services_start.sh`, so the image
 only provides the `rpcbind` and `nfs-common` packages. The default image is a
@@ -26,8 +29,13 @@ IMAGE=registry.k8s.io/cloud-provider-gcp/gcp-filestore-csi-driver:v1.14.5 \
 
 | Scenario | Node state | Expected |
 |---|---|---|
-| `own_rpcbind` | No host rpcbind | The script starts rpcbind and rpc.statd. SIGTERM exits 0 and rpcbind writes its warm-start files without an rpc.statd entry (statd stops first); the next start loads them |
-| `legacy_host_rpcbind_dir` | Older manifest: the host's own `/run/rpcbind` is mounted at `/run/rpcbind` | The script runs rpcbind without warm-start state, writes no state files into the host directory, and leaves its owner and mode unchanged |
+| `own_rpcbind` | No host rpcbind | The script starts rpcbind (with `-w`) and rpc.statd. SIGTERM exits 0 and rpcbind writes its warm-start files without an rpc.statd entry (statd stops first); the next start loads them |
+| `no_rpcbind_mount` | No volume at `/run/rpcbind` | The script starts rpcbind with `-w` in the container's own `/run/rpcbind` |
+| `legacy_host_rpcbind_dir` | Older manifest: the host's own `/run/rpcbind` is mounted at `/run/rpcbind`, owned by the image's `_rpc` UID or by an unknown UID | The script runs rpcbind without warm-start state, doesn't read, write or replace state files in the host directory, and leaves its owner and mode unchanged |
+| `legacy_host_run_dir` | v1.14.2 manifest: all of the host's `/run` is mounted at `/run` | Same |
+| `unknown_rpcbind_mount` | A mount at `/run/rpcbind` that isn't `rpc-run-dir` | Same |
+| `legacy_host_rpcbind_dir_host_rpcbind` | Older manifest and a host rpcbind owns port 111 | The script starts rpc.statd on the host rpcbind and leaves the host directory unchanged |
+| `legacy_statd_fails` | Older manifest and rpc.statd can't start | The container exits non-zero and leaves the host directory unchanged |
 | `host_rpcbind` | Host rpcbind owns port 111, no statd | The script starts rpc.statd on the host rpcbind and leaves `rpc-run-dir` alone |
 | `host_rpcbind_ipv6_off` | Same, IPv6 disabled on lo | Same |
 | `host_rpcbind_ipv4_only` | Same, host rpcbind on IPv4 only | Same |

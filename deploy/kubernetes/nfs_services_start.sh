@@ -27,16 +27,32 @@ stop_services() {
 }
 trap 'stop_services; exit 0' TERM INT
 
-# The node DaemonSet mounts a driver-owned host directory at /run/rpcbind for
-# rpcbind's -w warm-start state. Manifests from earlier releases mounted the
-# host's own /run/rpcbind there instead. Detect that from the mount's source
-# path (field 4 of /proc/self/mountinfo, relative to its filesystem) so this
-# image never changes the ownership of the host rpcbind's directory, or reads
-# or writes rpcbind state files in it, when it runs with an older manifest.
-rpcbind_dir_is_host_rpcbind() {
-  awk '$5 == "/run/rpcbind" { root = $4 }
-       END { exit !(root == "/rpcbind" || root == "/run/rpcbind" || root == "/var/run/rpcbind") }' \
-    /proc/self/mountinfo 2>/dev/null
+# rpcbind keeps its -w warm-start state in /run/rpcbind. Use that only when
+# the directory is the container's own (nothing mounted over it) or the
+# driver-owned host directory that the node DaemonSet mounts there
+# (/run/gcp-filestore-csi/rpcbind). Older manifests mounted the host's own
+# /run/rpcbind, or all of the host's /run; any mount this script doesn't
+# recognize may be a host directory too. Prints "container", "driver <root>"
+# or "other <mount point>:<root>" from /proc/self/mountinfo (field 4 is the
+# mount's source path within its filesystem, field 5 the mount point).
+rpcbind_dir_kind() {
+  awk '$5 == "/" || $5 == "/run" || $5 == "/run/rpcbind" { root[$5] = $4 }
+       END {
+         suffix = "/gcp-filestore-csi/rpcbind"
+         if ("/run/rpcbind" in root) {
+           r = root["/run/rpcbind"]
+           if (length(r) >= length(suffix) && substr(r, length(r) - length(suffix) + 1) == suffix)
+             print "driver " r
+           else
+             print "other /run/rpcbind:" r
+         } else if ("/run" in root) {
+           print "other /run:" root["/run"]
+         } else if ("/" in root) {
+           print "container"
+         } else {
+           print "other no root mount"
+         }
+       }' /proc/self/mountinfo
 }
 
 # 1. Ensure required runtime directories exist
@@ -52,20 +68,26 @@ if rpcinfo -p 127.0.0.1 >/dev/null 2>&1; then
     HOST_RPCBIND=yes
     echo "using the host rpcbind on port 111"
   fi
-elif rpcbind_dir_is_host_rpcbind; then
-  # Leave the host's directory as it is: the image's _rpc user can be a
-  # different user on the host. Start rpcbind directly, without -w, since the
-  # init script requires /run/rpcbind to be owned by _rpc.
-  echo "/run/rpcbind is the host's rpcbind directory (older manifest); starting rpcbind without warm-start state"
-  RPCBIND_KEEP_STATE=no
-  start-stop-daemon --start --quiet --oknodo --exec /usr/sbin/rpcbind \
-    || echo "rpcbind start returned non-zero, continuing..."
 else
-  # Only touch /run/rpcbind when this container runs rpcbind.
-  mkdir -p /run/rpcbind
-  chown _rpc:root /run/rpcbind 2>/dev/null || true
-  chmod 0755 /run/rpcbind 2>/dev/null || true
-  service rpcbind start || echo "rpcbind start returned non-zero, continuing..."
+  RPCBIND_DIR=$(rpcbind_dir_kind 2>/dev/null) || RPCBIND_DIR="other (cannot read /proc/self/mountinfo)"
+  case "$RPCBIND_DIR" in
+    container | driver\ *)
+      mkdir -p /run/rpcbind
+      chown _rpc:root /run/rpcbind 2>/dev/null || true
+      chmod 0755 /run/rpcbind 2>/dev/null || true
+      service rpcbind start || echo "rpcbind start returned non-zero, continuing..."
+      ;;
+    *)
+      # Possibly a host directory: leave it as it is (the image's _rpc user
+      # can be a different user on the host) and keep rpcbind's state out of
+      # it. Start rpcbind directly, without -w, since the init script
+      # requires /run/rpcbind to be owned by _rpc.
+      echo "/run/rpcbind is not the driver's state directory ($RPCBIND_DIR), for example with an older manifest; starting rpcbind without warm-start state and leaving the directory unchanged"
+      RPCBIND_KEEP_STATE=no
+      start-stop-daemon --start --quiet --oknodo --exec /usr/sbin/rpcbind \
+        || echo "rpcbind start returned non-zero, continuing..."
+      ;;
+  esac
 fi
 
 # 3. Check if statd is already registered (existing node mount)

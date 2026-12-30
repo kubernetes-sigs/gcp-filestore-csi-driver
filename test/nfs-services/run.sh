@@ -37,9 +37,10 @@ readonly REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly IMAGE="${IMAGE:-registry.k8s.io/cloud-provider-gcp/gcp-filestore-csi-driver:v1.14.5}"
 readonly SCRIPT="$(cd "$(dirname "${SCRIPT:-${REPO_ROOT}/deploy/kubernetes/nfs_services_start.sh}")" && pwd)/$(basename "${SCRIPT:-nfs_services_start.sh}")"
 readonly PREFIX="nfs-services-test-$$"
-readonly ALL_SCENARIOS=(own_rpcbind legacy_host_rpcbind_dir host_rpcbind host_rpcbind_ipv6_off host_rpcbind_ipv4_only host_statd host_statd_lost host_statd_after)
+readonly ALL_SCENARIOS=(own_rpcbind no_rpcbind_mount legacy_host_rpcbind_dir legacy_host_run_dir unknown_rpcbind_mount legacy_host_rpcbind_dir_host_rpcbind legacy_statd_fails host_rpcbind host_rpcbind_ipv6_off host_rpcbind_ipv4_only host_statd host_statd_lost host_statd_after)
 
 WORKDIR=""
+RPCDIR=""
 FAILURES=0
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
@@ -98,15 +99,24 @@ logged() {
   grep -qF "$2" <<<"${out}"
 }
 
-# start_nfs_services NAME HOST [MOUNT]: MOUNT is a docker --mount spec for
-# /run/rpcbind (default: bind-mount ${WORKDIR}/rpcbind, like rpc-run-dir).
+# start_nfs_services NAME HOST [MOUNT [DOCKER_ARG...]]: MOUNT is a docker
+# --mount spec for /run/rpcbind (default: bind-mount ${RPCDIR}, like
+# rpc-run-dir), or "none" for no mount there.
 start_nfs_services() {
-  local mount="${3:-type=bind,src=${WORKDIR}/rpcbind,dst=/run/rpcbind}"
-  docker run -d --name "$1" --network "container:$2" \
+  local name="$1" host="$2" mount="${3:-type=bind,src=${RPCDIR},dst=/run/rpcbind}"
+  local args=()
+  [[ "${mount}" == none ]] || args+=(--mount "${mount}")
+  args+=("${@:4}")
+  docker run -d --name "${name}" --network "container:${host}" \
     --security-opt no-new-privileges \
     -v "${SCRIPT}:/nfs_services_start.sh:ro" \
-    --mount "${mount}" \
+    ${args[@]+"${args[@]}"} \
     --entrypoint /bin/sh "${IMAGE}" /nfs_services_start.sh >/dev/null
+}
+
+# rpcbind_cmdline NAME: command line of the one rpcbind in container NAME.
+rpcbind_cmdline() {
+  docker exec "$1" sh -c 'p=$(pidof rpcbind) && case "$p" in "" | *[!0-9]*) exit 1 ;; esac && tr "\0" " " </proc/$p/cmdline'
 }
 
 # xdr_has_statd DIR: rpcbind's warm-start files in host directory DIR contain
@@ -148,9 +158,13 @@ stop_and_check() {
   (( end - start < 15 )) || fail "$1: took $((end - start))s to stop, want < 15s"
 }
 
+# rpc-run-dir. Like the manifest's hostPath (/run/gcp-filestore-csi/rpcbind),
+# its path ends in gcp-filestore-csi/rpcbind, which the script requires before
+# it keeps warm-start state there.
 new_workdir() {
   WORKDIR="$(mktemp -d)"
-  mkdir -p "${WORKDIR}/rpcbind"
+  RPCDIR="${WORKDIR}/gcp-filestore-csi/rpcbind"
+  mkdir -p "${RPCDIR}"
 }
 
 # --- scenarios ---------------------------------------------------------------
@@ -163,93 +177,171 @@ scenario_own_rpcbind() {
   start_host "${host}" no no no no
   start_nfs_services "${ctr}" "${host}"
   wait_healthy "${ctr}" "${host}" || { fail "own rpcbind: statd did not register"; return; }
+  ! logged "${ctr}" "without warm-start state" || fail "own rpcbind: rpc-run-dir not recognized as the driver's state directory"
+  [[ " $(rpcbind_cmdline "${ctr}" 2>/dev/null) " == *" -w "* ]] || fail "own rpcbind: rpcbind does not run with -w"
   stop_and_check "${ctr}"
-  if [[ -s "${WORKDIR}/rpcbind/rpcbind.xdr" && -s "${WORKDIR}/rpcbind/portmap.xdr" ]]; then
+  if [[ -s "${RPCDIR}/rpcbind.xdr" && -s "${RPCDIR}/portmap.xdr" ]]; then
     # rpc.statd must be stopped (and unregistered) before rpcbind writes its
     # state, or the next start would restore a registration for a dead statd.
-    ! xdr_has_statd "${WORKDIR}/rpcbind" \
+    ! xdr_has_statd "${RPCDIR}" \
       || fail "own rpcbind: warm-start files contain an rpc.statd registration (rpcbind stopped before statd)"
   else
-    fail "own rpcbind: no warm-start files after SIGTERM: $(ls -A "${WORKDIR}/rpcbind")"
+    fail "own rpcbind: no warm-start files after SIGTERM: $(ls -A "${RPCDIR}")"
   fi
   docker rm -f "${ctr}" >/dev/null
   start_nfs_services "${ctr}" "${host}"
   wait_healthy "${ctr}" "${host}" || fail "own rpcbind: restart with warm-start state failed"
-  [[ ! -e "${WORKDIR}/rpcbind/rpcbind.xdr" && ! -e "${WORKDIR}/rpcbind/portmap.xdr" ]] \
-    || fail "own rpcbind: warm-start files were not loaded on restart: $(ls -A "${WORKDIR}/rpcbind")"
+  [[ ! -e "${RPCDIR}/rpcbind.xdr" && ! -e "${RPCDIR}/portmap.xdr" ]] \
+    || fail "own rpcbind: warm-start files were not loaded on restart: $(ls -A "${RPCDIR}")"
 }
 
-# Older manifests mounted the host's own /run/rpcbind at /run/rpcbind. The
-# container must then run rpcbind without warm-start state, so it never writes
-# (or reads) state files in the host rpcbind's directory, and must not change
-# the directory's owner or mode: the image's _rpc user can be another user on
-# the host. A tmpfs volume mounted with volume-subpath=rpcbind gives the mount
-# the same source path ("/rpcbind" in /proc/self/mountinfo) as a hostPath of
-# the host's /run/rpcbind. Two host directory owners:
-#   - the host's rpc user has the image's _rpc UID, so the container's rpcbind
-#     could read and write the host's state files;
-#   - a host user the image doesn't know, with a mode the image's _rpc user
-#     can't use.
-scenario_legacy_host_rpcbind_dir() {
-  legacy_host_rpcbind_dir_common "100:0" 755 same-uid
-  legacy_host_rpcbind_dir_common "4242:4243" 750 other-uid
+# No volume at /run/rpcbind (manifests without rpc-run-dir): the directory is
+# the container's own, so rpcbind runs with -w.
+scenario_no_rpcbind_mount() {
+  local host="${PREFIX}-host" ctr="${PREFIX}-ctr"
+  start_host "${host}" no no no no
+  start_nfs_services "${ctr}" "${host}" none
+  wait_healthy "${ctr}" "${host}" || { fail "no mount: statd did not register"; return; }
+  ! logged "${ctr}" "without warm-start state" || fail "no mount: the container's own /run/rpcbind not recognized"
+  [[ " $(rpcbind_cmdline "${ctr}" 2>/dev/null) " == *" -w "* ]] || fail "no mount: rpcbind does not run with -w"
+  stop_and_check "${ctr}"
 }
+
+# Older manifests mounted a host directory over /run/rpcbind: the host's own
+# /run/rpcbind (v1.14.3 to v1.14.5) or all of the host's /run (v1.14.2). The
+# script keeps warm-start state only in the container's own /run/rpcbind or
+# the driver's rpc-run-dir, and treats any other mount as a possible host
+# directory: it runs rpcbind without warm-start state, so it never reads or
+# writes state files there, and leaves the directory's owner and mode as they
+# are (the image's _rpc user can be another user on the host). A tmpfs volume
+# stands in for the host's /run; the "host" container keeps it mounted at
+# /hostrun.
 
 # host_xdr_state HOST: content, inode and mtime of the warm-start files in the
-# host container's /hostrun/rpcbind. A rewrite by the same rpcbind can leave
-# the content unchanged, so the inode and mtime show it.
+# host container's /hostrun/rpcbind, or nothing (and non-zero) if any of them
+# can't be read. A rewrite by the same rpcbind can leave the content
+# unchanged, so the inode and mtime show it. XDR_STATE_RE matches a complete
+# state (two checksums, two stat lines).
+readonly XDR_STATE_RE='^([^;]+;){4}$'
 host_xdr_state() {
-  docker exec "$1" sh -c 'cd /hostrun/rpcbind && md5sum rpcbind.xdr portmap.xdr && stat -c "%n %i %y" rpcbind.xdr portmap.xdr' 2>/dev/null \
-    | tr '\n' ';' || true
+  docker exec "$1" sh -c 'cd /hostrun/rpcbind && s=$(md5sum rpcbind.xdr portmap.xdr && stat -c "%n %i %y" rpcbind.xdr portmap.xdr) && printf "%s\n" "$s"' 2>/dev/null \
+    | tr '\n' ';'
 }
 
-# legacy_host_rpcbind_dir_common UID:GID MODE LABEL
-legacy_host_rpcbind_dir_common() {
-  local want="$1 $2" label="legacy dir ($3)"
-  local host="${PREFIX}-host-$3" ctr="${PREFIX}-ctr-$3" vol="${PREFIX}-run-$3" root before after cmdline owner
+# host_dir_common NAME KIND UID:GID MODE HOST_RPCBIND STATD_FAILS
+#   KIND rpcbind: the host's /run/rpcbind at /run/rpcbind (volume-subpath gives
+#                 mount root "/rpcbind", as for a hostPath of /run/rpcbind)
+#        run:     all of the host's /run at /run (mount root "/")
+#        root:    a whole filesystem at /run/rpcbind (mount root "/"), a mount
+#                 the script doesn't recognize
+#   UID:GID MODE: owner and mode of the host's rpcbind directory
+#   HOST_RPCBIND=yes: a host rpcbind owns port 111
+#   STATD_FAILS=yes: rpc.statd can't start, so the script takes its failure exit
+host_dir_common() {
+  local name="$1" kind="$2" want="$3 $4" host_rpcbind="$5" statd_fails="$6"
+  local host="${PREFIX}-host-$1" ctr="${PREFIX}-ctr-$1" vol="${PREFIX}-run-$1"
+  local hostmnt seed mount expect cmd root before after owner cmdline state i
+  local extra=()
+  case "${kind}" in
+    rpcbind)
+      hostmnt="${vol}:/hostrun"
+      seed="type=volume,src=${vol},dst=/run/rpcbind,volume-subpath=rpcbind"
+      mount="${seed}" expect="/run/rpcbind /rpcbind" ;;
+    run)
+      hostmnt="${vol}:/hostrun"
+      seed="type=volume,src=${vol},dst=/run/rpcbind,volume-subpath=rpcbind"
+      mount="type=volume,src=${vol},dst=/run" expect="/run /" ;;
+    root)
+      hostmnt="${vol}:/hostrun/rpcbind"
+      seed="type=volume,src=${vol},dst=/run/rpcbind"
+      mount="${seed}" expect="/run/rpcbind /" ;;
+  esac
   docker volume create --driver local --opt type=tmpfs --opt device=tmpfs --opt o=size=4m "${vol}" >/dev/null
-  # The "host" keeps the tmpfs mounted and holds its rpcbind directory.
-  docker run -d --name "${host}" -v "${vol}:/hostrun" --entrypoint sh "${IMAGE}" \
-    -c 'mkdir -p /hostrun/rpcbind && exec sleep infinity' >/dev/null
-  wait_for "${host}" 'test -d /hostrun/rpcbind' || { fail "${label}: host container did not start"; return; }
+  # The "host" keeps the tmpfs mounted, holds its rpcbind directory and, with
+  # HOST_RPCBIND=yes, runs an rpcbind on port 111.
+  cmd="mkdir -p /hostrun/rpcbind; "
+  if [[ "${host_rpcbind}" == yes ]]; then
+    cmd+="mkdir -p /run/rpcbind && chown _rpc:root /run/rpcbind && /usr/sbin/rpcbind -w; "
+  fi
+  docker run -d --name "${host}" -v "${hostmnt}" --entrypoint sh "${IMAGE}" -c "${cmd}exec sleep infinity" >/dev/null
+  wait_for "${host}" 'test -d /hostrun/rpcbind' || { fail "${name}: host container did not start"; return; }
+  if [[ "${host_rpcbind}" == yes ]]; then
+    wait_for "${host}" 'rpcinfo -p 127.0.0.1' || { fail "${name}: host rpcbind did not start"; return; }
+  fi
   # Give the host directory real warm-start files, as a host rpcbind leaves
   # them: run rpcbind -w in its own network namespace and stop it with SIGTERM.
-  docker run --rm --mount "type=volume,src=${vol},dst=/run/rpcbind,volume-subpath=rpcbind" \
-    --entrypoint sh "${IMAGE}" -c \
-    'chown _rpc:root /run/rpcbind && /usr/sbin/rpcbind -w -f & p=$!; sleep 1; kill -TERM $p; wait $p; true' >/dev/null 2>&1
-  before="$(host_xdr_state "${host}")"
-  [[ -n "${before}" ]] || { fail "${label}: test setup could not create host warm-start files"; return; }
-  docker exec "${host}" chown "$1" /hostrun/rpcbind
-  docker exec "${host}" chmod "$2" /hostrun/rpcbind
+  docker run --rm --mount "${seed}" --entrypoint sh "${IMAGE}" -c \
+    'chown _rpc:root /run/rpcbind || exit 1; /usr/sbin/rpcbind -w -f & p=$!; sleep 1; kill -TERM $p; wait $p; true' >/dev/null 2>&1
+  before="$(host_xdr_state "${host}")" || before=""
+  [[ "${before}" =~ ${XDR_STATE_RE} ]] || { fail "${name}: test setup could not create host warm-start files: [${before}]"; return; }
+  docker exec "${host}" chown "$3" /hostrun/rpcbind
+  docker exec "${host}" chmod "$4" /hostrun/rpcbind
   owner="$(docker exec "${host}" stat -c '%u:%g %a' /hostrun/rpcbind)"
-  [[ "${owner}" == "${want}" ]] || { fail "${label}: test setup gave owner '${owner}', want '${want}'"; return; }
-  start_nfs_services "${ctr}" "${host}" "type=volume,src=${vol},dst=/run/rpcbind,volume-subpath=rpcbind"
-  root="$(docker exec "${ctr}" awk '$5 == "/run/rpcbind" { print $4 }' /proc/self/mountinfo 2>/dev/null || true)"
-  [[ "${root}" == /rpcbind ]] || { fail "${label}: test setup gave mount root '${root}', want /rpcbind"; return; }
-  wait_healthy "${ctr}" "${host}" || { fail "${label}: statd did not register"; return; }
-  logged "${ctr}" "starting rpcbind without warm-start state" || fail "${label}: host /run/rpcbind mount not detected"
-  # rpcbind must not run with -w, which would load (and delete) the host
-  # rpcbind's state files at start.
-  cmdline="$(docker exec "${ctr}" sh -c 'tr "\0" " " </proc/$(pidof rpcbind)/cmdline' 2>/dev/null || true)"
-  [[ -n "${cmdline}" ]] || fail "${label}: could not read rpcbind's command line"
-  [[ " ${cmdline} " != *" -w "* ]] || fail "${label}: rpcbind runs with -w: ${cmdline}"
-  stop_and_check "${ctr}"
+  [[ "${owner}" == "${want}" ]] || { fail "${name}: test setup gave owner '${owner}', want '${want}'"; return; }
+  if [[ "${statd_fails}" == yes ]]; then
+    printf '#!/bin/sh\nexit 1\n' >"${WORKDIR}/rpc.statd"
+    chmod 0755 "${WORKDIR}/rpc.statd"
+    extra=(-v "${WORKDIR}/rpc.statd:/usr/sbin/rpc.statd:ro")
+  fi
+  start_nfs_services "${ctr}" "${host}" "${mount}" ${extra[@]+"${extra[@]}"}
+  if [[ "${statd_fails}" == yes ]]; then
+    for i in $(seq 1 40); do
+      [[ "$(docker inspect -f '{{.State.Running}}' "${ctr}")" == true ]] || break
+      sleep 0.5
+    done
+    state="$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "${ctr}")"
+    [[ "${state}" =~ ^false\ [1-9] ]] || fail "${name}: want the container to exit non-zero when rpc.statd can't start, got '${state}'"
+  else
+    root="$(docker exec "${ctr}" awk '$5 == "/run/rpcbind" || $5 == "/run" { m = $5 " " $4 } END { print m }' /proc/self/mountinfo 2>/dev/null || true)"
+    [[ "${root}" == "${expect}" ]] || { fail "${name}: test setup gave mount '${root}', want '${expect}'"; return; }
+    wait_healthy "${ctr}" "${host}" || { fail "${name}: statd did not register"; return; }
+    if [[ "${host_rpcbind}" == yes ]]; then
+      logged "${ctr}" "using the host rpcbind" || fail "${name}: host rpcbind not detected"
+    else
+      logged "${ctr}" "starting rpcbind without warm-start state" \
+        || fail "${name}: /run/rpcbind not treated as a possible host directory"
+      # rpcbind must not run with -w, which would load (and delete) the host
+      # rpcbind's state files at start.
+      cmdline="$(rpcbind_cmdline "${ctr}" 2>/dev/null)" || cmdline=""
+      [[ -n "${cmdline}" ]] || fail "${name}: could not read rpcbind's command line"
+      [[ " ${cmdline} " != *" -w "* ]] || fail "${name}: rpcbind runs with -w: ${cmdline}"
+    fi
+    stop_and_check "${ctr}"
+  fi
   # The host rpcbind's files must be neither read (consumed) nor rewritten.
-  after="$(host_xdr_state "${host}")"
+  after="$(host_xdr_state "${host}")" || after="(unreadable)"
   [[ "${after}" == "${before}" ]] \
-    || fail "${label}: the host's warm-start files changed: before [${before}] after [${after}]"
+    || fail "${name}: the host's warm-start files changed: before [${before}] after [${after}]"
   [[ "$(docker exec "${host}" ls -A /hostrun/rpcbind | sort | tr '\n' ' ')" == "portmap.xdr rpcbind.xdr " ]] \
-    || fail "${label}: unexpected files in the host's /run/rpcbind: $(docker exec "${host}" ls -A /hostrun/rpcbind)"
+    || fail "${name}: unexpected files in the host's rpcbind directory: $(docker exec "${host}" ls -A /hostrun/rpcbind)"
   [[ "$(docker exec "${host}" stat -c '%u:%g %a' /hostrun/rpcbind)" == "${owner}" ]] \
-    || fail "${label}: the host's /run/rpcbind owner or mode changed: before [${owner}] after [$(docker exec "${host}" stat -c '%u:%g %a' /hostrun/rpcbind)]"
+    || fail "${name}: the host's rpcbind directory owner or mode changed: before [${owner}] after [$(docker exec "${host}" stat -c '%u:%g %a' /hostrun/rpcbind)]"
 }
+
+# The host's /run/rpcbind at /run/rpcbind, with two owners: the host's rpc
+# user has the image's _rpc UID (the container's rpcbind could read and write
+# the host's state files), or is a user the image doesn't know, with a mode
+# the image's _rpc user can't use.
+scenario_legacy_host_rpcbind_dir() {
+  host_dir_common same-uid rpcbind "100:0" 755 no no
+  host_dir_common other-uid rpcbind "4242:4243" 750 no no
+}
+# All of the host's /run at /run (v1.14.2 manifests).
+scenario_legacy_host_run_dir() { host_dir_common run-dir run "4242:4243" 750 no no; }
+# A mount at /run/rpcbind that the script doesn't recognize.
+scenario_unknown_rpcbind_mount() { host_dir_common fs-root root "4242:4243" 750 no no; }
+# The host's /run/rpcbind at /run/rpcbind and a host rpcbind on port 111.
+scenario_legacy_host_rpcbind_dir_host_rpcbind() { host_dir_common host-rpcbind rpcbind "4242:4243" 750 yes no; }
+# The host's /run/rpcbind at /run/rpcbind and rpc.statd can't start: the
+# failure exit leaves the host directory as it is too.
+scenario_legacy_statd_fails() { host_dir_common statd-fails rpcbind "100:0" 755 no yes; }
 
 # A host rpcbind owns port 111 and no statd is registered (issue #1499).
 host_rpcbind_common() {
   local ipv6_off="$1" ipv4_only="$2" label="$3"
   local host="${PREFIX}-host" ctr="${PREFIX}-ctr" before
   start_host "${host}" "${ipv6_off}" "${ipv4_only}" yes no
-  before="$(stat -c '%u:%g %a' "${WORKDIR}/rpcbind")"
+  before="$(stat -c '%u:%g %a' "${RPCDIR}")"
   start_nfs_services "${ctr}" "${host}"
   wait_healthy "${ctr}" "${host}" || { fail "${label}: statd did not register with the host rpcbind"; return; }
   logged "${ctr}" "using the host rpcbind" || fail "${label}: host rpcbind not detected"
@@ -258,8 +350,8 @@ host_rpcbind_common() {
   # this also guards against running the pod with hostPID.
   docker exec "${host}" rpcinfo -p 127.0.0.1 >/dev/null 2>&1 || fail "${label}: host rpcbind stopped with the container"
   ! statd_registered "${host}" || fail "${label}: statd still registered after the container stopped"
-  [[ -z "$(ls -A "${WORKDIR}/rpcbind")" ]] || fail "${label}: container wrote to rpc-run-dir while using the host rpcbind"
-  [[ "$(stat -c '%u:%g %a' "${WORKDIR}/rpcbind")" == "${before}" ]] \
+  [[ -z "$(ls -A "${RPCDIR}")" ]] || fail "${label}: container wrote to rpc-run-dir while using the host rpcbind"
+  [[ "$(stat -c '%u:%g %a' "${RPCDIR}")" == "${before}" ]] \
     || fail "${label}: container changed rpc-run-dir ownership or mode while using the host rpcbind"
 }
 scenario_host_rpcbind() { host_rpcbind_common no no "host rpcbind"; }
