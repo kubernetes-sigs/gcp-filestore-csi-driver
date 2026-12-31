@@ -4783,12 +4783,17 @@ func TestCloudInstanceToServiceInstance_Validation(t *testing.T) {
 			wantErrText: "failed to parse uri",
 		},
 		{
-			name: "empty Networks",
+			name: "empty Networks allowed for manual PSC",
 			instance: &filev1beta1.Instance{
 				Name:       validURI,
 				FileShares: []*filev1beta1.FileShareConfig{{Name: "vol1", CapacityGb: 1024}},
 			},
-			wantErrText: "has no network configuration",
+			want: &ServiceInstance{
+				Project:  "proj",
+				Location: "loc",
+				Name:     "inst1",
+				Volume:   Volume{Name: "vol1", SizeBytes: 1024 * util.Gb},
+			},
 		},
 		{
 			name: "nil Networks[0]",
@@ -4952,7 +4957,7 @@ func TestListInstances_SkipsNilAndEmptyFileShares(t *testing.T) {
 		}
 	})
 
-	t.Run("returns error on instance missing networks", func(t *testing.T) {
+	t.Run("returns error on instance with nil network entry", func(t *testing.T) {
 		t.Parallel()
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet || r.URL.Path != "/v1beta1/projects/proj/locations/-/instances" {
@@ -4965,7 +4970,8 @@ func TestListInstances_SkipsNilAndEmptyFileShares(t *testing.T) {
 					{
 						"name": "projects/proj/locations/loc/instances/broken-inst",
 						"tier": "STANDARD",
-						"fileShares": [{"name": "vol1", "capacityGb": "1024"}]
+						"fileShares": [{"name": "vol1", "capacityGb": "1024"}],
+						"networks": [null]
 					}
 				]
 			}`)
@@ -5070,11 +5076,6 @@ func TestGetInstance_ConversionErrorIsTemporaryUnavailable(t *testing.T) {
 		body             string
 		wantErrSubstring string
 	}{
-		{
-			name:             "missing Networks",
-			body:             `{"name":"projects/proj/locations/loc/instances/inst1","tier":"STANDARD","fileShares":[{"name":"vol1","capacityGb":"1024"}]}`,
-			wantErrSubstring: "has no network configuration",
-		},
 		{
 			name:             "nil Networks entry",
 			body:             `{"name":"projects/proj/locations/loc/instances/inst1","tier":"STANDARD","fileShares":[{"name":"vol1","capacityGb":"1024"}],"networks":[null]}`,
@@ -5525,6 +5526,309 @@ func TestVolumePoolNullResponseBody(t *testing.T) {
 		}
 		if got == nil || got.IpAddress != "10.0.0.5" {
 			t.Fatalf("UnfreezeVolumePoolVolume() = %+v, want mount point 10.0.0.5", got)
+		}
+	})
+}
+
+func TestCloudInstanceToInstance_ZeroNetworks(t *testing.T) {
+	si, err := cloudInstanceToServiceInstance(&filev1beta1.Instance{
+		Name: "projects/test-project/locations/us-central1-c/instances/test-inst", Tier: "ZONAL", State: "READY",
+		FileShares: []*filev1beta1.FileShareConfig{{Name: "vol1", CapacityGb: 1024}},
+	})
+	if err != nil || si.Network.Name != "" || si.Network.Ip != "" {
+		t.Fatalf("cloudInstanceToServiceInstance = (%+v, %v), want empty network", si, err)
+	}
+	mi, err := cloudInstanceToMultishareInstance(&filev1beta1.Instance{
+		Name: "projects/test-project/locations/us-central1/instances/test-ms", Tier: "ENTERPRISE", State: "READY",
+		MultiShareEnabled: true, CapacityGb: 1024,
+	})
+	if err != nil || mi.Network.Name != "" || mi.Network.Ip != "" {
+		t.Fatalf("cloudInstanceToMultishareInstance = (%+v, %v), want empty network", mi, err)
+	}
+}
+
+func TestCreateInstance_OperationErrorPreserved(t *testing.T) {
+	ctx := context.Background()
+	for _, code := range []codes.Code{codes.InvalidArgument, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/instances"):
+					_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{Name: "projects/proj/locations/us-central1-c/operations/op-create"})
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/operations/op-create"):
+					_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{
+						Name:  "projects/proj/locations/us-central1-c/operations/op-create",
+						Done:  true,
+						Error: &filev1beta1.Status{Code: int64(code), Message: "lro error"},
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+			svc, err := filev1beta1.NewService(ctx, option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(ts.Client()))
+			if err != nil {
+				t.Fatalf("NewService failed: %v", err)
+			}
+			mgr := &gcfsServiceManager{
+				fileService:       svc,
+				instancesService:  filev1beta1.NewProjectsLocationsInstancesService(svc),
+				operationsService: filev1beta1.NewProjectsLocationsOperationsService(svc),
+			}
+			_, err = mgr.CreateInstance(ctx, &ServiceInstance{
+				Project: "proj", Location: "us-central1-c", Name: "inst-1", Tier: "ZONAL",
+				Volume: Volume{Name: "vol1", SizeBytes: 1024 * util.Gb}, Network: Network{Name: "default"},
+			})
+			if got := status.Code(StatusError(err)); got != codes.Unavailable {
+				t.Errorf("StatusError code = %v, want Unavailable", got)
+			}
+			if gotOpCode, ok := OperationErrorCode(err); !ok || gotOpCode != code {
+				t.Errorf("OperationErrorCode = (%v, %v), want (%v, true)", gotOpCode, ok, code)
+			}
+		})
+	}
+	var typedNil *OperationError
+	if c, ok := OperationErrorCode(nil); ok || c != codes.OK {
+		t.Errorf("OperationErrorCode(nil) = (%v, %v), want (OK, false)", c, ok)
+	}
+	if c, ok := OperationErrorCode(typedNil); ok || c != codes.OK || typedNil.Error() != "" {
+		t.Errorf("typedNil OperationErrorCode = (%v, %v), Error()=%q", c, ok, typedNil.Error())
+	}
+}
+
+func TestManualPSC_RawREST(t *testing.T) {
+	ctx := context.Background()
+	var patchMask string
+	var patchBody, createBody map[string]any
+	var pollCount int
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/instances"):
+			_ = json.NewDecoder(r.Body).Decode(&createBody)
+			_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{Name: "projects/proj/locations/us-central1-c/operations/op-create", Done: true})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/instances/inst-1"):
+			fmt.Fprint(w, `{"name":"projects/proj/locations/us-central1-c/instances/inst-1","state":"READY","tier":"ZONAL","fileShares":[{"name":"vol1","capacityGb":"1024"}],"serviceAttachmentUri":"projects/123/regions/us-central1/serviceAttachments/sa-1","networks":[{"network":"default","connectMode":"PRIVATE_SERVICE_CONNECT","pscEndpointCreationMode":"USER_CREATED","ipAddresses":["10.1.0.5"],"userCreatedPscEndpoints":[{"connectionId":"555123","ipAddress":"10.1.0.5"}]}]}`)
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/instances/inst-1"):
+			patchMask = r.URL.Query().Get("updateMask")
+			_ = json.NewDecoder(r.Body).Decode(&patchBody)
+			pollCount = 0
+			_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{Name: "projects/proj/locations/us-central1-c/operations/op-patch"})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/operations/op-create"):
+			_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{Name: "projects/proj/locations/us-central1-c/operations/op-create", Done: true})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/operations/op-patch"):
+			pollCount++
+			_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{Name: "projects/proj/locations/us-central1-c/operations/op-patch", Done: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	svc, err := filev1beta1.NewService(ctx, option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(ts.Client()))
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	mgr := &gcfsServiceManager{
+		httpClient: ts.Client(), fileService: svc,
+		instancesService:  filev1beta1.NewProjectsLocationsInstancesService(svc),
+		operationsService: filev1beta1.NewProjectsLocationsOperationsService(svc),
+	}
+
+	// 1. CreateInstance in manual mode sends networks=[] and omits nfsExportOptions.
+	created, err := mgr.CreateInstance(ctx, &ServiceInstance{
+		Project: "proj", Location: "us-central1-c", Name: "inst-1", Tier: "ZONAL", ManualPSC: true,
+		Volume:           Volume{Name: "vol1", SizeBytes: 1024 * util.Gb},
+		Network:          Network{Name: "default", ConnectMode: "PRIVATE_SERVICE_CONNECT"},
+		NfsExportOptions: []*NfsExportOptions{{AccessMode: "READ_WRITE", IpRanges: []string{"10.0.0.0/8"}}},
+	})
+	if err != nil || created.Name != "inst-1" {
+		t.Fatalf("CreateInstance manual = (%+v, %v)", created, err)
+	}
+	if nets, ok := createBody["networks"].([]any); !ok || len(nets) != 0 {
+		t.Fatalf("expected networks=[], got %#v", createBody["networks"])
+	}
+	if _, hasExports := createBody["fileShares"].([]any)[0].(map[string]any)["nfsExportOptions"]; hasExports {
+		t.Fatalf("expected no nfsExportOptions on manual CreateInstance")
+	}
+
+	// 2. GetPscServiceAttachment decodes serviceAttachmentUri and userCreatedPscEndpoints.
+	info, err := mgr.GetPscServiceAttachment(ctx, &ServiceInstance{Project: "proj", Location: "us-central1-c", Name: "inst-1"})
+	if err != nil || info.ServiceAttachmentURI != "projects/123/regions/us-central1/serviceAttachments/sa-1" ||
+		len(info.UserCreatedPscEndpoints) != 1 || info.UserCreatedPscEndpoints[0].ConnectionID != "555123" {
+		t.Fatalf("GetPscServiceAttachment = (%+v, %v)", info, err)
+	}
+
+	// 3. RegisterPscEndpoint sends updateMask=networks (or networks,fileShares when exports set) and USER_CREATED payload.
+	inst := &ServiceInstance{Project: "proj", Location: "us-central1-c", Name: "inst-1", Volume: Volume{Name: "vol1", SizeBytes: 1024 * util.Gb}}
+	if err := mgr.RegisterPscEndpoint(ctx, inst, "projects/host-proj/global/networks/vpc-1", "999888", "10.2.0.9"); err != nil {
+		t.Fatalf("RegisterPscEndpoint failed: %v", err)
+	}
+	net0 := patchBody["networks"].([]any)[0].(map[string]any)
+	ep0 := net0["userCreatedPscEndpoints"].([]any)[0].(map[string]any)
+	if patchMask != "networks" || pollCount == 0 || net0["pscEndpointCreationMode"] != "USER_CREATED" || ep0["connectionId"] != "999888" {
+		t.Fatalf("unexpected patch state: mask=%q polls=%d net=%#v", patchMask, pollCount, net0)
+	}
+	if _, hasFS := patchBody["fileShares"]; hasFS {
+		t.Errorf("unexpected fileShares when NfsExportOptions empty")
+	}
+
+	inst.NfsExportOptions = []*NfsExportOptions{{AccessMode: "READ_WRITE", IpRanges: []string{"10.0.0.0/8"}}}
+	if err := mgr.RegisterPscEndpoint(ctx, inst, "default", "999888", "10.2.0.9"); err != nil {
+		t.Fatalf("RegisterPscEndpoint with exports failed: %v", err)
+	}
+	if _, hasFS := patchBody["fileShares"]; patchMask != "networks,fileShares" || !hasFS {
+		t.Errorf("expected updateMask=networks,fileShares and fileShares body, got mask=%q", patchMask)
+	}
+}
+
+func TestManualPSC_RawRESTErrors(t *testing.T) {
+	ctx := context.Background()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/instances/"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/instances/unknown"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"code":400,"message":"Unknown name \"pscEndpointCreationMode\"","status":"INVALID_ARGUMENT"}}`)
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/instances/lrofail"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{
+				Name: "projects/proj/locations/us-central1-c/operations/op-fail", Done: true,
+				Error: &filev1beta1.Status{Code: int64(codes.Unavailable), Message: "backend unavailable"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	svc, err := filev1beta1.NewService(ctx, option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(ts.Client()))
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	mgr := &gcfsServiceManager{httpClient: ts.Client(), fileService: svc, operationsService: filev1beta1.NewProjectsLocationsOperationsService(svc)}
+
+	if _, err := mgr.GetPscServiceAttachment(ctx, &ServiceInstance{Project: "proj", Location: "us-central1-c", Name: "inst-1"}); err == nil {
+		t.Errorf("expected error on HTTP 204 GET")
+	}
+	if err := mgr.RegisterPscEndpoint(ctx, &ServiceInstance{Project: "proj", Location: "us-central1-c", Name: "unknown"}, "default", "123", "10.0.0.1"); status.Code(StatusError(err)) != codes.FailedPrecondition {
+		t.Errorf("unknown field: got %v, want FailedPrecondition", status.Code(StatusError(err)))
+	}
+	if err := mgr.RegisterPscEndpoint(ctx, &ServiceInstance{Project: "proj", Location: "us-central1-c", Name: "lrofail"}, "default", "123", "10.0.0.1"); err == nil {
+		t.Errorf("failed LRO: expected error")
+	} else if opCode, ok := OperationErrorCode(err); !ok || opCode != codes.Unavailable {
+		t.Errorf("failed LRO OperationErrorCode = (%v, %v), want (Unavailable, true)", opCode, ok)
+	}
+}
+
+func TestManualPSC_RESTErrorMapping(t *testing.T) {
+	ctx := context.Background()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/instances/conflict"):
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":{"code":409,"message":"conflict","status":"ABORTED"}}`)
+		case strings.Contains(r.URL.Path, "/instances/ratelimit"):
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":{"code":429,"message":"rate limit","status":"RESOURCE_EXHAUSTED"}}`)
+		case strings.Contains(r.URL.Path, "/instances/servererr"):
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}`)
+		case strings.Contains(r.URL.Path, "/instances/missing"):
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":{"code":404,"message":"not found","status":"NOT_FOUND"}}`)
+		case strings.Contains(r.URL.Path, "/instances/reqtimeout"):
+			w.WriteHeader(http.StatusRequestTimeout)
+			fmt.Fprint(w, `{"error":{"code":408,"message":"request timeout","status":"DEADLINE_EXCEEDED"}}`)
+		case strings.Contains(r.URL.Path, "/instances/badreq"):
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"code":400,"message":"bad request","status":"INVALID_ARGUMENT"}}`)
+		case strings.Contains(r.URL.Path, "/instances/forbidden"):
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"error":{"code":403,"message":"forbidden","status":"PERMISSION_DENIED"}}`)
+		case strings.Contains(r.URL.Path, "/instances/pollfail"):
+			_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{Name: "projects/proj/locations/us-central1-c/operations/op-503"})
+		case strings.Contains(r.URL.Path, "/operations/op-503"):
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"error":{"code":503,"message":"poll unavailable","status":"UNAVAILABLE"}}`)
+		case strings.Contains(r.URL.Path, "/instances/lroinvalid"):
+			_ = json.NewEncoder(w).Encode(&filev1beta1.Operation{
+				Name: "projects/proj/locations/us-central1-c/operations/op-inv", Done: true,
+				Error: &filev1beta1.Status{Code: int64(codes.InvalidArgument), Message: "bad endpoint"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	svc, err := filev1beta1.NewService(ctx, option.WithEndpoint(ts.URL+"/"), option.WithHTTPClient(ts.Client()))
+	if err != nil {
+		t.Fatalf("NewService() failed: %v", err)
+	}
+	mgr := &gcfsServiceManager{
+		httpClient: ts.Client(), fileService: svc,
+		operationsService: filev1beta1.NewProjectsLocationsOperationsService(svc),
+		opPoll:            PollOpts{Interval: time.Millisecond, Timeout: 50 * time.Millisecond},
+	}
+	for _, tc := range []struct {
+		name, inst string
+		wantCode   codes.Code
+		wantOpCode codes.Code
+	}{
+		{"get_408", "reqtimeout", codes.Unavailable, codes.OK},
+		{"get_429", "ratelimit", codes.Unavailable, codes.OK},
+		{"get_503", "servererr", codes.Unavailable, codes.OK},
+		{"get_404", "missing", codes.NotFound, codes.OK},
+		{"reg_400", "badreq", codes.InvalidArgument, codes.OK},
+		{"reg_403", "forbidden", codes.PermissionDenied, codes.OK},
+		{"reg_408", "reqtimeout", codes.Unavailable, codes.OK},
+		{"reg_409", "conflict", codes.Aborted, codes.OK},
+		{"reg_429", "ratelimit", codes.Unavailable, codes.OK},
+		{"reg_503", "servererr", codes.Unavailable, codes.OK},
+		{"reg_404", "missing", codes.NotFound, codes.OK},
+		{"reg_poll_503", "pollfail", codes.Unavailable, codes.OK},
+		{"reg_lro_invalid", "lroinvalid", codes.InvalidArgument, codes.InvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := &ServiceInstance{Project: "proj", Location: "us-central1-c", Name: tc.inst}
+			var gotErr error
+			if strings.HasPrefix(tc.name, "get_") {
+				_, gotErr = mgr.GetPscServiceAttachment(ctx, inst)
+			} else {
+				gotErr = mgr.RegisterPscEndpoint(ctx, inst, "default", "123", "10.0.0.1")
+			}
+			if got := status.Code(StatusError(gotErr)); got != tc.wantCode {
+				t.Errorf("%s StatusError code = %v (err=%v), want %v", tc.name, got, gotErr, tc.wantCode)
+			}
+			if tc.wantCode == codes.NotFound && !IsHTTPNotFoundErr(gotErr) {
+				t.Errorf("%s IsHTTPNotFoundErr(%v) = false, want true", tc.name, gotErr)
+			}
+			if tc.wantOpCode != codes.OK {
+				if opCode, ok := OperationErrorCode(gotErr); !ok || opCode != tc.wantOpCode {
+					t.Errorf("%s OperationErrorCode(%v) = (%v, %v), want (%v, true)", tc.name, gotErr, opCode, ok, tc.wantOpCode)
+				}
+			}
+		})
+	}
+	t.Run("transport_error", func(t *testing.T) {
+		closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		closedURL := closed.URL + "/"
+		closed.Close()
+		badSvc, err := filev1beta1.NewService(ctx, option.WithEndpoint(closedURL), option.WithHTTPClient(closed.Client()))
+		if err != nil {
+			t.Fatalf("NewService() failed: %v", err)
+		}
+		badMgr := &gcfsServiceManager{httpClient: closed.Client(), fileService: badSvc}
+		if _, err := badMgr.GetPscServiceAttachment(ctx, &ServiceInstance{Project: "proj", Location: "us-central1-c", Name: "inst"}); status.Code(StatusError(err)) != codes.Unavailable {
+			t.Errorf("GetPscServiceAttachment(transport) code = %v (err=%v), want Unavailable", status.Code(StatusError(err)), err)
+		}
+		if err := badMgr.RegisterPscEndpoint(ctx, &ServiceInstance{Project: "proj", Location: "us-central1-c", Name: "inst"}, "default", "123", "10.0.0.1"); status.Code(StatusError(err)) != codes.Unavailable {
+			t.Errorf("RegisterPscEndpoint(transport) code = %v (err=%v), want Unavailable", status.Code(StatusError(err)), err)
 		}
 	})
 }
