@@ -17,6 +17,7 @@ limitations under the License.
 package file
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -222,6 +223,7 @@ type ServiceInstance struct {
 	NfsExportOptions  []*NfsExportOptions
 	Protocol          string
 	PerformanceConfig *PerformanceConfig
+	ManualPSC         bool
 }
 
 type Volume struct {
@@ -230,11 +232,12 @@ type Volume struct {
 }
 
 type Network struct {
-	Name               string
-	ConnectMode        string
-	ReservedIpRange    string
-	Ip                 string
-	PscEndpointProject string
+	Name                  string
+	ConnectMode           string
+	ReservedIpRange       string
+	Ip                    string
+	PscEndpointProject    string
+	PscRequestedIPAddress string
 }
 
 type Backup struct {
@@ -279,6 +282,8 @@ type Service interface {
 	ListInstances(ctx context.Context, obj *ServiceInstance) ([]*ServiceInstance, error)
 	ResizeInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error)
 	UpdateInstancePerformance(ctx context.Context, obj *ServiceInstance, perfConfig *PerformanceConfig) error
+	GetPscServiceAttachment(ctx context.Context, obj *ServiceInstance) (*PscInstanceInfo, error)
+	RegisterPscEndpoint(ctx context.Context, obj *ServiceInstance, network, connectionID, ipAddress string) error
 	GetBackup(ctx context.Context, backupUri string) (*Backup, error)
 	CreateBackup(ctx context.Context, backupInfo *BackupInfo) (*filev1beta1.Backup, error)
 	DeleteBackup(ctx context.Context, backupId string) error
@@ -342,6 +347,7 @@ type Service interface {
 }
 
 type gcfsServiceManager struct {
+	httpClient                   *http.Client
 	fileService                  *filev1beta1.Service
 	instancesService             *filev1beta1.ProjectsLocationsInstancesService
 	operationsService            *filev1beta1.ProjectsLocationsOperationsService
@@ -455,6 +461,7 @@ func newGCFSService(version string, client *http.Client, primaryFilestoreService
 	klog.Infof("Using endpoint %q for multishare filestore", fileMultishareService.BasePath)
 
 	manager := &gcfsServiceManager{
+		httpClient:                       client,
 		fileService:                      fileService,
 		instancesService:                 filev1beta1.NewProjectsLocationsInstancesService(fileService),
 		operationsService:                filev1beta1.NewProjectsLocationsOperationsService(fileService),
@@ -475,6 +482,26 @@ func newGCFSService(version string, client *http.Client, primaryFilestoreService
 }
 
 func (manager *gcfsServiceManager) CreateInstance(ctx context.Context, obj *ServiceInstance) (*ServiceInstance, error) {
+	var networks []*filev1beta1.NetworkConfig
+	var forceSendFields []string
+	var nfsExportOptions []*filev1beta1multishare.NfsExportOptions
+	if obj.ManualPSC {
+		// Manual PSC instances are created with networks=[] and no export options or reserved range;
+		// the network and export options are applied later when registering the consumer PSC endpoint.
+		forceSendFields = []string{"Networks"}
+	} else {
+		networks = []*filev1beta1.NetworkConfig{
+			{
+				Network:         obj.Network.Name,
+				Modes:           []string{"MODE_IPV4"},
+				ReservedIpRange: obj.Network.ReservedIpRange,
+				ConnectMode:     obj.Network.ConnectMode,
+				PscConfig:       buildPscConfigForNetwork(obj.Network),
+			},
+		}
+		nfsExportOptions = extractNfsShareExportOptions(obj.NfsExportOptions, obj.Network.Name)
+	}
+
 	instance := &filev1beta1.Instance{
 		Tier: obj.Tier,
 		FileShares: []*filev1beta1.FileShareConfig{
@@ -482,22 +509,15 @@ func (manager *gcfsServiceManager) CreateInstance(ctx context.Context, obj *Serv
 				Name:             obj.Volume.Name,
 				CapacityGb:       util.RoundBytesToGb(obj.Volume.SizeBytes),
 				SourceBackup:     obj.BackupSource,
-				NfsExportOptions: extractNfsShareExportOptions(obj.NfsExportOptions, obj.Network.Name),
+				NfsExportOptions: nfsExportOptions,
 			},
 		},
-		Networks: []*filev1beta1.NetworkConfig{
-			{
-				Network:         obj.Network.Name,
-				Modes:           []string{"MODE_IPV4"},
-				ReservedIpRange: obj.Network.ReservedIpRange,
-				ConnectMode:     obj.Network.ConnectMode,
-				PscConfig:       buildPscConfig(obj.Network.PscEndpointProject),
-			},
-		},
-		KmsKeyName: obj.KmsKeyName,
-		Labels:     obj.Labels,
-		State:      obj.State,
-		Protocol:   obj.Protocol,
+		Networks:        networks,
+		ForceSendFields: forceSendFields,
+		KmsKeyName:      obj.KmsKeyName,
+		Labels:          obj.Labels,
+		State:           obj.State,
+		Protocol:        obj.Protocol,
 	}
 
 	// Add performance config if provided. Only one of FixedIOPS or IOPSPerTB
@@ -519,14 +539,20 @@ func (manager *gcfsServiceManager) CreateInstance(ctx context.Context, obj *Serv
 		}
 	}
 
+	var netName, ipRange, connectMode string
+	if len(instance.Networks) > 0 {
+		netName = instance.Networks[0].Network
+		ipRange = instance.Networks[0].ReservedIpRange
+		connectMode = instance.Networks[0].ConnectMode
+	}
 	klog.V(4).Infof("Creating instance %q: location %v, tier %q, capacity %v, network %q, ipRange %q, connectMode %q, KmsKeyName %q, labels %v, backup source %q, protocol %v, performance config %+v",
 		obj.Name,
 		obj.Location,
 		instance.Tier,
 		instance.FileShares[0].CapacityGb,
-		instance.Networks[0].Network,
-		instance.Networks[0].ReservedIpRange,
-		instance.Networks[0].ConnectMode,
+		netName,
+		ipRange,
+		connectMode,
 		instance.KmsKeyName,
 		instance.Labels,
 		instance.FileShares[0].SourceBackup,
@@ -582,15 +608,33 @@ func cloudInstanceToServiceInstance(instance *filev1beta1.Instance) (*ServiceIns
 	if err != nil {
 		return nil, err
 	}
-	if len(instance.Networks) == 0 || instance.Networks[0] == nil {
-		return nil, fmt.Errorf("instance %q has no network configuration", instance.Name)
-	}
 	if len(instance.FileShares) == 0 || instance.FileShares[0] == nil {
 		return nil, fmt.Errorf("instance %q has no file shares", instance.Name)
 	}
-	ip := ""
-	if len(instance.Networks[0].IpAddresses) > 0 {
-		ip = instance.Networks[0].IpAddresses[0]
+	// Manual PSC instances are created with networks=[] until endpoint registration.
+	if len(instance.Networks) > 0 && instance.Networks[0] == nil {
+		return nil, fmt.Errorf("instance %q has no network configuration", instance.Name)
+	}
+	volume := Volume{
+		Name:      instance.FileShares[0].Name,
+		SizeBytes: util.GbToBytes(instance.FileShares[0].CapacityGb),
+	}
+	backupSource := instance.FileShares[0].SourceBackup
+	var network Network
+	if len(instance.Networks) > 0 {
+		netCfg := instance.Networks[0]
+		ip := ""
+		if len(netCfg.IpAddresses) > 0 {
+			ip = netCfg.IpAddresses[0]
+		}
+		network = Network{
+			Name:                  netCfg.Network,
+			Ip:                    ip,
+			ReservedIpRange:       netCfg.ReservedIpRange,
+			ConnectMode:           netCfg.ConnectMode,
+			PscEndpointProject:    extractPscEndpointProject(netCfg),
+			PscRequestedIPAddress: extractPscRequestedIPAddress(netCfg),
+		}
 	}
 	// Map performance config if present
 	var perfCfg *PerformanceConfig
@@ -606,25 +650,16 @@ func cloudInstanceToServiceInstance(instance *filev1beta1.Instance) (*ServiceIns
 	}
 
 	return &ServiceInstance{
-		Project:  project,
-		Location: location,
-		Name:     name,
-		Tier:     instance.Tier,
-		Volume: Volume{
-			Name:      instance.FileShares[0].Name,
-			SizeBytes: util.GbToBytes(instance.FileShares[0].CapacityGb),
-		},
-		Network: Network{
-			Name:               instance.Networks[0].Network,
-			Ip:                 ip,
-			ReservedIpRange:    instance.Networks[0].ReservedIpRange,
-			ConnectMode:        instance.Networks[0].ConnectMode,
-			PscEndpointProject: extractPscEndpointProject(instance.Networks[0]),
-		},
+		Project:           project,
+		Location:          location,
+		Name:              name,
+		Tier:              instance.Tier,
+		Volume:            volume,
+		Network:           network,
 		KmsKeyName:        instance.KmsKeyName,
 		Labels:            instance.Labels,
 		State:             instance.State,
-		BackupSource:      instance.FileShares[0].SourceBackup,
+		BackupSource:      backupSource,
 		Protocol:          instance.Protocol,
 		PerformanceConfig: perfCfg,
 	}, nil
@@ -742,26 +777,34 @@ func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *Serv
 				NfsExportOptions: current.FileShares[0].NfsExportOptions,
 			},
 		},
-		Networks: []*filev1beta1.NetworkConfig{
+		KmsKeyName: obj.KmsKeyName,
+	}
+	if obj.Network.Name != "" {
+		betaObj.Networks = []*filev1beta1.NetworkConfig{
 			{
 				Network:         obj.Network.Name,
 				Modes:           []string{"MODE_IPV4"},
 				ReservedIpRange: obj.Network.ReservedIpRange,
 				ConnectMode:     obj.Network.ConnectMode,
 			},
-		},
-		KmsKeyName: obj.KmsKeyName,
+		}
 	}
 
+	var netName, ipRange, connectMode string
+	if len(betaObj.Networks) > 0 {
+		netName = betaObj.Networks[0].Network
+		ipRange = betaObj.Networks[0].ReservedIpRange
+		connectMode = betaObj.Networks[0].ConnectMode
+	}
 	klog.V(4).Infof("Patching instance %q: location %q, tier %q, capacity %v, nfsExportOptionsCount %d, network %q, ipRange %q, connectMode %q, KmsKeyName %q",
 		obj.Name,
 		obj.Location,
 		betaObj.Tier,
 		betaObj.FileShares[0].CapacityGb,
 		len(betaObj.FileShares[0].NfsExportOptions),
-		betaObj.Networks[0].Network,
-		betaObj.Networks[0].ReservedIpRange,
-		betaObj.Networks[0].ConnectMode,
+		netName,
+		ipRange,
+		connectMode,
 		betaObj.KmsKeyName,
 	)
 	op, err := manager.instancesService.Patch(instanceuri, betaObj).UpdateMask(fileShareUpdateMask).Context(ctx).Do()
@@ -789,6 +832,9 @@ func (manager *gcfsServiceManager) ResizeInstance(ctx context.Context, obj *Serv
 	instance, err := cloudInstanceToServiceInstance(after)
 	if err != nil {
 		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to convert instance %s after resize: %w", instanceuri, err))
+	}
+	if len(current.Networks) > 0 && len(after.Networks) == 0 {
+		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("failed to convert instance %s after resize: instance %q has no network configuration", instanceuri, after.Name))
 	}
 	// Only log if the export options are gone: the resize is already done, a
 	// retry would not restore them, and they may have been removed on purpose.
@@ -942,13 +988,38 @@ func pollOperation(ctx context.Context, opSvc *filev1beta1.ProjectsLocationsOper
 	return err
 }
 
+// OperationError represents a failed Filestore long-running operation carrying its RPC status code.
+type OperationError struct {
+	Code    codes.Code
+	Message string
+}
+
+func (e *OperationError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+// OperationErrorCode extracts the RPC status code from an OperationError wrapped in err.
+func OperationErrorCode(err error) (codes.Code, bool) {
+	var opErr *OperationError
+	if errors.As(err, &opErr) && opErr != nil && opErr.Code > codes.OK && opErr.Code <= codes.Unauthenticated {
+		return opErr.Code, true
+	}
+	return codes.OK, false
+}
+
 // TODO: unify this function behavior with IsOpDone
 func isOpDone(op *filev1beta1.Operation) (bool, error) {
 	if op == nil {
 		return false, nil
 	}
 	if op.Error != nil {
-		return true, fmt.Errorf("operation %v failed (%v): %v", op.Name, op.Error.Code, op.Error.Message)
+		return true, &OperationError{
+			Code:    codes.Code(op.Error.Code),
+			Message: fmt.Sprintf("operation %v failed (%v): %v", op.Name, op.Error.Code, op.Error.Message),
+		}
 	}
 	return op.Done, nil
 }
@@ -1409,7 +1480,7 @@ func (manager *gcfsServiceManager) StartCreateMultishareInstanceOp(ctx context.C
 				Modes:           []string{"MODE_IPV4"},
 				ReservedIpRange: instance.Network.ReservedIpRange,
 				ConnectMode:     instance.Network.ConnectMode,
-				PscConfig:       buildPscConfig(instance.Network.PscEndpointProject),
+				PscConfig:       buildPscConfigForNetwork(instance.Network),
 			},
 		},
 		CapacityGb:    util.BytesToGb(instance.CapacityBytes),
@@ -1667,22 +1738,28 @@ func cloudInstanceToMultishareInstance(instance *filev1beta1multishare.Instance)
 	if err != nil {
 		return nil, err
 	}
-	ip := ""
-	if len(instance.Networks[0].IpAddresses) > 0 {
-		ip = instance.Networks[0].IpAddresses[0]
+	var network Network
+	if len(instance.Networks) > 0 {
+		netCfg := instance.Networks[0]
+		ip := ""
+		if len(netCfg.IpAddresses) > 0 {
+			ip = netCfg.IpAddresses[0]
+		}
+		network = Network{
+			Name:                  netCfg.Network,
+			Ip:                    ip,
+			ReservedIpRange:       netCfg.ReservedIpRange,
+			ConnectMode:           netCfg.ConnectMode,
+			PscEndpointProject:    extractPscEndpointProject(netCfg),
+			PscRequestedIPAddress: extractPscRequestedIPAddress(netCfg),
+		}
 	}
 	return &MultishareInstance{
-		Project:  project,
-		Location: location,
-		Name:     name,
-		Tier:     instance.Tier,
-		Network: Network{
-			Name:               instance.Networks[0].Network,
-			Ip:                 ip,
-			ReservedIpRange:    instance.Networks[0].ReservedIpRange,
-			ConnectMode:        instance.Networks[0].ConnectMode,
-			PscEndpointProject: extractPscEndpointProject(instance.Networks[0]),
-		},
+		Project:            project,
+		Location:           location,
+		Name:               name,
+		Tier:               instance.Tier,
+		Network:            network,
 		KmsKeyName:         instance.KmsKeyName,
 		Labels:             instance.Labels,
 		State:              instance.State,
@@ -1803,6 +1880,16 @@ func buildPscConfig(endpointProject string) *filev1beta1.PscConfig {
 	}
 }
 
+func buildPscConfigForNetwork(net Network) *filev1beta1.PscConfig {
+	if net.PscEndpointProject == "" && net.PscRequestedIPAddress == "" {
+		return nil
+	}
+	return &filev1beta1.PscConfig{
+		EndpointProject:    net.PscEndpointProject,
+		RequestedIpAddress: net.PscRequestedIPAddress,
+	}
+}
+
 func extractPscEndpointProject(networkConfig *filev1beta1.NetworkConfig) string {
 	if networkConfig == nil || networkConfig.PscConfig == nil {
 		return ""
@@ -1810,7 +1897,15 @@ func extractPscEndpointProject(networkConfig *filev1beta1.NetworkConfig) string 
 	return networkConfig.PscConfig.EndpointProject
 }
 
+func extractPscRequestedIPAddress(networkConfig *filev1beta1.NetworkConfig) string {
+	if networkConfig == nil || networkConfig.PscConfig == nil {
+		return ""
+	}
+	return networkConfig.PscConfig.RequestedIpAddress
+}
+
 const (
+	betaBasePath = "v1beta1"
 	// maxVolumePoolResponseBytes caps Volume Pool response and error bodies
 	// read into memory so a malformed or oversized response cannot exhaust memory.
 	maxVolumePoolResponseBytes = 10 << 20 // 10 MiB
@@ -2404,4 +2499,229 @@ func isVolumePoolOpDone(op *filev1beta1.Operation) (bool, error) {
 		}
 	}
 	return true, status.Error(code, msg)
+}
+
+// Raw v1beta1 REST helpers for manual PSC endpoints. These fields (serviceAttachmentUri,
+// pscEndpointCreationMode, userCreatedPscEndpoints) are not in the generated Go client yet,
+// so the calls use raw REST; remove once the generated client supports them.
+
+const PscEndpointCreationModeUserCreated = "USER_CREATED"
+
+type UserCreatedPscEndpoint struct {
+	ConnectionID string `json:"connectionId"`
+	IPAddress    string `json:"ipAddress"`
+}
+
+type PscInstanceInfo struct {
+	ServiceAttachmentURI    string
+	Network                 string
+	PscEndpointCreationMode string
+	UserCreatedPscEndpoints []UserCreatedPscEndpoint
+}
+
+type rawPscNetworkCfg struct {
+	Network                 string                   `json:"network,omitempty"`
+	Modes                   []string                 `json:"modes,omitempty"`
+	ConnectMode             string                   `json:"connectMode,omitempty"`
+	PscEndpointCreationMode string                   `json:"pscEndpointCreationMode,omitempty"`
+	UserCreatedPscEndpoints []UserCreatedPscEndpoint `json:"userCreatedPscEndpoints,omitempty"`
+}
+
+func (manager *gcfsServiceManager) executeRESTRequest(ctx context.Context, method, endpointURI string, reqBody interface{}) (*http.Response, error) {
+	basePath := manager.fileService.BasePath
+	if !strings.HasSuffix(basePath, "/") {
+		basePath += "/"
+	}
+	reqURL := fmt.Sprintf("%s%s/%s", basePath, betaBasePath, endpointURI)
+
+	if reqBody != nil {
+		jsonBytes, err := json.Marshal(reqBody)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal request body: %w", err)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, reqURL, bytes.NewBuffer(jsonBytes))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create http request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return manager.httpClient.Do(req)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create http request: %w", err)
+	}
+	return manager.httpClient.Do(req)
+}
+
+// escapeResourceName validates and escapes each segment of a resource name for
+// use as a URL path, rejecting empty segments, "." / ".." traversal segments,
+// and ASCII control characters (0x00-0x1F, 0x7F).
+func escapeResourceName(name string) (string, error) {
+	if name == "" {
+		return "", fmt.Errorf("invalid resource name %q: must not be empty", name)
+	}
+	segments := strings.Split(name, "/")
+	for i, s := range segments {
+		if s == "" || s == "." || s == ".." {
+			return "", fmt.Errorf("invalid resource name %q: invalid path segment %q", name, s)
+		}
+		for j := 0; j < len(s); j++ {
+			if s[j] < 0x20 || s[j] == 0x7f {
+				return "", fmt.Errorf("invalid resource name %q: segment contains control character", name)
+			}
+		}
+		segments[i] = url.PathEscape(s)
+	}
+	return strings.Join(segments, "/"), nil
+}
+
+// restResponseError returns the error for an unexpected raw REST HTTP response.
+// googleapi.CheckResponse returns nil for every 2xx status, so unexpected 2xx
+// statuses get an explicit error. The error body read is bounded by
+// maxVolumePoolResponseBytes.
+func restResponseError(resp *http.Response, call string) error {
+	limited := *resp
+	if resp.Body != nil {
+		limited.Body = io.NopCloser(io.LimitReader(resp.Body, maxVolumePoolResponseBytes))
+	}
+	if err := googleapi.CheckResponse(&limited); err != nil {
+		return err
+	}
+	return fmt.Errorf("%s: unexpected HTTP status %d", call, resp.StatusCode)
+}
+
+func (manager *gcfsServiceManager) GetPscServiceAttachment(ctx context.Context, obj *ServiceInstance) (*PscInstanceInfo, error) {
+	if obj == nil {
+		return nil, fmt.Errorf("nil instance")
+	}
+	uri := instanceURI(obj.Project, obj.Location, obj.Name)
+	escapedURI, err := escapeResourceName(uri)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := manager.executeRESTRequest(ctx, http.MethodGet, escapedURI, nil)
+	if err != nil {
+		return nil, wrapPscRESTError(err, fmt.Sprintf("getting PSC service attachment for %s", uri))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, wrapPscRESTError(restResponseError(resp, "GetPscServiceAttachment"), fmt.Sprintf("getting PSC service attachment for %s", uri))
+	}
+
+	var raw struct {
+		ServiceAttachmentURI string             `json:"serviceAttachmentUri,omitempty"`
+		Networks             []rawPscNetworkCfg `json:"networks,omitempty"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxVolumePoolResponseBytes)).Decode(&raw); err != nil {
+		return nil, wrapPscRESTError(err, fmt.Sprintf("decoding Filestore instance %s", uri))
+	}
+	info := &PscInstanceInfo{ServiceAttachmentURI: raw.ServiceAttachmentURI}
+	if len(raw.Networks) > 0 {
+		n := raw.Networks[0]
+		info.Network = n.Network
+		info.PscEndpointCreationMode = n.PscEndpointCreationMode
+		info.UserCreatedPscEndpoints = append([]UserCreatedPscEndpoint(nil), n.UserCreatedPscEndpoints...)
+	}
+	return info, nil
+}
+
+func (manager *gcfsServiceManager) RegisterPscEndpoint(ctx context.Context, obj *ServiceInstance, network, connectionID, ipAddress string) error {
+	if obj == nil {
+		return fmt.Errorf("nil instance")
+	}
+	uri := instanceURI(obj.Project, obj.Location, obj.Name)
+	escapedURI, err := escapeResourceName(uri)
+	if err != nil {
+		return err
+	}
+	patchReq := struct {
+		Networks   []rawPscNetworkCfg             `json:"networks"`
+		FileShares []*filev1beta1.FileShareConfig `json:"fileShares,omitempty"`
+	}{
+		Networks: []rawPscNetworkCfg{{
+			Network:                 network,
+			Modes:                   []string{"MODE_IPV4"},
+			ConnectMode:             "PRIVATE_SERVICE_CONNECT",
+			PscEndpointCreationMode: PscEndpointCreationModeUserCreated,
+			UserCreatedPscEndpoints: []UserCreatedPscEndpoint{{ConnectionID: connectionID, IPAddress: ipAddress}},
+		}},
+	}
+	updateMask := "networks"
+	if len(obj.NfsExportOptions) > 0 {
+		patchReq.FileShares = []*filev1beta1.FileShareConfig{{
+			Name: obj.Volume.Name, CapacityGb: util.RoundBytesToGb(obj.Volume.SizeBytes),
+			NfsExportOptions: extractNfsShareExportOptions(obj.NfsExportOptions, network),
+		}}
+		updateMask = "networks,fileShares"
+	}
+
+	endpointURI := fmt.Sprintf("%s?updateMask=%s", escapedURI, url.QueryEscape(updateMask))
+	klog.V(4).Infof("Registering PSC endpoint for instance %s (network=%q, connectionId=%q, ip=%q, updateMask=%q)", uri, network, connectionID, ipAddress, updateMask)
+	resp, err := manager.executeRESTRequest(ctx, http.MethodPatch, endpointURI, patchReq)
+	if err != nil {
+		return wrapPscRESTError(err, fmt.Sprintf("registering PSC endpoint for %s", uri))
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		apiErr := restResponseError(resp, "RegisterPscEndpoint")
+		if isUnknownPscFieldError(apiErr) {
+			return common.NewTemporaryError(codes.FailedPrecondition, fmt.Errorf("Filestore manual PSC fields were rejected by API (project %s may be missing visibility label): %w", obj.Project, apiErr))
+		}
+		return wrapPscRESTError(apiErr, fmt.Sprintf("registering PSC endpoint for %s", uri))
+	}
+
+	var op filev1beta1.Operation
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxVolumePoolResponseBytes)).Decode(&op); err != nil {
+		return wrapPscRESTError(err, fmt.Sprintf("decoding RegisterPscEndpoint operation response for %s", uri))
+	}
+	if op.Done {
+		_, err := isOpDone(&op)
+		return wrapPscRESTError(err, fmt.Sprintf("registering PSC endpoint operation for %s", uri))
+	}
+	if op.Name == "" {
+		return wrapPscRESTError(fmt.Errorf("RegisterPscEndpoint returned incomplete operation without name"), fmt.Sprintf("registering PSC endpoint for %s", uri))
+	}
+	return wrapPscRESTError(manager.waitForOp(ctx, &op), fmt.Sprintf("polling RegisterPscEndpoint operation for %s", uri))
+}
+
+func wrapPscRESTError(err error, msg string) error {
+	if err == nil {
+		return nil
+	}
+	var te *common.TemporaryError
+	if errors.As(err, &te) {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%s: %w", msg, err)
+	}
+	if IsNotFoundErr(err) || IsHTTPNotFoundErr(err) {
+		return fmt.Errorf("%s: %w", msg, err)
+	}
+	if IsFailedPreconditionErr(err) {
+		return common.NewTemporaryError(codes.FailedPrecondition, fmt.Errorf("%s: %w", msg, err))
+	}
+	if opCode, ok := OperationErrorCode(err); ok {
+		return common.NewTemporaryError(opCode, fmt.Errorf("%s: %w", msg, err))
+	}
+	var apiErr *googleapi.Error
+	hasAPIErr := errors.As(err, &apiErr)
+	if IsAlreadyExistsErr(err) || (hasAPIErr && apiErr.Code == http.StatusConflict) {
+		return common.NewTemporaryError(codes.Aborted, fmt.Errorf("%s: %w", msg, err))
+	}
+	if hasAPIErr && apiErr.Code >= http.StatusBadRequest && apiErr.Code < http.StatusInternalServerError && apiErr.Code != http.StatusTooManyRequests && apiErr.Code != http.StatusRequestTimeout {
+		return fmt.Errorf("%s: %w", msg, err)
+	}
+	return common.NewTemporaryError(codes.Unavailable, fmt.Errorf("%s: %w", msg, err))
+}
+
+func isUnknownPscFieldError(err error) bool {
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+		return false
+	}
+	msg := apiErr.Body + " " + apiErr.Message
+	return strings.Contains(msg, "pscEndpointCreationMode") || strings.Contains(msg, "userCreatedPscEndpoints") || strings.Contains(msg, "Unknown name")
 }

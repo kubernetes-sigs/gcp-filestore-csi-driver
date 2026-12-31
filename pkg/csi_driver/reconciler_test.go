@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	storageListers "k8s.io/client-go/listers/storage/v1"
@@ -367,5 +369,38 @@ func TestReconcilerGenerateNewMultishareInstance(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReconcilerGenerateNewMultishareInstance_RejectsManualPSCMode(t *testing.T) {
+	const storageClassName = "test-sc"
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	if err := indexer.Add(&storagev1.StorageClass{
+		ObjectMeta: metav1.ObjectMeta{Name: storageClassName},
+		Parameters: map[string]string{ParamConnectMode: privateServiceConnect},
+	}); err != nil {
+		t.Fatalf("failed to add StorageClass: %v", err)
+	}
+	recon := &MultishareReconciler{
+		config: &GCFSDriverConfig{
+			ClusterName:             "test-cluster",
+			IsRegional:              true,
+			PSCEndpointCreationMode: PSCEndpointModeManual,
+		},
+		cloud:    &cloud.Cloud{Zone: "us-central1-c"},
+		scLister: storageListers.NewStorageClassLister(indexer),
+	}
+	instanceInfo := &v1.InstanceInfo{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: util.InstanceURIToInstanceInfoName(instanceURI("test-project", "us-central1", "test-instance")),
+		},
+		Spec: v1.InstanceInfoSpec{
+			CapacityBytes:    util.MinMultishareInstanceSizeBytes,
+			StorageClassName: storageClassName,
+		},
+	}
+	_, err := recon.generateNewMultishareInstance(instanceInfo)
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument in manual mode, got %v", err)
 	}
 }
