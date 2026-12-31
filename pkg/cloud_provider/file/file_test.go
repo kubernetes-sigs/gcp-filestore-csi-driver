@@ -4554,7 +4554,6 @@ func TestCloudInstanceToServiceInstance_Validation(t *testing.T) {
 						IpAddresses:     []string{"10.0.0.2"},
 						ReservedIpRange: "10.0.0.0/29",
 						ConnectMode:     "DIRECT_PEERING",
-						PscConfig:       &filev1beta1.PscConfig{EndpointProject: "endpoint-proj"},
 					},
 				},
 				FileShares: []*filev1beta1.FileShareConfig{
@@ -4578,11 +4577,10 @@ func TestCloudInstanceToServiceInstance_Validation(t *testing.T) {
 					SizeBytes: 1024 * util.Gb,
 				},
 				Network: Network{
-					Name:               "net1",
-					Ip:                 "10.0.0.2",
-					ReservedIpRange:    "10.0.0.0/29",
-					ConnectMode:        "DIRECT_PEERING",
-					PscEndpointProject: "endpoint-proj",
+					Name:            "net1",
+					Ip:              "10.0.0.2",
+					ReservedIpRange: "10.0.0.0/29",
+					ConnectMode:     "DIRECT_PEERING",
 				},
 				KmsKeyName:        "projects/proj/locations/loc/keyRings/kr/cryptoKeys/ck",
 				Labels:            map[string]string{"env": "test"},
