@@ -89,6 +89,10 @@ type Renderer struct {
 	// the node's own style, for a node being written into a flow collection where a
 	// line break would end the collection. See [Renderer.flowing].
 	forceFlow bool
+	// inFlow records that the node is an entry of a flow collection, where a plain scalar ends at ',', ']' or '}'
+	// and '[' or '{' opens a collection. forceFlow alone does not: a block key is written with it, on one line, and
+	// a scalar key there is in block context. See [Renderer.entryOfFlow].
+	inFlow bool
 	// hoisted is the block scalar whose comment group the node opening its
 	// line has already written above that line. See [Renderer.unhoisted].
 	hoisted *LiteralNode
@@ -226,6 +230,20 @@ func (r *Renderer) flowing() *Renderer {
 	flowing.forceFlow = true
 
 	return &flowing
+}
+
+// entryOfFlow is a Renderer for an entry of a flow collection: it lays collections out in flow style, as
+// [Renderer.flowing] does, and quotes a plain scalar holding a flow indicator.
+func (r *Renderer) entryOfFlow() *Renderer {
+	if r.forceFlow && r.inFlow {
+		return r
+	}
+
+	entry := *r
+	entry.forceFlow = true
+	entry.inFlow = true
+
+	return &entry
 }
 
 // flowsInline reports whether a collection is written on one line.
@@ -1763,14 +1781,7 @@ func restateIndent(header string, width int) string {
 func (r *Renderer) stringNode(n *StringNode) string {
 	header := blockScalarHeader(n)
 	if header == "" {
-		if r.atMargin && readsAsMarker(n) {
-			return quotedMarker(n, r.comments)
-		}
-		if !r.comments {
-			return n.stringWithoutComment()
-		}
-
-		return n.plainString()
+		return r.oneLineString(n)
 	}
 
 	// One trailing break belongs to the block structure, not to the content:
@@ -1780,6 +1791,45 @@ func (r *Renderer) stringNode(n *StringNode) string {
 	content := strings.TrimSuffix(n.Value, lbc)
 
 	return header + lbc + indentLinesWith(content, r.indent, lbc)
+}
+
+// oneLineString writes a string that needs no block scalar.
+func (r *Renderer) oneLineString(n *StringNode) string {
+	if r.atMargin && readsAsMarker(n) {
+		return quotedMarker(n, r.comments)
+	}
+	if r.inFlow && endsFlowScalar(n) {
+		quoted := strconv.Quote(n.Value)
+		if r.comments && n.Comment != nil {
+			return addCommentString(quoted, n.Comment)
+		}
+
+		return quoted
+	}
+	if !r.comments {
+		return n.stringWithoutComment()
+	}
+
+	return n.plainString()
+}
+
+// endsFlowScalar reports whether n is a plain scalar holding a flow indicator, which ends it or opens a collection
+// inside a flow collection: "a, b" written plain in "[...]" reads back as two values.
+//
+// A plain scalar read from a block, or one built by [Text], may hold one: Text quotes for a block context, and cannot
+// know that the node goes into a flow collection.
+//
+// Text keeps the quotes it adds in the token's text, with the token's type left plain, so a value opening on a quote
+// is already a quoted spelling: no plain scalar starts with '"' or '\”.
+func endsFlowScalar(n *StringNode) bool {
+	if n.Token != nil && (n.Token.Type == token.SingleQuoteType || n.Token.Type == token.DoubleQuoteType) {
+		return false
+	}
+	if strings.HasPrefix(n.Value, `"`) || strings.HasPrefix(n.Value, "'") {
+		return false
+	}
+
+	return strings.ContainsAny(n.Value, ",[]{}")
 }
 
 // blockScalarHeader returns the block header a string needs, or "" when the
@@ -2010,7 +2060,7 @@ func (r *Renderer) flowEntry(n Node, inSequence bool) string {
 		// "[a, , b]" does not parse, so no parse leaves an implicit null here; an edit can.
 		return "null"
 	}
-	flow := r.bare().flowing()
+	flow := r.bare().entryOfFlow()
 	if pair, ok := n.(*MappingNode); ok && inSequence && !pair.IsFlowStyle && len(pair.Values) == 1 &&
 		pair.Comment.Blank() && pair.HeadComment.Blank() {
 		return flow.inline(pair.Values[0])

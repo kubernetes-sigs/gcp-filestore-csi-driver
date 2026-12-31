@@ -72,6 +72,8 @@ type walkState struct {
 	stringKeys bool
 	// ordered builds every "any" mapping as a MapSlice. See codec.UseOrderedMap.
 	ordered bool
+	// allowRepeats passes codec.AllowDuplicateMapKey to the "any" builder.
+	allowRepeats bool
 	// strs holds the text of the strings built by typedBuilder.
 	strs codecutils.Arena
 	// text counts the text copied for an alias over the whole stream.
@@ -82,6 +84,8 @@ type walkState struct {
 	// rest is set once a walk that does not pause has read the requested
 	// document. The walk reads the documents after it and sends them nowhere.
 	rest bool
+	// others counts the documents after the requested one, for a walk that does not pause.
+	others int
 	// delivered counts the documents passed to a Decode, those kept by
 	// ast.DocumentNode.HoldsValue, as decode's streamIndex counts them.
 	delivered int
@@ -138,6 +142,8 @@ func newWalkState(d *Decoder, src []byte, p *parser.Parser) *walkState {
 		budget:     budget,
 		stringKeys: d.useStringKeys,
 		ordered:    d.useOrderedMap,
+
+		allowRepeats: d.allowDuplicateMapKey,
 	}
 	st.b = typedBuilder{
 		mode:            d.tagMode(),
@@ -150,6 +156,7 @@ func newWalkState(d *Decoder, src []byte, p *parser.Parser) *walkState {
 		mergeBudget:     mergeBudget,
 		stringKeys:      d.useStringKeys,
 		ordered:         d.useOrderedMap,
+		allowRepeats:    d.allowDuplicateMapKey,
 		validator:       d.validator,
 		declared:        st.declared,
 		opts:            d.opts,
@@ -246,7 +253,12 @@ func (st *walkState) Leave(node ast.Node, at parser.Closing) error {
 // LeaveDocument passes the document just read to the waiting Decode, and
 // pauses the walk until the next Decode.
 func (st *walkState) LeaveDocument(doc *ast.DocumentNode, _ int) error {
-	if st.rest || !doc.HoldsValue() {
+	if !doc.HoldsValue() {
+		return nil
+	}
+	if st.rest {
+		st.others++
+
 		return nil
 	}
 	st.settle(doc.IsEmpty())
@@ -282,6 +294,7 @@ func (st *walkState) reset(v reflect.Value) {
 		// The budgets cover the stream, so the next document counts from where this one stopped.
 		st.built, st.merged = st.values.built, st.values.merged
 	}
+	previous := st.values
 	st.values, st.anyInto = nil, reflect.Value{}
 	st.broken = nil
 
@@ -290,7 +303,12 @@ func (st *walkState) reset(v reflect.Value) {
 		st.anyInto = dst
 		st.values = &valueBuilder{
 			text: &st.text, share: st.share, declared: st.declared, stringKeys: st.stringKeys, ordered: st.ordered,
-			built: st.built, budget: st.budget, merged: st.merged, mergeBudget: st.mergeBudget,
+			allowRepeats: st.allowRepeats,
+			built:        st.built, budget: st.budget, merged: st.merged, mergeBudget: st.mergeBudget,
+		}
+		if previous != nil {
+			st.values.strs = previous.strs
+			st.values.strs.NextDocument()
 		}
 
 		return
