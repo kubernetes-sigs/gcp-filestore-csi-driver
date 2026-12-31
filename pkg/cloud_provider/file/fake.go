@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	"google.golang.org/api/googleapi"
 	"google.golang.org/genproto/googleapis/rpc/code"
 	"google.golang.org/grpc/codes"
+	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/common"
 )
 
 const (
@@ -380,6 +382,10 @@ func (manager *fakeServiceManager) StartCreateShareOp(ctx context.Context, obj *
 	if _, ok := manager.createdMultishareInstance[obj.Parent.Name]; !ok {
 		return nil, fmt.Errorf("host instance %s not found", obj.Parent.Name)
 	}
+	if existing, ok := manager.createdMultishares[obj.Name]; ok && existing.Parent.Name == obj.Parent.Name {
+		err := &googleapi.Error{Code: http.StatusConflict, Message: fmt.Sprintf("share %s already exists", obj.Name)}
+		return nil, common.NewTemporaryError(codes.Unavailable, fmt.Errorf("CreateShare operation failed: %w", err))
+	}
 
 	parent := &MultishareInstance{
 		Project:       obj.Parent.Project,
@@ -477,10 +483,22 @@ func (manager *fakeServiceManager) GetShare(ctx context.Context, obj *Share) (*S
 	return share, nil
 }
 
+// ListShares returns only the fields that the real ListShares fills in.
 func (manager *fakeServiceManager) ListShares(ctx context.Context, filter *ListFilter) ([]*Share, error) {
 	var slist []*Share
 	for _, v := range manager.createdMultishares {
-		slist = append(slist, v)
+		slist = append(slist, &Share{
+			Name: v.Name,
+			Parent: &MultishareInstance{
+				Name:     v.Parent.Name,
+				Project:  v.Parent.Project,
+				Location: v.Parent.Location,
+			},
+			MountPointName: v.MountPointName,
+			CapacityBytes:  v.CapacityBytes,
+			Labels:         v.Labels,
+			State:          v.State,
+		})
 	}
 	return slist, nil
 }

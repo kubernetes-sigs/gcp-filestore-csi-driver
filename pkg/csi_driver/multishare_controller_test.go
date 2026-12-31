@@ -28,6 +28,8 @@ import (
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/go-cmp/cmp"
 	filev1beta1multishare "google.golang.org/api/file/v1beta1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/testing/protocmp"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	cloud "sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider"
@@ -1612,6 +1614,117 @@ func TestMultishareCreateVolume(t *testing.T) {
 				if !cmp.Equal(resp, tc.resp, protocmp.Transform()) {
 					t.Errorf("test %q failed: got resp %+v, expected %+v, diff: %s", tc.name, resp, tc.resp, cmp.Diff(resp, tc.resp, protocmp.Transform()))
 				}
+			}
+		})
+	}
+}
+
+func TestMultishareCreateVolume_ExistingShareProtocol(t *testing.T) {
+	testVolName := "pvc-" + string(uuid.NewUUID())
+	testShareName := util.ConvertVolToShareName(testVolName)
+	testInstanceName := "fs-" + string(uuid.NewUUID())
+	tests := []struct {
+		name             string
+		instanceProtocol string
+		requestProtocol  string
+		wantCode         codes.Code
+	}{
+		{
+			name:             "default_request_matches_v3_instance",
+			instanceProtocol: v3FileProtocol,
+		},
+		{
+			name: "default_request_matches_instance_without_protocol",
+		},
+		{
+			name:             "default_request_matches_instance_with_unspecified_protocol",
+			instanceProtocol: "FILE_PROTOCOL_UNSPECIFIED",
+		},
+		{
+			name:             "default_request_conflicts_with_v4_1_instance",
+			instanceProtocol: v4_1FileProtocol,
+			wantCode:         codes.AlreadyExists,
+		},
+		{
+			name:             "v4_1_request_conflicts_with_v3_instance",
+			instanceProtocol: v3FileProtocol,
+			requestProtocol:  v4_1FileProtocol,
+			wantCode:         codes.AlreadyExists,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := &file.MultishareInstance{
+				Name:     testInstanceName,
+				Location: testRegion,
+				Project:  testProject,
+				Labels: map[string]string{
+					util.ParamMultishareInstanceScLabelKey: testInstanceScPrefix,
+					TagKeyClusterLocation:                  testLocation,
+					TagKeyClusterName:                      "",
+				},
+				CapacityBytes: 1 * util.Tb,
+				Tier:          "Enterprise",
+				Network:       file.Network{Name: defaultNetwork, ConnectMode: directPeering, Ip: testIP},
+				State:         "READY",
+				Protocol:      tc.instanceProtocol,
+			}
+			share := &file.Share{
+				Name:           testShareName,
+				Parent:         instance,
+				CapacityBytes:  100 * util.Gb,
+				MountPointName: testShareName,
+				State:          "READY",
+			}
+			fileService, err := file.NewFakeServiceForMultishare([]*file.MultishareInstance{instance}, []*file.Share{share}, nil)
+			if err != nil {
+				t.Fatalf("NewFakeServiceForMultishare() failed: %v", err)
+			}
+			cloudProvider, err := cloud.NewFakeCloud()
+			if err != nil {
+				t.Fatalf("NewFakeCloud() failed: %v", err)
+			}
+			cloudProvider.File = fileService
+			controller := NewMultishareController(&controllerServerConfig{
+				driver:      initTestDriver(t),
+				fileService: fileService,
+				cloud:       cloudProvider,
+				volumeLocks: util.NewVolumeLocks(),
+			})
+			req := &csi.CreateVolumeRequest{
+				Name:          testVolName,
+				CapacityRange: &csi.CapacityRange{RequiredBytes: 100 * util.Gb},
+				Parameters: map[string]string{
+					ParamMultishareInstanceScLabel: testInstanceScPrefix,
+					paramFileProtocol:              tc.requestProtocol,
+				},
+				VolumeCapabilities: []*csi.VolumeCapability{
+					{
+						AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+						AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+					},
+				},
+			}
+
+			resp, err := controller.CreateVolume(context.Background(), req)
+			if got := status.Code(err); got != tc.wantCode {
+				t.Fatalf("CreateVolume() returned code %v (err: %v), want %v", got, err, tc.wantCode)
+			}
+			var want *csi.CreateVolumeResponse
+			if tc.wantCode == codes.OK {
+				want = &csi.CreateVolumeResponse{
+					Volume: &csi.Volume{
+						CapacityBytes: 100 * util.Gb,
+						VolumeId:      fmt.Sprintf(multishareVolIdFmt, testInstanceScPrefix, testProject, testRegion, testInstanceName, testShareName),
+						VolumeContext: map[string]string{
+							attrIP:           testIP,
+							attrFileProtocol: v3FileProtocol,
+						},
+					},
+				}
+			}
+			if diff := cmp.Diff(want, resp, protocmp.Transform()); diff != "" {
+				t.Errorf("CreateVolume() returned unexpected diff (-want +got):\n%s", diff)
 			}
 		})
 	}

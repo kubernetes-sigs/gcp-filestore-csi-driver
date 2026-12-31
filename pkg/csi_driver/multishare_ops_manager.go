@@ -94,9 +94,20 @@ func (m *MultishareOpsManager) setupEligibleInstanceAndStartWorkflow(ctx context
 			return nil, nil, err
 		}
 		for _, s := range shares {
-			if s.Name == shareName && s.Parent.Protocol == instance.Protocol {
-				return nil, s, nil
+			if s.Name != shareName {
+				continue
 			}
+			// ListShares fills in only the parent's project, location and name.
+			parent, err := m.cloud.File.GetMultishareInstance(ctx, s.Parent)
+			if err != nil {
+				return nil, nil, status.Errorf(codes.Unavailable, "failed to get parent instance %q of existing share %q: %v", s.Parent.Name, s.Name, err)
+			}
+			if normalizeFileProtocol(parent.Protocol) != normalizeFileProtocol(instance.Protocol) {
+				return nil, nil, status.Errorf(codes.AlreadyExists, "share %q already exists on instance %q with protocol %q, which does not match requested protocol %q", s.Name, parent.Name, parent.Protocol, instance.Protocol)
+			}
+			s.Parent = parent
+			s.BackupId = sourceSnapshotId
+			return nil, s, nil
 		}
 	}
 
@@ -770,4 +781,12 @@ func isMatchedInstance(source, target *file.MultishareInstance, req *csi.CreateV
 	}
 
 	return false, nil
+}
+
+// normalizeFileProtocol maps an unset protocol to NFS_V3, the Filestore default.
+func normalizeFileProtocol(protocol string) string {
+	if protocol == "" || protocol == "FILE_PROTOCOL_UNSPECIFIED" {
+		return v3FileProtocol
+	}
+	return protocol
 }
