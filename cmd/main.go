@@ -27,6 +27,7 @@ import (
 	"k8s.io/klog/v2"
 	mount "k8s.io/mount-utils"
 	cloud "sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider"
+	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider/file"
 	"sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider/metadata"
 	metadataservice "sigs.k8s.io/gcp-filestore-csi-driver/pkg/cloud_provider/metadata"
 	driver "sigs.k8s.io/gcp-filestore-csi-driver/pkg/csi_driver"
@@ -66,11 +67,12 @@ var (
 	// Feature Filestore NFSv4, only take effect when feature-nfs-v4 is set to true.
 	featureNFSv4Support = flag.Bool("feature-nfs-v4", false, "if set to true, the Filestore CSI driver will support using the NFSv4 protocol for mounting Filestore instances.")
 
-	featureMultishareBackups        = flag.Bool("feature-multishare-backups", false, "if set to true, the multishare backups will be enabled. enable-multishare must be set to true as well")
-	featureNFSExportOptionsOnCreate = flag.Bool("feature-nfs-export-options", false, "if set to true, the driver will accpet nfs-export-options-on-create parameter and configure IP Access rules")
-	featureVolumePools              = flag.Bool("feature-volume-pools", false, "if set to true, the driver will support Filestore Volume Pools provisioning")
-	featureVolumePoolQuota          = flag.Bool("feature-volume-pool-quota", false, "if set to true, Volume Pool volumes are created with the requested capacity instead of the pool's default volume quota. Only takes effect when feature-volume-pools is set to true.")
-	featureVolumePoolWarm           = flag.Bool("feature-volume-pool-warm", false, "if set to true, CreateVolume returns Volume Pool volumes that are WARM or COLD without a mount point, ControllerPublishVolume transitions WARM volumes to HOT and unfreezes COLD volumes, and ControllerUnpublishVolume moves Volume Pool volumes to WARM when their last IP ACL entry is removed (or when their IP ACLs are already empty), so idle volumes can be automatically frozen after the pool's auto_freeze_delay. Only takes effect when feature-volume-pools is set to true. When disabled, ControllerPublishVolume returns FailedPrecondition for WARM and COLD volumes without mutating them.")
+	featureMultishareBackups          = flag.Bool("feature-multishare-backups", false, "if set to true, the multishare backups will be enabled. enable-multishare must be set to true as well")
+	featureNFSExportOptionsOnCreate   = flag.Bool("feature-nfs-export-options", false, "if set to true, the driver will accpet nfs-export-options-on-create parameter and configure IP Access rules")
+	featureVolumePools                = flag.Bool("feature-volume-pools", false, "if set to true, the driver will support Filestore Volume Pools provisioning")
+	featureVolumePoolQuota            = flag.Bool("feature-volume-pool-quota", false, "if set to true, Volume Pool volumes are created with the requested capacity instead of the pool's default volume quota. Only takes effect when feature-volume-pools is set to true.")
+	featureVolumePoolWarm             = flag.Bool("feature-volume-pool-warm", false, "if set to true, CreateVolume returns Volume Pool volumes that are WARM or COLD without a mount point, ControllerPublishVolume transitions WARM volumes to HOT and unfreezes COLD volumes, and ControllerUnpublishVolume moves Volume Pool volumes to WARM when their last IP ACL entry is removed (or when their IP ACLs are already empty), so idle volumes can be automatically frozen after the pool's auto_freeze_delay. Only takes effect when feature-volume-pools is set to true. When disabled, ControllerPublishVolume returns FailedPrecondition for WARM and COLD volumes without mutating them.")
+	featureVolumePoolRegionalEndpoint = flag.Bool("feature-volume-pool-regional-endpoint", false, "if set to true, Volume Pool API requests use Filestore regional endpoints (https://file.<region>.rep.googleapis.com/) when using the default production Filestore endpoint. Only takes effect when feature-volume-pools is set to true.")
 
 	// Feature stateful CSI driver specific parameters
 	featureStateful      = flag.Bool("feature-stateful-multishare", false, "if set to true, the controller will run stateful multishare controller, if set to true, enable-multishare must be set to true as well")
@@ -129,7 +131,8 @@ func main() {
 			klog.Fatalf("Bad extra volume labels: %v", err.Error())
 		}
 
-		provider, err = cloud.NewCloud(ctx, version, *cloudConfigFilePath, *primaryFilestoreServiceEndpoint, *testFilestoreServiceEndpoint)
+		fileOpts := controllerFileServiceOptions(*featureVolumePools, *featureVolumePoolRegionalEndpoint)
+		provider, err = cloud.NewCloud(ctx, version, *cloudConfigFilePath, *primaryFilestoreServiceEndpoint, *testFilestoreServiceEndpoint, fileOpts...)
 
 		tagMgr = cloud.NewTagManager(provider)
 		tags, err := tagMgr.ValidateResourceTags(ctx, "command line", *resourceTagsStr)
@@ -258,4 +261,14 @@ func main() {
 	klog.Infof("Running Google Cloud Filestore CSI driver version %v", version)
 	gcfsDriver.Run(*endpoint)
 	os.Exit(0)
+}
+
+func controllerFileServiceOptions(volumePoolsEnabled, regionalEndpointEnabled bool) []file.ServiceOption {
+	if volumePoolsEnabled && regionalEndpointEnabled {
+		return []file.ServiceOption{file.WithVolumePoolRegionalEndpoint()}
+	}
+	if regionalEndpointEnabled && !volumePoolsEnabled {
+		klog.Warningf("--feature-volume-pool-regional-endpoint=true is ignored because --feature-volume-pools is false")
+	}
+	return nil
 }
